@@ -7,10 +7,17 @@ if ($script:LibraryMode) { return }
 
 # Open the window or the console menu: -StartupMode, then the saved preference, then ask.
 $startMode = if ($StartupMode) { $StartupMode } else { (Get-NetworkPreferences).PreferredMode }
+# The desktop shortcut starts the script without a console window. Only the window can run like
+# that: the startup question and the console menu open in a console window of their own.
+if ($NoConsole -and $startMode -ne 'GUI') {
+    Start-NetworkConsoleWindow -StartupMode $(if ($startMode -eq 'CLI') { 'CLI' } else { '' })
+    return
+}
 if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode -FirstRun:(Test-NetworkFirstRun) }
 if ($startMode -eq 'GUI') {
     $guiResult = Start-GuiMode -NoHostSwitch:$NoHostSwitch
     if ($guiResult -in @('Closed', 'Relaunched')) { return }
+    if ($NoConsole) { Start-NetworkConsoleWindow -StartupMode CLI; return }
 }
 
 # The first launch setup (the window has its own), then the logging choice for earlier users.

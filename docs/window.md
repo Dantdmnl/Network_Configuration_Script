@@ -113,9 +113,14 @@ off under **Preferences** with **Watch adapters and report changes in Activity**
 
 **...** > **Add desktop shortcut** (in the standard and classic looks **File** > **Add desktop
 shortcut**) puts a **Network Configuration** shortcut on your desktop. It starts the script in
-Windows PowerShell and follows your choice of GUI or CLI under Preferences. When the shortcut
-exists, the same command removes it; when it opens another copy of the script, the command updates
-it.
+Windows PowerShell and follows your choice of GUI or CLI under Preferences.
+
+When the window is your choice, the shortcut opens it without a console window (Windows 10
+version 2004 or later). The startup question and the console menu open in a console window, and
+so does **Switch to the console menu**.
+
+When the shortcut exists, the same command removes it. When it opens another copy of the script,
+or is an older shortcut that still shows a console window, the command updates it.
 
 ## Back to the console
 

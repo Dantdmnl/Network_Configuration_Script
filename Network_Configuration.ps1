@@ -32,7 +32,9 @@ param (
     # Set when the script moved itself to another PowerShell for the window; it does not move again.
     [switch]$NoHostSwitch,
     # Set when another process started this one for the window: it is told once the window shows.
-    [string]$StartupSignal = ''
+    [string]$StartupSignal = '',
+    # Set by the desktop shortcut, which starts the script without a console window (conhost --headless).
+    [switch]$NoConsole
 )
 
 # The GUI's background runner loads this file for its functions only ($NetworkConfigLibraryMode).
@@ -129,6 +131,18 @@ if (-not $script:LibraryMode -and -not ([Security.Principal.WindowsPrincipal] [S
     Write-Host ""
 
     try {
+        # Without a console window (the desktop shortcut), only the window can run hidden: when the
+        # saved choice is the window, start it like -StartupMode GUI. Otherwise the elevated copy
+        # opens a console window for the startup question or the console menu.
+        if ($NoConsole -and -not $StartupMode) {
+            $plannedMode = 'Prompt'
+            try {
+                if (Test-Path -LiteralPath $script:PreferencesPath) {
+                    $plannedMode = [string](Get-Content -LiteralPath $script:PreferencesPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).PreferredMode
+                }
+            } catch { $plannedMode = 'Prompt' }
+            if ($plannedMode -eq 'GUI') { $StartupMode = 'GUI' }
+        }
         $scriptPath = $MyInvocation.MyCommand.Definition
         $launchArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
         if ($StartupMode) { $launchArgs += " -StartupMode $StartupMode" }
@@ -141,6 +155,8 @@ if (-not $script:LibraryMode -and -not ([Security.Principal.WindowsPrincipal] [S
         Start-Process -FilePath $elevatedHost -ArgumentList $launchArgs -Verb RunAs -WorkingDirectory $scriptDir -WindowStyle $windowStyle -ErrorAction Stop | Out-Null
         exit
     } catch {
+        # Nobody can see or answer a prompt without a console window.
+        if ($NoConsole) { exit 1 }
         Write-Host "[ERROR] The script was not started as administrator." -ForegroundColor Red
         Write-Host "Network configuration changes cannot continue without elevation." -ForegroundColor Yellow
         Write-Host "Start PowerShell as Administrator, or rerun the script and accept the UAC prompt." -ForegroundColor Gray
@@ -6408,8 +6424,8 @@ function Get-GuiPrivacySummary {
 function Read-StartupMode {
     <#
     .SYNOPSIS
-        Asks in the console: GUI or CLI. Then, except on the first launch (whose setup asks it),
-        whether to remember the choice. Returns GUI or CLI.
+        Asks in the console: GUI or CLI. 3 and 4 also remember the choice; the first launch setup
+        asks that itself, so it offers only 1 and 2. Returns GUI or CLI.
     #>
     param ([switch]$FirstRun)
     $availability = Test-GuiAvailability
@@ -6419,16 +6435,15 @@ function Read-StartupMode {
     Write-Host ""
     Write-Host "  [1] GUI   a window with your adapters" -ForegroundColor White
     Write-Host "  [2] CLI   the menu in this console" -ForegroundColor White
+    if (-not $FirstRun) { Write-Host "  3 or 4 opens the GUI or CLI and no longer asks (change it under Preferences)." -ForegroundColor DarkGray }
     Write-Host ""
-    $choice = (Read-Host "  Choose 1 or 2 (Enter = 1)").Trim()
-    $mode = if ($choice -eq '2' -or $choice -eq 'CLI') { 'CLI' } else { 'GUI' }
-    if (-not $FirstRun) {
-        if (Read-YesNo -Prompt "  Always start the $($mode)?" -Default $false) {
-            try {
-                Set-NetworkPreference -Name PreferredMode -Value $mode
-                Write-Host "  Saved. Change it later under Preferences." -ForegroundColor DarkGray
-            } catch { Write-Host "  The choice could not be saved: $($_.Exception.Message)" -ForegroundColor Yellow }
-        }
+    $choice = (Read-Host "  Choose (Enter = 1)").Trim()
+    $mode = if ($choice -in @('2', '4') -or $choice -eq 'CLI') { 'CLI' } else { 'GUI' }
+    if (-not $FirstRun -and $choice -in @('3', '4')) {
+        try {
+            Set-NetworkPreference -Name PreferredMode -Value $mode
+            Write-Host "  Saved: always the $($mode). Change it under Preferences." -ForegroundColor DarkGray
+        } catch { Write-Host "  The choice could not be saved: $($_.Exception.Message)" -ForegroundColor Yellow }
     }
     return $mode
 }
@@ -6853,10 +6868,19 @@ function Get-DesktopShortcutPath {
     return (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Network Configuration.lnk')
 }
 
+function Test-HeadlessShortcutSupported {
+    <# .SYNOPSIS
+        Whether the desktop shortcut can start the script without a console window: conhost --headless
+        needs Windows 10 version 2004 (build 19041) or later.
+    #>
+    return ((Get-WindowsBuildNumber) -ge 19041 -and (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\conhost.exe')))
+}
+
 function Get-DesktopShortcutStatus {
     <# .SYNOPSIS
-        Missing, Current (opens this copy), Other (opens another copy that exists), Broken (its script
-        is gone) or Unreadable.
+        Missing, Current (opens this copy), Outdated (opens this copy with a console window where it
+        could start without one), Other (opens another copy that exists), Broken (its script is gone)
+        or Unreadable.
     #>
     param ([string]$ShortcutPath = (Get-DesktopShortcutPath), [string]$ScriptPath = $script:ApplicationPath)
     if (-not (Test-Path -LiteralPath $ShortcutPath)) { return 'Missing' }
@@ -6867,7 +6891,10 @@ function Get-DesktopShortcutStatus {
         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
         $target = if ($arguments -match '-File\s+"([^"]+)"') { $Matches[1] } elseif ($arguments -match '-File\s+(\S+)') { $Matches[1] } else { $null }
         if (-not $target -or -not (Test-Path -LiteralPath $target)) { return 'Broken' }
-        if ($ScriptPath -and [string]::Equals([IO.Path]::GetFullPath($target), [IO.Path]::GetFullPath($ScriptPath), [StringComparison]::OrdinalIgnoreCase)) { return 'Current' }
+        if ($ScriptPath -and [string]::Equals([IO.Path]::GetFullPath($target), [IO.Path]::GetFullPath($ScriptPath), [StringComparison]::OrdinalIgnoreCase)) {
+            if ($arguments -notmatch '(^|\s)-NoConsole(\s|$)' -and (Test-HeadlessShortcutSupported)) { return 'Outdated' }
+            return 'Current'
+        }
         return 'Other'
     } catch {
         Write-LogMessage -Message "Could not read the desktop shortcut: $($_.Exception.Message)" -Level "DEBUG"
@@ -6878,8 +6905,9 @@ function Get-DesktopShortcutStatus {
 function Set-DesktopShortcut {
     <# .SYNOPSIS
         Creates or replaces the desktop shortcut so it opens this copy in Windows PowerShell, which
-        every supported system has. The script asks for administrator rights itself. Returns $true
-        on success.
+        every supported system has. Where Windows allows it, the shortcut starts through
+        conhost --headless with -NoConsole, so no console window shows before the window. The script
+        asks for administrator rights itself. Returns $true on success.
     #>
     param ([string]$ShortcutPath = (Get-DesktopShortcutPath), [string]$ScriptPath = $script:ApplicationPath)
     try {
@@ -6887,9 +6915,15 @@ function Set-DesktopShortcut {
         if (-not $hostPath) { $hostPath = Get-PowerShellHostPath }
         $shell = New-Object -ComObject WScript.Shell
         $link = $shell.CreateShortcut($ShortcutPath)
-        $link.TargetPath = $hostPath
         # No startup mode: the shortcut follows the Preferences setting.
-        $link.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $ScriptPath
+        $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $ScriptPath
+        if (Test-HeadlessShortcutSupported) {
+            $link.TargetPath = Join-Path $env:SystemRoot 'System32\conhost.exe'
+            $link.Arguments = '--headless "{0}" {1} -NoConsole' -f $hostPath, $arguments
+        } else {
+            $link.TargetPath = $hostPath
+            $link.Arguments = $arguments
+        }
         $link.WorkingDirectory = Split-Path -Parent $ScriptPath
         $link.IconLocation = (Join-Path $env:SystemRoot 'System32\shell32.dll') + ',17'
         $link.Description = 'Network Configuration - view and change network adapter settings'
@@ -6915,6 +6949,22 @@ function Remove-DesktopShortcut {
     }
 }
 
+function Start-NetworkConsoleWindow {
+    <# .SYNOPSIS
+        Starts the script again in a visible console window, for the console menu or the startup
+        question, when this process has none (the desktop shortcut starts it without one).
+    #>
+    param ([ValidateSet('', 'CLI')][string]$StartupMode = '')
+    $argumentLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $script:ApplicationPath
+    if ($StartupMode) { $argumentLine += " -StartupMode $StartupMode" }
+    Write-LogMessage -Message 'Opening a console window for the console menu' -Level "INFO"
+    try {
+        Start-Process -FilePath 'cmd.exe' -ArgumentList ('/c start "Network Configuration" "{0}" {1}' -f (Get-PowerShellHostPath), $argumentLine) -WindowStyle Hidden -ErrorAction Stop
+    } catch {
+        Write-LogMessage -Message "Could not open a console window: $($_.Exception.Message)" -Level "ERROR"
+    }
+}
+
 function Get-DesktopShortcutAction {
     <# .SYNOPSIS
         What the shortcut command offers for a shortcut state: Label (menu text), Action (Create,
@@ -6924,6 +6974,7 @@ function Get-DesktopShortcutAction {
     switch ($State) {
         'Current' { return [pscustomobject]@{ Label = 'Remove desktop shortcut'; Action = 'Remove'; Done = 'Desktop shortcut removed.' } }
         'Missing' { return [pscustomobject]@{ Label = 'Add desktop shortcut'; Action = 'Create'; Done = 'Desktop shortcut added.' } }
+        'Outdated' { return [pscustomobject]@{ Label = 'Update desktop shortcut'; Action = 'Update'; Done = 'Desktop shortcut updated. It starts without a console window now.' } }
         default { return [pscustomobject]@{ Label = 'Update desktop shortcut'; Action = 'Update'; Done = 'Desktop shortcut updated. It opens this copy now.' } }
     }
 }
@@ -11298,10 +11349,17 @@ if ($script:LibraryMode) { return }
 
 # Open the window or the console menu: -StartupMode, then the saved preference, then ask.
 $startMode = if ($StartupMode) { $StartupMode } else { (Get-NetworkPreferences).PreferredMode }
+# The desktop shortcut starts the script without a console window. Only the window can run like
+# that: the startup question and the console menu open in a console window of their own.
+if ($NoConsole -and $startMode -ne 'GUI') {
+    Start-NetworkConsoleWindow -StartupMode $(if ($startMode -eq 'CLI') { 'CLI' } else { '' })
+    return
+}
 if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode -FirstRun:(Test-NetworkFirstRun) }
 if ($startMode -eq 'GUI') {
     $guiResult = Start-GuiMode -NoHostSwitch:$NoHostSwitch
     if ($guiResult -in @('Closed', 'Relaunched')) { return }
+    if ($NoConsole) { Start-NetworkConsoleWindow -StartupMode CLI; return }
 }
 
 # The first launch setup (the window has its own), then the logging choice for earlier users.

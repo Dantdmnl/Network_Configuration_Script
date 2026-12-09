@@ -690,6 +690,7 @@ Er is 1 interface op het systeem:
             (Get-DesktopShortcutAction -State 'Current').Action | Should Be 'Remove'
             (Get-DesktopShortcutAction -State 'Broken').Action | Should Be 'Update'
             (Get-DesktopShortcutAction -State 'Other').Label | Should Be 'Update desktop shortcut'
+            (Get-DesktopShortcutAction -State 'Outdated').Action | Should Be 'Update'
         }
         It 'creates, recognizes and removes a desktop shortcut' {
             $link = Join-Path $script:caseRoot 'Network Configuration.lnk'
@@ -698,6 +699,20 @@ Er is 1 interface op het systeem:
             (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath $scriptFile) | Should Be 'Missing'
             (Set-DesktopShortcut -ShortcutPath $link -ScriptPath $scriptFile) | Should Be $true
             (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath $scriptFile) | Should Be 'Current'
+            $shell = New-Object -ComObject WScript.Shell
+            $saved = $shell.CreateShortcut($link)
+            if (Test-HeadlessShortcutSupported) {
+                (Split-Path -Leaf $saved.TargetPath) | Should Be 'conhost.exe'
+                $saved.Arguments | Should Match '^--headless "[^"]+\\powershell\.exe" -NoProfile -ExecutionPolicy Bypass -File "[^"]+" -NoConsole$'
+                # A shortcut from before, with a console window, is offered an update.
+                $saved.TargetPath = Get-WindowsPowerShellPath
+                $saved.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptFile
+                $saved.Save()
+                (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath $scriptFile) | Should Be 'Outdated'
+            } else {
+                $saved.Arguments | Should Not Match '-NoConsole'
+            }
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
             (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath (Join-Path $script:caseRoot 'other.ps1')) | Should Be 'Other'
             Remove-Item -LiteralPath $scriptFile
             (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath $scriptFile) | Should Be 'Broken'

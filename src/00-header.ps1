@@ -32,7 +32,9 @@ param (
     # Set when the script moved itself to another PowerShell for the window; it does not move again.
     [switch]$NoHostSwitch,
     # Set when another process started this one for the window: it is told once the window shows.
-    [string]$StartupSignal = ''
+    [string]$StartupSignal = '',
+    # Set by the desktop shortcut, which starts the script without a console window (conhost --headless).
+    [switch]$NoConsole
 )
 
 # The GUI's background runner loads this file for its functions only ($NetworkConfigLibraryMode).
@@ -129,6 +131,18 @@ if (-not $script:LibraryMode -and -not ([Security.Principal.WindowsPrincipal] [S
     Write-Host ""
 
     try {
+        # Without a console window (the desktop shortcut), only the window can run hidden: when the
+        # saved choice is the window, start it like -StartupMode GUI. Otherwise the elevated copy
+        # opens a console window for the startup question or the console menu.
+        if ($NoConsole -and -not $StartupMode) {
+            $plannedMode = 'Prompt'
+            try {
+                if (Test-Path -LiteralPath $script:PreferencesPath) {
+                    $plannedMode = [string](Get-Content -LiteralPath $script:PreferencesPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).PreferredMode
+                }
+            } catch { $plannedMode = 'Prompt' }
+            if ($plannedMode -eq 'GUI') { $StartupMode = 'GUI' }
+        }
         $scriptPath = $MyInvocation.MyCommand.Definition
         $launchArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
         if ($StartupMode) { $launchArgs += " -StartupMode $StartupMode" }
@@ -141,6 +155,8 @@ if (-not $script:LibraryMode -and -not ([Security.Principal.WindowsPrincipal] [S
         Start-Process -FilePath $elevatedHost -ArgumentList $launchArgs -Verb RunAs -WorkingDirectory $scriptDir -WindowStyle $windowStyle -ErrorAction Stop | Out-Null
         exit
     } catch {
+        # Nobody can see or answer a prompt without a console window.
+        if ($NoConsole) { exit 1 }
         Write-Host "[ERROR] The script was not started as administrator." -ForegroundColor Red
         Write-Host "Network configuration changes cannot continue without elevation." -ForegroundColor Yellow
         Write-Host "Start PowerShell as Administrator, or rerun the script and accept the UAC prompt." -ForegroundColor Gray

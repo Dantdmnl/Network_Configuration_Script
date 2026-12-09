@@ -123,7 +123,7 @@ On configuration failure, check the displayed error and recovery result. Recover
 
 1. **Download**: Get `Network_Configuration.ps1` from [releases](https://github.com/Dantdmnl/Network_Configuration_Script/releases)
 2. **Run**: Right-click -> Run with PowerShell. If needed, the script will request administrator elevation.
-3. **Choose**: Press 1 for the window or 2 for the console menu, and say whether to always start that way; change it later under Preferences in the window
+3. **Choose**: Press 1 (or Enter) for the window or 2 for the console menu. Press 3 or 4 to open the window or the console menu without being asked again; change it later under Preferences in the window
 4. **First Run**: A short setup asks about optional logging, the startup choice, the look, your adapter and a desktop shortcut
 
 Skip the question from a shortcut or a script:

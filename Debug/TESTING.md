@@ -86,10 +86,10 @@ Run after changing the window parts, in each look: *Modern* with PowerShell 7.5+
 | Check | What to look for |
 | --- | --- |
 | First launch | With no consent or preferences file: the console offers [1] GUI / [2] CLI; GUI opens the setup window (logging, startup, look, adapter, desktop shortcut), CLI walks the same four steps; Cancel saves nothing and the next start asks again |
-| Startup choice | Later starts offer [1] GUI / [2] CLI and ask "Always start the GUI/CLI?"; a yes is remembered; `-StartupMode GUI` and `CLI` skip the question; the console window hides while the window is open and returns with Switch to console |
+| Startup choice | Later starts offer [1] GUI / [2] CLI without a follow-up question; 3 and 4 open the GUI or CLI and are remembered; `-StartupMode GUI` and `CLI` skip the question; the console window hides while the window is open and returns with Switch to console |
 | Startup window | The small startup window shows while adapters load, stays up across the relaunch into another PowerShell, closes when the main window appears, and the main window comes to the front |
 | Host switching | Windows 11 style relaunches in PowerShell 7.5+; Classic started from PowerShell 7 relaunches in Windows PowerShell 5.1; `-NoHostSwitch` stays in the current host |
-| Desktop shortcut | The menu item creates `Network Configuration.lnk`, then offers to remove it; the shortcut starts the script elevated; after moving the script the item offers to update it |
+| Desktop shortcut | The menu item creates `Network Configuration.lnk`, then offers to remove it; with GUI as the saved choice the shortcut shows the UAC prompt and the window with no console window; with Ask or CLI it opens a console; Switch to console from a shortcut start opens a console menu; declining UAC leaves no hidden process; after moving the script, or with an older shortcut, the item offers to update it |
 | Adapter list | All adapters listed, Connected only filters them, the selection stays on the current adapter, details match `ipconfig /all` |
 | Configure IP | Field errors appear next to the field; the warning for an address ending in .1 asks before applying; the change applies and the list refreshes; the button does not flicker while the window watches for changes |
 | Use DHCP and Renew lease | Both ask first, report the result in Activity line by line while they run, and refresh the details |
