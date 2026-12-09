@@ -6424,10 +6424,8 @@ function Get-GuiPrivacySummary {
 function Read-StartupMode {
     <#
     .SYNOPSIS
-        Asks in the console: GUI or CLI. 3 and 4 also remember the choice; the first launch setup
-        asks that itself, so it offers only 1 and 2. Returns GUI or CLI.
+        Asks in the console: GUI or CLI. Returns GUI or CLI. A fixed choice is set under Preferences.
     #>
-    param ([switch]$FirstRun)
     $availability = Test-GuiAvailability
     if (-not $availability.Available) { return 'CLI' }
     Write-Host ""
@@ -6435,17 +6433,10 @@ function Read-StartupMode {
     Write-Host ""
     Write-Host "  [1] GUI   a window with your adapters" -ForegroundColor White
     Write-Host "  [2] CLI   the menu in this console" -ForegroundColor White
-    if (-not $FirstRun) { Write-Host "  3 or 4 opens the GUI or CLI and no longer asks (change it under Preferences)." -ForegroundColor DarkGray }
     Write-Host ""
     $choice = (Read-Host "  Choose (Enter = 1)").Trim()
-    $mode = if ($choice -in @('2', '4') -or $choice -eq 'CLI') { 'CLI' } else { 'GUI' }
-    if (-not $FirstRun -and $choice -in @('3', '4')) {
-        try {
-            Set-NetworkPreference -Name PreferredMode -Value $mode
-            Write-Host "  Saved: always the $($mode). Change it under Preferences." -ForegroundColor DarkGray
-        } catch { Write-Host "  The choice could not be saved: $($_.Exception.Message)" -ForegroundColor Yellow }
-    }
-    return $mode
+    if ($choice -eq '2' -or $choice -eq 'CLI') { return 'CLI' }
+    return 'GUI'
 }
 
 function Start-GuiMode {
@@ -11893,7 +11884,7 @@ if ($NoConsole -and $startMode -ne 'GUI') {
     Start-NetworkConsoleWindow -StartupMode $(if ($startMode -eq 'CLI') { 'CLI' } else { '' })
     return
 }
-if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode -FirstRun:(Test-NetworkFirstRun) }
+if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode }
 if ($startMode -eq 'GUI') {
     $guiResult = Start-GuiMode -NoHostSwitch:$NoHostSwitch
     if ($guiResult -in @('Closed', 'Relaunched')) { return }

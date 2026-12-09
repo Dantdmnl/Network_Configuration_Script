@@ -18,8 +18,7 @@ Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
 2. Allow the administrator prompt. Changing network settings needs administrator rights; the
    script asks for them itself.
 3. Choose **1** for the GUI (a window) or **2** for the CLI (the menu in the console). Press
-   `Enter` for the GUI. On later starts, **3** or **4** opens the GUI or CLI and stops asking;
-   change that under Preferences.
+   `Enter` for the GUI. To stop the question, choose what opens under **Preferences**.
 4. The first time, a short setup follows: whether to keep a log, what to open when the script
    starts, the look, the adapter to start with and a desktop shortcut. Logging is optional; the
    script works the same without it. See [Privacy and data](privacy.md). Choose **Get started**
