@@ -13,7 +13,7 @@ These instructions apply to the entire repository.
 ## Constraints
 
 - Windows PowerShell 5.1 is the baseline: scripts must be ASCII-only with CRLF line endings (5.1 reads files without a BOM as ANSI).
-- Parts other than `00-header.ps1` and `13-entry-point.ps1` only define functions. The tests load functions from the built script's AST, so keep functions at the top level of a part.
+- Parts other than `00-header.ps1` and `17-entry-point.ps1` only define functions. The tests load functions from the built script's AST, so keep functions at the top level of a part.
 - The script runs elevated and changes live network settings. Network changes go through a readable backup first (`Backup-NetworkConfiguration`) and attempt recovery on failure (`Restore-NetworkConfiguration`); keep that order.
 - Log with `Write-LogMessage`. It respects logging consent and masks IP addresses; do not write logs any other way.
 - Anything sent off the machine (MAC vendor lookup, update check) must be described in the privacy notice and `README.md`.

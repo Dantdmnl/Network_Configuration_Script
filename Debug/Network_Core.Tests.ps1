@@ -10,9 +10,13 @@ $functionNames = @('Read-YesNo', 'Get-ValidatedInput', 'Read-IPConfigurationSett
     'Get-IPv4NetworkDetails', 'Get-SuggestedGateway', 'Remove-OldFiles', 'Remove-LocalItemSafe', 'New-ManagedBackupPath',
     'Write-IPProfileFile', 'Get-IPProfiles', 'Get-SavedIPConfig', 'Save-SelectedInterface', 'Get-SavedInterface',
     'Get-NetworkLogEntries', 'Hide-IPAddress', 'Get-GDPRConsent', 'Get-MACVendor', 'Invoke-DNSLookup',
-    'Invoke-Traceroute', 'Invoke-PortCheck', 'Test-TcpPort', 'ConvertTo-NetworkScriptReleaseInfo', 'Get-NetworkScriptRelease', 'Install-NetworkScriptUpdate', 'Get-SafeProfileFileName',
+    'Invoke-Traceroute', 'Invoke-PortCheck', 'Test-TcpPort', 'ConvertTo-NetworkScriptReleaseInfo', 'Get-NetworkScriptRelease', 'Install-NetworkScriptUpdate', 'Install-NetworkScriptRelease', 'Get-SafeProfileFileName',
     'Write-MenuOption', 'Write-MenuSection', 'Show-MainMenu', 'Get-InterfaceStatus', 'Start-LiveInterfaceMonitor', 'Remove-AllLogs', 'Update-NetworkScript',
-    'Confirm-NetworkChange', 'Test-WirelessAdapter', 'ConvertFrom-NetshWlanInterfaces', 'Invoke-DontFragmentPing', 'Test-MTUSize')
+    'Confirm-NetworkChange', 'Test-WirelessAdapter', 'ConvertFrom-NetshWlanInterfaces', 'Invoke-DontFragmentPing', 'Test-MTUSize',
+    'Save-IPProfile', 'Get-GuiLineKind', 'ConvertTo-GuiOutputLines', 'ConvertTo-SubnetMaskText', 'Format-GuiByteCount', 'ConvertTo-GuiAdapterRow',
+    'Compare-GuiAdapterRows', 'Test-GuiStaticInput', 'Get-GuiAdapterSummary', 'Get-GuiIPDialogDefaults', 'Get-FluentRequirement', 'Get-GuiHostPlan',
+    'Get-NetworkPreferenceDefaults', 'Test-NetworkPreferenceValue', 'Get-NetworkPreferences', 'Set-NetworkPreference', 'Get-NetworkScriptLaunchArguments',
+    'Import-GDPRConsent', 'Set-LoggingConsent', 'Clear-NetworkLogFiles', 'Clear-NetworkLocalData', 'Add-GuiActivity')
 if ($TestLibraryPath) { . $TestLibraryPath }
 else { foreach ($name in $functionNames) {
     $definition = $sourceAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
@@ -486,6 +490,151 @@ Er is 1 interface op het systeem:
             Mock Invoke-DontFragmentPing { $false }
             (Test-MTUSize -Target '192.0.2.1') | Should BeNullOrEmpty
             Assert-MockCalled Invoke-DontFragmentPing -Scope It -Times 2 -Exactly
+        }
+    }
+    Context 'Window view model, host choice and preferences' {
+        $adapter = { param($Status = 'Up', $Description = 'Realtek PCIe GbE')
+            [pscustomobject]@{ Name = 'Ethernet'; InterfaceDescription = $Description; ifIndex = 7; Status = $Status; NdisPhysicalMedium = 14
+                MacAddress = '00-11-22-33-44-55'; LinkSpeed = '1 Gbps'; Virtual = $false; InterfaceGuid = '{1}' } }
+        It 'classifies console lines by marker before color' {
+            (Get-GuiLineKind -Text '[OK] 1.1.1.1 - 4 ms' -Colors @('Red')) | Should Be 'Success'
+            (Get-GuiLineKind -Text '[ERROR] Enter a host name') | Should Be 'Error'
+            (Get-GuiLineKind -Text '[WARN] slow') | Should Be 'Warning'
+            (Get-GuiLineKind -Text 'Plain text' -Colors @('Red')) | Should Be 'Error'
+            (Get-GuiLineKind -Text 'Plain text') | Should Be 'Normal'
+        }
+        It 'joins NoNewline pieces and collapses repeated blank lines' {
+            $records = @(
+                (New-Object System.Management.Automation.HostInformationMessage -Property @{ Message = 'MTU Detection: '; NoNewLine = $true }),
+                (New-Object System.Management.Automation.HostInformationMessage -Property @{ Message = '1500 bytes'; ForegroundColor = 'Green' }),
+                '', '', 'Done')
+            $lines = @(ConvertTo-GuiOutputLines -Records $records)
+            $lines[0].Text | Should Be 'MTU Detection: 1500 bytes'
+            $lines[0].Kind | Should Be 'Success'
+            $lines.Count | Should Be 3
+            $lines[2].Text | Should Be 'Done'
+        }
+        It 'passes a single activity line to the window' {
+            $script:received = @()
+            $script:GuiActivitySink = { param($Entries) $script:received += @($Entries) }
+            try {
+                Add-GuiActivity -Text 'One line' -Kind 'Success'
+                Add-GuiActivity -Lines @([pscustomobject]@{ Text = 'A'; Kind = 'Normal' }, [pscustomobject]@{ Text = 'B'; Kind = 'Error' })
+            } finally { $script:GuiActivitySink = $null }
+            @($script:received).Count | Should Be 3
+            $script:received[0].Text | Should Be 'One line'
+            $script:received[2].Kind | Should Be 'Error'
+        }
+        It 'formats masks and byte counts without the current culture' {
+            (ConvertTo-SubnetMaskText -PrefixLength 24) | Should Be '255.255.255.0'
+            (ConvertTo-SubnetMaskText -PrefixLength 0) | Should Be '0.0.0.0'
+            (ConvertTo-SubnetMaskText -PrefixLength 32) | Should Be '255.255.255.255'
+            (Format-GuiByteCount -Bytes 512) | Should Be '512 bytes'
+            (Format-GuiByteCount -Bytes 1536) | Should Be '1.5 KB'
+            (Format-GuiByteCount -Bytes $null) | Should Be '-'
+        }
+        It 'builds adapter rows with mode, APIPA and gateway order' {
+            $row = ConvertTo-GuiAdapterRow -Adapter (& $adapter) -IPInterface ([pscustomobject]@{ Dhcp = 'Enabled' }) `
+                -Addresses @([pscustomobject]@{ IPAddress = '169.254.10.20'; PrefixLength = 16 }) `
+                -Gateways @([pscustomobject]@{ NextHop = '10.0.0.254'; RouteMetric = 50 }, [pscustomobject]@{ NextHop = '10.0.0.1'; RouteMetric = 10 }) `
+                -DnsServers @('10.0.0.1', '10.0.0.1', '9.9.9.9')
+            $row.Mode | Should Be 'DHCP'
+            $row.IsApipa | Should Be $true
+            $row.Summary | Should Match 'no DHCP answer'
+            $row.Gateway | Should Be '10.0.0.1'
+            $row.DnsText | Should Be '10.0.0.1, 9.9.9.9'
+            $row.Kind | Should Be 'Ethernet'
+            $down = ConvertTo-GuiAdapterRow -Adapter (& $adapter 'Disconnected' 'VMware Virtual Ethernet Adapter')
+            $down.StatusText | Should Be 'Not connected'
+            $down.Mode | Should Be 'IPv4 off'
+            $down.ModeText | Should Be ''
+            $down.Kind | Should Be 'Virtual'
+        }
+        It 'reports adapter changes, additions and removals' {
+            $old = ConvertTo-GuiAdapterRow -Adapter (& $adapter) -IPInterface ([pscustomobject]@{ Dhcp = 'Enabled' }) `
+                -Addresses @([pscustomobject]@{ IPAddress = '10.0.0.5'; PrefixLength = 24 })
+            $new = ConvertTo-GuiAdapterRow -Adapter (& $adapter) -IPInterface ([pscustomobject]@{ Dhcp = 'Disabled' }) `
+                -Addresses @([pscustomobject]@{ IPAddress = '10.0.0.6'; PrefixLength = 24 })
+            $events = @(Compare-GuiAdapterRows -Previous @($old) -Current @($new))
+            ($events | ForEach-Object Text) -join '|' | Should Be 'Ethernet: DHCP -> Static|Ethernet: IPv4 10.0.0.5/24 -> 10.0.0.6/24'
+            @(Compare-GuiAdapterRows -Previous @($old) -Current @($old)).Count | Should Be 0
+            (@(Compare-GuiAdapterRows -Previous @() -Current @($old))[0].Text) | Should Match '^New adapter'
+            (@(Compare-GuiAdapterRows -Previous @($old) -Current @())[0].Kind) | Should Be 'Warning'
+        }
+        It 'checks static settings like Set-StaticIP does' {
+            $ok = Test-GuiStaticInput -IPAddress ' 192.168.1.20 ' -SubnetMask '24' -Gateway '192.168.1.1' -PrimaryDNS '1.1.1.1'
+            $ok.IsValid | Should Be $true
+            $ok.Values.IPAddress | Should Be '192.168.1.20'
+            $ok.Values.PrefixLength | Should Be 24
+            $bad = Test-GuiStaticInput -IPAddress '192.168.1.0' -SubnetMask '255.255.255.0' -Gateway '192.168.2.1' -PrimaryDNS ''
+            $bad.IsValid | Should Be $false
+            $bad.Errors.IPAddress | Should Match 'network address'
+            $bad.Errors.Gateway | Should Match 'must be in 192.168.1.0/24'
+            $bad.Errors.PrimaryDNS | Should Not BeNullOrEmpty
+            $self = Test-GuiStaticInput -IPAddress '10.0.0.1' -SubnetMask '8' -Gateway '10.0.0.1' -PrimaryDNS '10.0.0.53'
+            $self.Errors.Gateway | Should Match 'own address'
+            $warn = Test-GuiStaticInput -IPAddress '10.1.1.1' -SubnetMask '16' -Gateway '10.1.0.254' -PrimaryDNS '10.1.0.53'
+            $warn.IsValid | Should Be $true
+            @($warn.Warnings).Count | Should Be 1
+        }
+        It 'starts the IP dialog from a profile or from the adapter' {
+            $row = [pscustomobject]@{ Addresses = @('10.0.0.5/24'); Gateway = '10.0.0.1'; DnsServers = @('10.0.0.53', '9.9.9.9') }
+            $current = Get-GuiIPDialogDefaults -Row $row
+            $current.IPAddress | Should Be '10.0.0.5'
+            $current.SubnetMask | Should Be '255.255.255.0'
+            $current.SecondaryDNS | Should Be '9.9.9.9'
+            $fromProfile = Get-GuiIPDialogDefaults -Row $row -Prefill ([pscustomobject]@{ IPAddress = '172.16.0.9'; SubnetMask = '16' })
+            $fromProfile.IPAddress | Should Be '172.16.0.9'
+            $fromProfile.Gateway | Should Be ''
+            (Get-GuiAdapterSummary -Rows @($row)) | Should Be '1 adapter, 0 connected'
+        }
+        It 'chooses where the window runs' {
+            $pwsh = [pscustomobject]@{ Path = 'C:\pwsh.exe'; Version = [version]'7.5.1' }
+            $plan = { param($Theme = 'Modern', $Fluent = $true, $Edition = 'Desktop', $Version = '5.1', $Build = 22631, $Pwsh = $pwsh, [switch]$NoSwitch)
+                Get-GuiHostPlan -Theme $Theme -FluentStyle $Fluent -Edition $Edition -HostVersion $Version -WindowsBuild $Build -PowerShell7 $Pwsh -NoHostSwitch:$NoSwitch }
+            (& $plan) | Should Be 'RelaunchFluent'
+            (& $plan -NoSwitch) | Should Be 'Standard'
+            (& $plan -Edition 'Core' -Version '7.5.0') | Should Be 'Fluent'
+            (& $plan -Edition 'Core' -Version '7.4.6' -Pwsh $null) | Should Be 'RelaunchStandard'
+            (& $plan -Theme 'Classic' -Edition 'Core' -Version '7.5.0') | Should Be 'RelaunchStandard'
+            (& $plan -Pwsh ([pscustomobject]@{ Path = 'x'; Version = [version]'7.4.0' })) | Should Be 'Standard'
+            (& $plan -Build 17134) | Should Be 'Standard'
+            (& $plan -Fluent $false) | Should Be 'Standard'
+        }
+        It 'builds the relaunch command line' {
+            (Get-NetworkScriptLaunchArguments -Mode GUI -ScriptPath 'C:\a b\s.ps1' -NoHostSwitch) |
+                Should Be '-NoProfile -ExecutionPolicy Bypass -STA -File "C:\a b\s.ps1" -StartupMode GUI -NoHostSwitch'
+            (Get-NetworkScriptLaunchArguments -Mode CLI -ScriptPath 'C:\s.ps1') | Should Be '-NoProfile -ExecutionPolicy Bypass -File "C:\s.ps1" -StartupMode CLI'
+        }
+        It 'keeps valid preferences and falls back for damaged ones' {
+            $path = Join-Path $script:caseRoot 'preferences.json'
+            (Get-NetworkPreferences -Path $path).PreferredMode | Should Be 'Prompt'
+            Set-NetworkPreference -Name Theme -Value 'Classic' -Path $path
+            Set-NetworkPreference -Name AutoRefresh -Value $false -Path $path
+            $saved = Get-NetworkPreferences -Path $path
+            $saved.Theme | Should Be 'Classic'
+            $saved.AutoRefresh | Should Be $false
+            { Set-NetworkPreference -Name Theme -Value 'Neon' -Path $path } | Should Throw
+            { Set-NetworkPreference -Name FluentStyle -Value 'yes' -Path $path } | Should Throw
+            '{"Theme":"Neon","PreferredMode":"GUI","Extra":1}' | Set-Content -LiteralPath $path
+            $mixed = Get-NetworkPreferences -Path $path
+            $mixed.Theme | Should Be 'Modern'
+            $mixed.PreferredMode | Should Be 'GUI'
+            '{broken' | Set-Content -LiteralPath $path
+            (Get-NetworkPreferences -Path $path).Theme | Should Be 'Modern'
+        }
+        It 'saves profiles without prompting and reports conflicts' {
+            $profilesPath = Join-Path $script:caseRoot 'profiles'
+            $ipProfile = @{ Name = 'Lab'; Environment = 'Work'; Description = ''; InterfaceName = 'Ethernet'; IPAddress = '10.0.0.5'
+                SubnetMask = '24'; Gateway = '10.0.0.1'; PrimaryDNS = '10.0.0.53'; SecondaryDNS = '' }
+            (Save-IPProfile @ipProfile).Status | Should Be 'Saved'
+            (Save-IPProfile @ipProfile).Status | Should Be 'Exists'
+            $ipProfile.IPAddress = '10.0.0.6'
+            $replaced = Save-IPProfile @ipProfile -Replace
+            $replaced.Status | Should Be 'Saved'
+            (Get-Content -LiteralPath $replaced.Path -Raw | ConvertFrom-Json).IPAddress | Should Be '10.0.0.6'
+            $ipProfile.Name = 'Lab?'
+            (Save-IPProfile @ipProfile).Status | Should Be 'NameConflict'
         }
     }
 }

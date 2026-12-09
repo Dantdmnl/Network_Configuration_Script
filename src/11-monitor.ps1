@@ -451,12 +451,10 @@ function Start-LiveInterfaceMonitor {
                             Write-Host "    Target: " -NoNewline -ForegroundColor Gray
                             Write-Host "$gw (Default Gateway)" -ForegroundColor White
                             Write-Host "    Test:   " -NoNewline -ForegroundColor Gray
-                            $ping = Test-Connection -ComputerName $gw -Count 2 -ErrorAction SilentlyContinue
-                            if ($ping) {
-                                $avg = ($ping | Measure-Object -Property ResponseTime -Average).Average
-                                $min = ($ping | Measure-Object -Property ResponseTime -Minimum).Minimum
-                                $max = ($ping | Measure-Object -Property ResponseTime -Maximum).Maximum
-                                $loss = ((2 - $ping.Count) / 2) * 100
+                            $ping = Get-IPv4PingStatistics -Target $gw -Count 2 | Select-Object -First 1
+                            if ($ping -and $ping.Received -gt 0) {
+                                $avg = $ping.Average; $min = $ping.Minimum; $max = $ping.Maximum
+                                $loss = ((2 - $ping.Received) / 2) * 100
                                 Write-Host "PASSED" -ForegroundColor Green
                                 Write-Host "    Result: Avg=${avg}ms, Min=${min}ms, Max=${max}ms, Loss=${loss}%" -ForegroundColor Green
                             } else {
@@ -500,12 +498,10 @@ function Start-LiveInterfaceMonitor {
                         Write-Host "    Target: " -NoNewline -ForegroundColor Gray
                         Write-Host "$internetTestTarget (Cloudflare DNS)" -ForegroundColor White
                         Write-Host "    Test:   " -NoNewline -ForegroundColor Gray
-                        $inet = Test-Connection -ComputerName $internetTestTarget -Count 2 -ErrorAction SilentlyContinue
-                        if ($inet) {
-                            $avg = ($inet | Measure-Object -Property ResponseTime -Average).Average
-                            $min = ($inet | Measure-Object -Property ResponseTime -Minimum).Minimum
-                            $max = ($inet | Measure-Object -Property ResponseTime -Maximum).Maximum
-                            $loss = ((2 - $inet.Count) / 2) * 100
+                        $inet = Get-IPv4PingStatistics -Target $internetTestTarget -Count 2 | Select-Object -First 1
+                        if ($inet -and $inet.Received -gt 0) {
+                            $avg = $inet.Average; $min = $inet.Minimum; $max = $inet.Maximum
+                            $loss = ((2 - $inet.Received) / 2) * 100
                             Write-Host "PASSED" -ForegroundColor Green
                             Write-Host "    Result: Avg=${avg}ms, Min=${min}ms, Max=${max}ms, Loss=${loss}%" -ForegroundColor Green
                         } else {

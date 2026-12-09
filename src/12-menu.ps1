@@ -116,7 +116,8 @@ function Show-MainMenu {
     )
 
     Write-Host ""
-    Write-Host "  [0] Exit" -ForegroundColor Red
+    Write-Host "  [G] Open the window" -NoNewline -ForegroundColor Cyan
+    Write-Host "    [0] Exit" -ForegroundColor Red
     Write-Host ""
     Write-Host "  Choice (Esc refresh): " -NoNewline -ForegroundColor Cyan
 }

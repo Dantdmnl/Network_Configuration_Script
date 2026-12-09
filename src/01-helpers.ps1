@@ -174,6 +174,7 @@ function Show-LoadingAnimation {
 
 function Remove-OldFiles {
     [CmdletBinding()]
+    [OutputType([int])]
     param (
         [Parameter(Mandatory=$true)]
         [string]$Path,

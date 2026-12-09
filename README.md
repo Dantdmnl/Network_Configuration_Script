@@ -1,16 +1,27 @@
 # Network Configuration Menu Script
 
-![Network Configuration Menu](Network_Configuration_Menu.png)
+![The window in the Windows 11 style](docs/assets/gui.png)
 
 ## Description
 
-A Windows PowerShell 5.1 script for managing IPv4 network settings with opt-in logging and IP masking. Features static IP/DHCP configuration, IP profiles, live network monitoring, diagnostics, subnet tools, MAC vendor lookup, managed backups, and log retention.
+A Windows PowerShell 5.1 script for managing IPv4 network settings with opt-in logging and IP masking. Use it from a window or from the console menu. Features static IP/DHCP configuration, IP profiles, live network monitoring, diagnostics, subnet tools, MAC vendor lookup, managed backups, and log retention.
+
+Documentation: <https://dantdmnl.github.io/Network_Configuration_Script/>
 
 **Version**: 3.0
 
 Profile and manual static reapplication, static-to-DHCP, and DHCP-to-static have been confirmed by user testing on a Proxmox Windows VM. Reboot persistence and the remaining live release checks are tracked in [Debug/TESTING.md](Debug/TESTING.md).
 
 ## Key Features
+
+### Window or console
+
+The script opens a window or the console menu; at startup it asks which, and you can make the choice permanent. Both use the same validation, backups and recovery.
+
+- **Window**: adapter list with status, IPv4 address and mode; details per adapter (addresses, gateway, DNS, DHCP lease, Wi-Fi signal, traffic); Configure IP, Use DHCP, Renew lease and Test connection; tools (ping, DNS lookup, traceroute, TCP port check, ARP table, subnet calculator, MAC vendor lookup, DNS cache flush); IP profiles; privacy controls and preferences; an Activity pane that reports adapter changes while the window is open
+- **Looks**: *Modern* uses the Windows 11 style (Mica, light and dark mode) when PowerShell 7.5 or later is installed, and a standard Windows window otherwise. *Classic* is a compact window with grid lines
+- **Responsive**: changes and tools run in the background, so the window stays usable; it can't be closed while a change is half done
+- **Keyboard**: `Ctrl+E` Configure IP, `Ctrl+T` Test connection, `F5` Refresh, `Ctrl+,` Preferences, `Ctrl+L` switch to the console menu, `F1` shortcuts
 
 ### Network Management
 
@@ -71,6 +82,7 @@ Profile and manual static reapplication, static-to-DHCP, and DHCP-to-static have
 - `s` - Subnet calculator
 - `p` - Privacy controls
 - `u` - Check for updates
+- `g` - Open the window
 
 ## Log Viewer
 
@@ -95,6 +107,7 @@ While monitoring:
 - Windows with Windows PowerShell 5.1
 - Administrator privileges
 - Script execution policy
+- Optional: [PowerShell 7.5 or later](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows) for the Windows 11 style window. Without it the window uses the standard style; the console menu always runs in Windows PowerShell 5.1
 
 ```powershell
 Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
@@ -110,8 +123,17 @@ On configuration failure, check the displayed error and recovery result. Recover
 
 1. **Download**: Get `Network_Configuration.ps1` from [releases](https://github.com/Dantdmnl/Network_Configuration_Script/releases)
 2. **Run**: Right-click -> Run with PowerShell. If needed, the script will request administrator elevation.
-3. **First Run**: Choose whether to enable optional logging
-4. **Configure**: Follow interactive prompts
+3. **Choose**: Open the window or the console menu. Options 3 and 4 remember the choice; change it later under Preferences in the window
+4. **First Run**: Choose whether to enable optional logging
+
+Skip the question from a shortcut or a script:
+
+```powershell
+.\Network_Configuration.ps1 -StartupMode GUI   # the window
+.\Network_Configuration.ps1 -StartupMode CLI   # the console menu
+```
+
+Preferences are stored in `%APPDATA%\Network_Configuration_Script\preferences.json`.
 
 ## Development and testing
 
@@ -119,7 +141,7 @@ The downloadable script is built from the parts in `src/`; see [CONTRIBUTING.md]
 
 Run `.\scripts\check.ps1` for the same checks as CI: the build and version checks, and the complete isolated regression suite with static analysis. See [Debug/TESTING.md](Debug/TESTING.md) for dependencies, coverage, reports, and live release validation.
 
-The latest local Windows PowerShell 5.1 run passed all 11 suites, including 130 named Pester tests. Automated network tests use mocks and do not modify real adapters.
+The latest local Windows PowerShell 5.1 run passed all 11 suites, including 163 named Pester tests. Automated network tests use mocks and do not modify real adapters.
 
 ## Release history
 

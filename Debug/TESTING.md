@@ -38,10 +38,11 @@ The suite includes existing privacy, updater, network math, export, profiles, an
 - Durable route creation with the documented dual-store default, active-route collisions, asymmetric route stores, differing recovery metrics, and visible gateway provider errors. The route mock rejects explicit PersistentStore creation.
 - Input validation, subnet arithmetic, narrow subnets, prompt cancellation, corrupt profiles, file retention, unique backups, consent types, MAC cache, DNS and traceroute boundaries, TCP resource cleanup, release metadata rejection (draft, prerelease, tag, asset, digest, size, URL), update rejection, and console guards.
 - Runner crash, missing-suite, empty-suite, timeout, and successful-suite reporting.
+- The window's view model: console output conversion, adapter rows (DHCP, static, APIPA, disconnected, virtual), change events, static input checks, dialog defaults, the choice of PowerShell host for each look, relaunch arguments, preferences with damaged values, and profile saving without prompts.
 
 Networking and external-service boundaries are mocked. Tests do not change real adapter settings. Filesystem cases use isolated fixtures beneath the ignored `Debug/test-results` directory.
 
-Results include `summary.json`, per-suite logs, Pester JSON and JUnit XML. Pester command coverage uses a generated function-only copy of the application, preserving original line numbers. Startup and the interactive menu loop are excluded from execution. Coverage counts describe commands exercised by those Pester suites; they are not a claim of complete behavioral coverage. Standalone regressions exercise additional code without contributing to those counts.
+Results include `summary.json`, per-suite logs, Pester JSON and JUnit XML. Pester command coverage uses a generated function-only copy of the application, preserving original line numbers. Startup and the interactive menu loop are excluded from execution. The two window layouts (`15-gui-fluent.ps1`, `16-gui-winforms.ps1`) are loaded from a separate file that coverage does not measure: they are checked with the window checklist below. Coverage counts describe commands exercised by those Pester suites; they are not a claim of complete behavioral coverage. Standalone regressions exercise additional code without contributing to those counts.
 
 ## Release validation
 
@@ -77,5 +78,23 @@ Status reflects user-provided guest transcripts as of 2026-10-06. **Confirmed** 
 | Failed DHCP renewal and manual DNS recovery | Pending | Exercise failed renewal and static-apply recovery with a manual DNS override. |
 | Duplicate addresses, reconnects, and slow DAD | Pending | Verify failure/recovery and absence of false success banners. |
 | IPv6 DNS preservation | Pending | Compare before/after static apply, DHCP conversion, and recovery. |
+
+### Window checklist
+
+Run after changing the window parts, in each look: *Modern* with PowerShell 7.5+ installed (Windows 11 style), *Modern* without it or with Windows 11 style turned off, and *Classic*. Check light and dark mode for the Windows 11 style and at least one display scale above 100%.
+
+| Check | What to look for |
+| --- | --- |
+| Startup choice | Options 1 to 4 work; 3 and 4 are remembered; `-StartupMode GUI` and `CLI` skip the question; the console window hides while the window is open and returns with Switch to console |
+| Host switching | Windows 11 style relaunches in PowerShell 7.5+; Classic started from PowerShell 7 relaunches in Windows PowerShell 5.1; `-NoHostSwitch` stays in the current host |
+| Adapter list | All adapters listed, Connected only filters them, the selection stays on the current adapter, details match `ipconfig /all` |
+| Configure IP | Field errors appear next to the field; the warning for an address ending in .1 asks before applying; the change applies and the list refreshes |
+| Use DHCP and Renew lease | Both ask first, report the result in Activity and refresh the details |
+| Busy state | Buttons disable and the progress bar shows while a change runs; the window refuses to close until it finishes |
+| Watching | Unplugging a cable or changing an address in Windows appears in Activity within ten seconds |
+| Tools | Each tool runs, can't run twice at once, and its result can be copied |
+| Profiles | Save from Configure IP, replace after confirmation, apply, delete |
+| Privacy and preferences | Logging toggle takes effect; export, delete logs and delete all data work; a look change offers a restart |
+| Keyboard | `Ctrl+E`, `Ctrl+T`, `F5`, `Ctrl+,`, `Ctrl+L`, `F1` and Esc in dialogs |
 
 Record before/after address, route, DHCP, and DNS state, including ActiveStore and PersistentStore. Version 3.0 is published with the pending checks above documented as limits of live validation; complete them to broaden hardware and recovery coverage.

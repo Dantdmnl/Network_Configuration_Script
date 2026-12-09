@@ -33,7 +33,14 @@ function Set-StaticIP {
     
     .PARAMETER RetryDelaySeconds
         Delay in seconds between retry attempts (default: 3).
-    
+
+    .PARAMETER AcceptWarnings
+        Continue past the "address may be in use" and "address ends in .1" warnings without asking.
+        For callers that already showed these warnings to the user (the window).
+
+    .OUTPUTS
+        $true when the configuration was applied and verified, otherwise $false.
+
     .EXAMPLE
         Set-StaticIP -InterfaceName "Ethernet0" -IPAddress "192.168.1.100" -SubnetMask "24" -Gateway "192.168.1.1" -PrimaryDNS "1.1.1.1"
     
@@ -66,7 +73,9 @@ function Set-StaticIP {
         [int]$MaxRetries = 2,
         
         [ValidateRange(1,30)]
-        [int]$RetryDelaySeconds = 3
+        [int]$RetryDelaySeconds = 3,
+
+        [switch]$AcceptWarnings
     )
 
     Write-Host "Configuring static IP..." -ForegroundColor Cyan
@@ -138,10 +147,10 @@ function Set-StaticIP {
         Write-Host "  Checking for IP conflicts..." -ForegroundColor Gray
         if (Test-IPConflict -IPAddress $IPAddress -InterfaceName $InterfaceName) {
             Write-Host "  [WARNING] IP address $IPAddress may already be in use." -ForegroundColor Yellow
-            if (-not (Read-YesNo -Prompt "Continue anyway?" -Default $false)) {
+            if (-not $AcceptWarnings -and -not (Read-YesNo -Prompt "Continue anyway?" -Default $false)) {
                 Write-Host "  Configuration cancelled by user due to IP conflict" -ForegroundColor Yellow
                 Write-LogMessage -Message "Configuration cancelled by user after IP conflict was detected for $IPAddress" -Level "INFO"
-                return
+                return $false
             }
         }
         
@@ -190,31 +199,31 @@ function Set-StaticIP {
         if ($Gateway -and $IPAddress -eq $Gateway) {
             Write-Host "`n[ERROR] Cannot set IP address to the gateway address ($Gateway)" -ForegroundColor Red
             Write-LogMessage -Message "Invalid configuration: IP address ($IPAddress) matches gateway address ($Gateway)" -Level "ERROR"
-            return
+            return $false
         }
         
         # Check if IP is the network address for this subnet
         if ($prefixLength -lt 31 -and $ipDetails.IPValue -eq $ipDetails.NetworkValue) {
             Write-Host "`n[ERROR] Cannot set IP to network address ($($ipDetails.NetworkAddress)/$prefixLength)" -ForegroundColor Red
             Write-LogMessage -Message "Invalid configuration: IP address ($IPAddress) is the network address for /$prefixLength" -Level "ERROR"
-            return
+            return $false
         }
         
         # Check if IP is the broadcast address for this subnet
         if ($prefixLength -lt 31 -and $ipDetails.IPValue -eq $ipDetails.BroadcastValue) {
             Write-Host "`n[ERROR] Cannot set IP to broadcast address ($($ipDetails.BroadcastAddress)/$prefixLength)" -ForegroundColor Red
             Write-LogMessage -Message "Invalid configuration: IP address ($IPAddress) is the broadcast address for /$prefixLength" -Level "ERROR"
-            return
+            return $false
         }
         
         # Check if IP is .1 when it shouldn't be (common mistake - user enters gateway by accident)
         $lastOctet = [int]$ipOctets[3]
         if ($lastOctet -eq 1 -and $Gateway -and $Gateway -ne "$base.1") {
             Write-Host "`n[WARN] IP ends in .1 but gateway is $Gateway - is this intentional?" -ForegroundColor Yellow
-            if (-not (Read-YesNo -Prompt "Continue with IP $IPAddress and gateway $Gateway?" -Default $false)) {
+            if (-not $AcceptWarnings -and -not (Read-YesNo -Prompt "Continue with IP $IPAddress and gateway $Gateway?" -Default $false)) {
                 Write-Host "`n[ABORT] Configuration cancelled by user" -ForegroundColor Yellow
                 Write-LogMessage -Message "Configuration cancelled by user after .1 IP confirmation prompt for $IPAddress" -Level "INFO"
-                return
+                return $false
             }
         }
 

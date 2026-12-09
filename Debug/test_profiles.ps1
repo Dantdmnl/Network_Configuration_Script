@@ -6,7 +6,7 @@ $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($sourcePath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw 'Network script has parse errors.' }
 
-foreach ($name in @('Get-SafeProfileFileName', 'Write-IPProfileFile', 'Save-StaticIPConfig')) {
+foreach ($name in @('Get-SafeProfileFileName', 'Write-IPProfileFile', 'Save-IPProfile', 'Save-StaticIPConfig')) {
     $definition = $ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst]

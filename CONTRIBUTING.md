@@ -26,11 +26,39 @@ file name order into `Network_Configuration.ps1`.
 | `10-interfaces.ps1` | Adapter details, adapter selection, status line |
 | `11-monitor.ps1` | Live interface monitor |
 | `12-menu.ps1` | Main menu layout |
-| `13-entry-point.ps1` | Startup and the main menu loop |
+| `13-gui-host.ps1` | Preferences, the choice between window and console, host detection (PowerShell 7.5+ for the Windows 11 style) and relaunching |
+| `14-gui-shared.ps1` | Code both windows share: the background runner, view-model functions (adapter rows, change events, input checks) and the actions behind the buttons |
+| `15-gui-fluent.ps1` | The Windows 11 style window (WPF with `ThemeMode`, PowerShell 7.5+) |
+| `16-gui-winforms.ps1` | The standard window (Windows Forms) with the Modern and Classic looks |
+| `17-entry-point.ps1` | Startup and the main menu loop |
 
 Parts other than the header and the entry point only define functions. Each of them starts with a
 unique `#region Title` line and ends with `#endregion`; the build relies on the first line. A new
 part gets a number that puts it in the right place.
+
+## The window
+
+The window and the console menu call the same functions. Network changes, tools and refreshes run
+on a background runspace that loads the script in library mode (`$NetworkConfigLibraryMode`), so
+the window stays responsive; the window waits for the result while it keeps pumping messages.
+Code that runs there only sees what it is given through `-ArgumentList`.
+
+- Logic that can be tested goes in a pure function in `14-gui-shared.ps1` (see
+  `ConvertTo-GuiAdapterRow`, `Compare-GuiAdapterRows`, `Test-GuiStaticInput`) with Pester tests.
+- An action both windows offer goes in `14-gui-shared.ps1` as an `Invoke-Gui*` function; the
+  window parts only build controls and call it.
+- Every change goes through the same backup and recovery as the console menu.
+- Show messages with `Show-GuiMessage`, which uses the style of the window that is open.
+
+Start a window directly while you work on it:
+
+```powershell
+pwsh -STA -File .\Network_Configuration.ps1 -StartupMode GUI -NoHostSwitch        # Windows 11 style
+powershell -STA -File .\Network_Configuration.ps1 -StartupMode GUI -NoHostSwitch  # standard window
+```
+
+Window changes need the window checklist in [Debug/TESTING.md](Debug/TESTING.md): the regression
+tests cover the view model, not layouts.
 
 ## Build
 

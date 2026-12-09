@@ -146,6 +146,89 @@ function Get-CurrentIPProfileSettings {
     }
 }
 
+function Save-IPProfile {
+    <#
+    .SYNOPSIS
+        Writes an IP profile without asking anything. Returns Status (Saved, Exists, NameConflict),
+        Name, Environment and Path.
+
+    .PARAMETER Replace
+        Overwrite a profile with the same name and group. Without it, such a profile returns Exists.
+    #>
+    param (
+        [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$Name,
+        [string]$Environment,
+        [string]$Description,
+        [string]$InterfaceName,
+        [Parameter(Mandatory=$true)][string]$IPAddress,
+        [Parameter(Mandatory=$true)][string]$SubnetMask,
+        [string]$Gateway,
+        [Parameter(Mandatory=$true)][string]$PrimaryDNS,
+        [string]$SecondaryDNS,
+        [switch]$Replace
+    )
+
+    $Name = $Name.Trim()
+    $Environment = if ([string]::IsNullOrWhiteSpace($Environment)) { 'General' } else { $Environment.Trim() }
+    if (-not (Test-Path $profilesPath)) {
+        New-Item -Path $profilesPath -ItemType Directory -Force | Out-Null
+    }
+    $safeName = Get-SafeProfileFileName -Name "$Environment-$Name"
+    $profilePath = Join-Path $profilesPath "$safeName.json"
+    $now = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $createdAt = $now
+    $result = [pscustomobject]@{ Status = 'Saved'; Name = $Name; Environment = $Environment; Path = $profilePath }
+
+    if (Test-Path -LiteralPath $profilePath) {
+        # Unreadable profiles are never overwritten: the error reaches the caller.
+        $existingProfile = Get-Content -LiteralPath $profilePath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($existingProfile.Name -ne $Name -or $existingProfile.Environment -ne $Environment) {
+            $result.Status = 'NameConflict'
+            return $result
+        }
+        if (-not $Replace) {
+            $result.Status = 'Exists'
+            return $result
+        }
+        if ($existingProfile.CreatedAt) { $createdAt = $existingProfile.CreatedAt }
+    }
+
+    $profileRecord = [ordered]@{
+        FormatVersion = 1
+        Name = $Name
+        Environment = $Environment
+        Description = $Description
+        InterfaceName = $InterfaceName
+        IPAddress = $IPAddress
+        SubnetMask = $SubnetMask
+        Gateway = $Gateway
+        PrimaryDNS = $PrimaryDNS
+        SecondaryDNS = $SecondaryDNS
+        CreatedAt = $createdAt
+        UpdatedAt = $now
+        ScriptVersion = $script:ScriptVersion
+    }
+    Write-IPProfileFile -Path $profilePath -Json ($profileRecord | ConvertTo-Json -Depth 4)
+    Write-LogMessage -Message "IP profile saved: $Name ($Environment)" -Level "INFO"
+    return $result
+}
+
+function Remove-IPProfile {
+    <#
+    .SYNOPSIS
+        Deletes one profile file from the profiles folder. Returns $true when it was deleted.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$Path)
+    $profilesRoot = [System.IO.Path]::GetFullPath($profilesPath).TrimEnd('\') + '\'
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    if (-not $fullPath.StartsWith($profilesRoot, [StringComparison]::OrdinalIgnoreCase) -or $fullPath -notlike '*.json') {
+        throw "Not a profile in the profiles folder: $Path"
+    }
+    $removed = Remove-LocalItemSafe -Path $fullPath -DisplayName (Split-Path -Leaf $fullPath)
+    if ($removed) { Write-LogMessage -Message "IP profile deleted: $(Split-Path -Leaf $fullPath)" -Level "INFO" }
+    return [bool]$removed
+}
+
 # Function to save static IP configuration
 function Save-StaticIPConfig {
     param (
@@ -177,52 +260,33 @@ function Save-StaticIPConfig {
     }
 
     $description = (Read-Host "Short note (optional)").Trim()
-    $safeName = Get-SafeProfileFileName -Name "$environment-$profileName"
-    $profilePath = Join-Path $profilesPath "$safeName.json"
-    $now = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $profileSettings = @{
+        Name = $profileName; Environment = $environment; Description = $description; InterfaceName = $InterfaceName
+        IPAddress = $IPAddress; SubnetMask = $SubnetMask; Gateway = $Gateway; PrimaryDNS = $PrimaryDNS; SecondaryDNS = $SecondaryDNS
+    }
 
-    $createdAt = $now
-    if (Test-Path $profilePath) {
-        try {
-            $existingProfile = Get-Content -Path $profilePath -Raw -ErrorAction Stop | ConvertFrom-Json
-            if ($existingProfile.Name -ne $profileName -or $existingProfile.Environment -ne $environment) {
-                Write-Host "A different profile already uses this filename. Choose another name or group." -ForegroundColor Yellow
-                return
-            }
+    try {
+        $saved = Save-IPProfile @profileSettings
+        if ($saved.Status -eq 'Exists') {
             if (-not (Read-YesNo -Prompt "Replace existing profile '$profileName'?" -Default $false)) {
                 Write-Host "Profile save cancelled." -ForegroundColor Yellow
                 return
             }
-            if ($existingProfile.CreatedAt) { $createdAt = $existingProfile.CreatedAt }
-        } catch {
-            Write-Host "Existing profile could not be read; it was not overwritten: $_" -ForegroundColor Red
-            Write-LogMessage -Message "Existing profile could not be read before overwrite: $_" -Level "WARN"
-            return
+            $saved = Save-IPProfile @profileSettings -Replace
         }
+    } catch {
+        Write-Host "Existing profile could not be read; it was not overwritten: $_" -ForegroundColor Red
+        Write-LogMessage -Message "Existing profile could not be read before overwrite: $_" -Level "WARN"
+        return
+    }
+    if ($saved.Status -eq 'NameConflict') {
+        Write-Host "A different profile already uses this filename. Choose another name or group." -ForegroundColor Yellow
+        return
     }
 
-    $profileRecord = [ordered]@{
-        FormatVersion = 1
-        Name = $profileName
-        Environment = $environment
-        Description = $description
-        InterfaceName = $InterfaceName
-        IPAddress = $IPAddress
-        SubnetMask = $SubnetMask
-        Gateway = $Gateway
-        PrimaryDNS = $PrimaryDNS
-        SecondaryDNS = $SecondaryDNS
-        CreatedAt = $createdAt
-        UpdatedAt = $now
-        ScriptVersion = $script:ScriptVersion
-    }
-
-    Write-IPProfileFile -Path $profilePath -Json ($profileRecord | ConvertTo-Json -Depth 4)
-
-    Write-LogMessage -Message "IP profile saved: $profileName ($environment)" -Level "INFO"
     Write-Host "[OK] Profile saved: $profileName" -ForegroundColor Green
-    Write-Host "  Group: $environment" -ForegroundColor Gray
-    Write-Host "  File : $profilePath" -ForegroundColor Gray
+    Write-Host "  Group: $($saved.Environment)" -ForegroundColor Gray
+    Write-Host "  File : $($saved.Path)" -ForegroundColor Gray
 }
 
 # Function to load static IP configuration
@@ -350,7 +414,7 @@ function Read-IPConfigurationSettings {
         $prefixLengthForGateway = Get-PrefixLength -SubnetInput $SubnetMask
         
         # Suggest and validate Gateway
-        $suggestedGateways = Get-SuggestedGateway -IPAddress $IPAddress -PrefixLength $prefixLengthForGateway
+        $suggestedGateways = @(Get-SuggestedGateway -IPAddress $IPAddress -PrefixLength $prefixLengthForGateway)
         $defaultGateway = if ($suggestedGateways.Count -gt 0) { $suggestedGateways[0] } else { $null }
         if ($defaultGateway) {
             Write-Host "Suggested Gateways: $($suggestedGateways -join ', ')" -ForegroundColor Yellow

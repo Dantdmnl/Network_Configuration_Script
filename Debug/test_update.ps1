@@ -7,7 +7,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($sourcePath, [r
 if ($parseErrors) { throw 'Network script has parse errors.' }
 
 foreach ($name in @('New-ManagedBackupPath', 'ConvertTo-NetworkScriptReleaseInfo', 'Get-NetworkScriptRelease',
-        'Get-NetworkScriptFileVersion', 'Install-NetworkScriptUpdate', 'Update-NetworkScript')) {
+        'Get-NetworkScriptFileVersion', 'Install-NetworkScriptUpdate', 'Install-NetworkScriptRelease', 'Update-NetworkScript')) {
     $definition = $ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst]

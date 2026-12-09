@@ -2,10 +2,24 @@
 
 # Everything above only defines functions; startup runs from here.
 
+# The window's background runner loads this file for its functions only.
+if ($script:LibraryMode) { return }
+
+# Open the window or the console menu: -StartupMode, then the saved preference, then ask.
+$startMode = if ($StartupMode) { $StartupMode } else { (Get-NetworkPreferences).PreferredMode }
+if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode }
+if ($startMode -eq 'GUI') {
+    $guiResult = Start-GuiMode -NoHostSwitch:$NoHostSwitch
+    if ($guiResult -in @('Closed', 'Relaunched')) { return }
+}
+
 # Check GDPR consent on script start
 Get-GDPRConsent
 
-Invoke-StartupHousekeeping
+if (-not $script:HousekeepingDone) {
+    Invoke-StartupHousekeeping
+    $script:HousekeepingDone = $true
+}
 Write-LogMessage -Message "Script initialized." -Level "INFO"
 
 # Load and verify the saved adapter
@@ -384,6 +398,17 @@ while ($true) {
                 Write-LogMessage -Message "Error getting interface info: $_" -Level "ERROR"
             }
             Read-Host "`nPress Enter to continue"
+        }
+        "g" {
+            $guiResult = Start-GuiMode
+            if ($guiResult -in @('Closed', 'Relaunched')) { return }
+            if ($guiResult -eq 'Unavailable') { Read-Host "`nPress Enter to continue" | Out-Null }
+            # The window may have selected another adapter.
+            $savedInterface = Get-SavedInterface
+            if ($savedInterface -and (Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($savedInterface)) -ErrorAction SilentlyContinue)) {
+                $interfaceName = $savedInterface
+                $host.UI.RawUI.WindowTitle = "Network Configuration - $interfaceName"
+            }
         }
         "0" {
             Write-Host "`n[OK] Exiting Network Configuration Manager..." -ForegroundColor Cyan

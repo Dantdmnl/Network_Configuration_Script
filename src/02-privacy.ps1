@@ -1,23 +1,48 @@
 #region Privacy controls
 
 # Function to check and request GDPR consent
-function Get-GDPRConsent {
-    if (Test-Path $script:ConsentPath) {
-        try {
-            $consentData = Get-Content $script:ConsentPath -Raw | ConvertFrom-Json
-            if ($consentData.LoggingConsent -isnot [bool]) {
-                throw 'Stored logging consent must be a JSON boolean; request explicit consent again.'
-            }
-            $script:LoggingConsent = $consentData.LoggingConsent
-            # Existing consent files may contain false; current consent always promises masked logs.
-            $script:PseudonymizeData = $true
-            return
-        } catch {
-            # Invalid consent file, request new consent (will continue to show privacy notice)
-            Write-Verbose "Consent file is invalid or corrupted: $_"
+function Import-GDPRConsent {
+    <#
+    .SYNOPSIS
+        Loads a saved logging choice. Returns $true when one was found, $false when the user
+        still has to be asked (no file, or a file that is not a valid record).
+    #>
+    if (-not (Test-Path -LiteralPath $script:ConsentPath)) { return $false }
+    try {
+        $consentData = Get-Content -LiteralPath $script:ConsentPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($consentData.LoggingConsent -isnot [bool]) {
+            throw 'Stored logging consent must be a JSON boolean; request explicit consent again.'
         }
+        $script:LoggingConsent = $consentData.LoggingConsent
+        # Existing consent files may contain false; current consent always promises masked logs.
+        $script:PseudonymizeData = $true
+        return $true
+    } catch {
+        Write-Verbose "Consent file is invalid or corrupted: $_"
+        return $false
     }
-    
+}
+
+function Set-LoggingConsent {
+    <#
+    .SYNOPSIS
+        Records the user's logging choice and applies it to this session.
+    #>
+    param ([Parameter(Mandatory=$true)][bool]$Enabled)
+    $script:LoggingConsent = $Enabled
+    $script:PseudonymizeData = $true
+    $consentData = @{
+        LoggingConsent = $Enabled
+        PseudonymizeData = $true
+        ConsentDate = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        Version = $script:ScriptVersion
+    }
+    $consentData | ConvertTo-Json | Set-Content -Path $script:ConsentPath -Encoding UTF8
+}
+
+function Get-GDPRConsent {
+    if (Import-GDPRConsent) { return }
+
     # Show privacy notice
     Clear-Host
     Write-Host "===========================================================================" -ForegroundColor Cyan
@@ -52,26 +77,12 @@ function Get-GDPRConsent {
     Write-Host ""
     
     if (Read-YesNo -Prompt "Do you consent to logging with data pseudonymization?" -Default $false) {
-        $script:LoggingConsent = $true
-        $consentData = @{
-            LoggingConsent = $true
-            PseudonymizeData = $true
-            ConsentDate = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-            Version = $script:ScriptVersion
-        }
-        $consentData | ConvertTo-Json | Set-Content -Path $script:ConsentPath -Encoding UTF8
+        Set-LoggingConsent -Enabled $true
         Write-Host ""
         Write-Host "[OK] Thank you. Logging enabled with data pseudonymization." -ForegroundColor Green
         Write-Host "  You can manage your data via the 'Privacy & Data' menu option." -ForegroundColor Gray
     } else {
-        $script:LoggingConsent = $false
-        $consentData = @{
-            LoggingConsent = $false
-            PseudonymizeData = $true
-            ConsentDate = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-            Version = $script:ScriptVersion
-        }
-        $consentData | ConvertTo-Json | Set-Content -Path $script:ConsentPath -Encoding UTF8
+        Set-LoggingConsent -Enabled $false
         Write-Host ""
         Write-Host "[OK] Logging disabled. The script will function normally." -ForegroundColor Yellow
     }
@@ -247,34 +258,73 @@ function Remove-AllLogs {
     Write-Host ""
     
     if (Read-YesNo -Prompt "Delete logs and consent record?" -Default $false) {
-        $deletedCount = 0
-        
-        # Delete main log file
-        if (Remove-LocalItemSafe -Path $script:LogFile -DisplayName "main log file") {
-            $deletedCount++
-        }
-        
-        # Delete rotated logs
-        $logArchivePattern = "$($script:LogFileName).*"
-        foreach ($archiveLog in @(Get-ChildItem -Path $script:AppDataDir -Filter $logArchivePattern -File -ErrorAction SilentlyContinue)) {
-            if (Remove-LocalItemSafe -Path $archiveLog.FullName -DisplayName "log archive $($archiveLog.Name)") {
-                $deletedCount++
-            }
-        }
-        
-        # Delete consent file
-        if (Remove-LocalItemSafe -Path $script:ConsentPath -DisplayName "consent record") {
-            $deletedCount++
-        }
-        
-        $script:LoggingConsent = $false
-        
+        $deletedCount = Clear-NetworkLogFiles
         Write-Host ""
         Write-Host "[OK] Successfully deleted $deletedCount log file(s)" -ForegroundColor Green
         Write-Host "  Your data has been erased." -ForegroundColor Green
     } else {
         Write-Host "[X] Deletion cancelled" -ForegroundColor Yellow
     }
+}
+
+function Clear-NetworkLogFiles {
+    <#
+    .SYNOPSIS
+        Deletes the log, its rotated archives and the consent record. Returns the number deleted.
+    #>
+    $deletedCount = 0
+    if (Remove-LocalItemSafe -Path $script:LogFile -DisplayName "main log file") { $deletedCount++ }
+    foreach ($archiveLog in @(Get-ChildItem -Path $script:AppDataDir -Filter "$($script:LogFileName).*" -File -ErrorAction SilentlyContinue)) {
+        if (Remove-LocalItemSafe -Path $archiveLog.FullName -DisplayName "log archive $($archiveLog.Name)") { $deletedCount++ }
+    }
+    if (Remove-LocalItemSafe -Path $script:ConsentPath -DisplayName "consent record") { $deletedCount++ }
+    $script:LoggingConsent = $false
+    return $deletedCount
+}
+
+function Clear-NetworkLocalData {
+    <#
+    .SYNOPSIS
+        Deletes all local data (logs, consent, preferences, selected adapter, profiles, backups).
+        Returns the number of items deleted. The script file itself stays.
+    #>
+    $deletedCount = 0
+    $pathsToDelete = @(
+        $script:LogFile,
+        $script:ConfigPath,
+        $script:VersionPath,
+        $script:InterfacePath,
+        $script:ConsentPath,
+        $script:PreferencesPath
+    )
+
+    foreach ($path in $pathsToDelete) {
+        if ($path -and (Remove-LocalItemSafe -Path $path)) {
+            $deletedCount++
+        }
+    }
+
+    foreach ($file in @(Get-ChildItem -Path $script:AppDataDir -Filter "$($script:LogFileName).*" -File -ErrorAction SilentlyContinue)) {
+        if (Remove-LocalItemSafe -Path $file.FullName -DisplayName $file.Name) {
+            $deletedCount++
+        }
+    }
+
+    foreach ($directory in @($script:ProfilesPath, $script:BackupsPath)) {
+        if (Remove-LocalItemSafe -Path $directory -Recurse) {
+            $deletedCount++
+        }
+    }
+
+    foreach ($directory in @($script:ProfilesPath, $script:BackupsPath)) {
+        if (-not (Test-Path $directory)) {
+            New-Item -Path $directory -ItemType Directory -Force | Out-Null
+        }
+    }
+
+    $script:LoggingConsent = $false
+    $script:PseudonymizeData = $true
+    return $deletedCount
 }
 
 function Remove-AllLocalData {
@@ -297,43 +347,7 @@ function Remove-AllLocalData {
         return
     }
 
-    $deletedCount = 0
-    $pathsToDelete = @(
-        $script:LogFile,
-        $script:ConfigPath,
-        $script:VersionPath,
-        $script:InterfacePath,
-        $script:ConsentPath
-    )
-
-    foreach ($path in $pathsToDelete) {
-        if (Remove-LocalItemSafe -Path $path) {
-            $deletedCount++
-        }
-    }
-
-    foreach ($filter in @("$($script:LogFileName).*")) {
-        foreach ($file in @(Get-ChildItem -Path $script:AppDataDir -Filter $filter -File -ErrorAction SilentlyContinue)) {
-            if (Remove-LocalItemSafe -Path $file.FullName -DisplayName $file.Name) {
-                $deletedCount++
-            }
-        }
-    }
-
-    foreach ($directory in @($script:ProfilesPath, $script:BackupsPath)) {
-        if (Remove-LocalItemSafe -Path $directory -Recurse) {
-            $deletedCount++
-        }
-    }
-
-    foreach ($directory in @($script:ProfilesPath, $script:BackupsPath)) {
-        if (-not (Test-Path $directory)) {
-            New-Item -Path $directory -ItemType Directory -Force | Out-Null
-        }
-    }
-
-    $script:LoggingConsent = $false
-    $script:PseudonymizeData = $true
+    $deletedCount = Clear-NetworkLocalData
 
     Write-Host ""
     Write-Host "[OK] Deleted $deletedCount local data item(s)" -ForegroundColor Green
@@ -353,15 +367,7 @@ function Update-GDPRConsent {
     }
     Write-Host ""
     
-    $script:LoggingConsent = Read-YesNo -Prompt "Enable logging?" -Default $script:LoggingConsent
-    
-    $consentData = @{
-        LoggingConsent = $script:LoggingConsent
-        PseudonymizeData = $true
-        ConsentDate = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-        Version = $script:ScriptVersion
-    }
-    $consentData | ConvertTo-Json | Set-Content -Path $script:ConsentPath -Encoding UTF8
+    Set-LoggingConsent -Enabled (Read-YesNo -Prompt "Enable logging?" -Default $script:LoggingConsent)
     
     Write-Host ""
     if ($script:LoggingConsent) {
@@ -375,7 +381,9 @@ function Update-GDPRConsent {
 function Export-UserData {
     param (
         [string]$ExportDirectory = [Environment]::GetFolderPath('Desktop'),
-        [string]$TemporaryRoot = [System.IO.Path]::GetTempPath()
+        [string]$TemporaryRoot = [System.IO.Path]::GetTempPath(),
+        # The window asks its own questions: skip the prompt, return the archive path and let errors through.
+        [switch]$NoPrompt
     )
 
     Write-Host ""
@@ -384,6 +392,7 @@ function Export-UserData {
 
     $tempDir = $null
     $exportPath = $null
+    $exported = $false
     try {
         if (-not (Test-Path -LiteralPath $ExportDirectory -PathType Container)) {
             throw "Export directory does not exist: $ExportDirectory"
@@ -401,7 +410,8 @@ function Export-UserData {
             @{Path = $script:LogFile; Name = "logs\network_config.log"},
             @{Path = $script:ConfigPath; Name = "config\IPConfiguration.xml"},
             @{Path = $script:ConsentPath; Name = "consent\gdpr_consent.txt"},
-            @{Path = $script:InterfacePath; Name = "config\selected_interface.txt"}
+            @{Path = $script:InterfacePath; Name = "config\selected_interface.txt"},
+            @{Path = $script:PreferencesPath; Name = "config\preferences.json"}
         )
         
         foreach ($file in $filesToExport) {
@@ -484,15 +494,18 @@ https://github.com/Dantdmnl/Network_Configuration_Script
         Write-Host "[OK] Data exported successfully!" -ForegroundColor Green
         Write-Host "  Location: $exportPath" -ForegroundColor Cyan
         Write-Host ""
-        
-        if (Read-YesNo -Prompt "Open export location?" -Default $false) {
+        $exported = $true
+
+        if (-not $NoPrompt -and (Read-YesNo -Prompt "Open export location?" -Default $false)) {
             Start-Process -FilePath "explorer.exe" -ArgumentList "/select,`"$exportPath`""
         }
     } catch {
         Write-Host "[X] Error exporting data: $_" -ForegroundColor Red
+        Write-LogMessage -Message "Data export failed: $($_.Exception.Message)" -Level "ERROR"
         if ($exportPath -and (Test-Path -LiteralPath $exportPath)) {
             Remove-Item -LiteralPath $exportPath -Force -ErrorAction SilentlyContinue
         }
+        if ($NoPrompt) { throw }
     } finally {
         if ($tempDir -and (Test-Path -LiteralPath $tempDir)) {
             $resolvedTempDir = [System.IO.Path]::GetFullPath($tempDir)
@@ -506,5 +519,6 @@ https://github.com/Dantdmnl/Network_Configuration_Script
             }
         }
     }
+    if ($NoPrompt -and $exported) { return $exportPath }
 }
 #endregion

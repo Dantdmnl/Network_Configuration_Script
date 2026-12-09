@@ -133,6 +133,25 @@ function Install-NetworkScriptUpdate {
     }
 }
 
+function Install-NetworkScriptRelease {
+    <#
+    .SYNOPSIS
+        Backs up the running script, installs a verified release over it, applies backup retention
+        and records the new version. Returns the backup path. Errors leave the script unchanged.
+    #>
+    param (
+        [Parameter(Mandatory=$true)]$Release,
+        [Parameter(Mandatory=$true)][string]$CurrentScriptPath
+    )
+    $backupPath = New-ManagedBackupPath -BaseName "script_update" -Extension "ps1"
+    $null = Install-NetworkScriptUpdate -Release $Release -CurrentScriptPath $CurrentScriptPath -BackupPath $backupPath
+    Invoke-BackupRetention -Filter "script_update_*.ps1"
+    Write-LogMessage -Message "A backup of the current script has been saved as $backupPath." -Level "INFO"
+    Set-Content -Path $script:VersionPath -Value $Release.Version.ToString()
+    Write-LogMessage -Message "The script has been updated successfully to version $($Release.Version)." -Level "INFO"
+    return $backupPath
+}
+
 function Update-NetworkScript {
     param (
         [string]$CurrentScriptPath
@@ -222,20 +241,14 @@ function Update-NetworkScript {
     try {
         Write-Host "Downloading and verifying the release..." -ForegroundColor Yellow
         # Back up the current script in the managed backup folder.
-        $BackupPath = New-ManagedBackupPath -BaseName "script_update" -Extension "ps1"
-        $null = Install-NetworkScriptUpdate -Release $release -CurrentScriptPath $CurrentScriptPath -BackupPath $BackupPath
+        $BackupPath = Install-NetworkScriptRelease -Release $release -CurrentScriptPath $CurrentScriptPath
     } catch {
         Write-Host "Update failed: $($_.Exception.Message) The script was not changed." -ForegroundColor Red
         Write-LogMessage -Message "Update to $remoteVersion failed: $($_.Exception.Message)" -Level "ERROR"
         return
     }
 
-    Invoke-BackupRetention -Filter "script_update_*.ps1"
     Write-Host "A backup of the current script has been saved as $BackupPath." -ForegroundColor Yellow
-    Write-LogMessage -Message "A backup of the current script has been saved as $BackupPath." -Level "INFO"
-
-    Set-Content -Path $versionFilePath -Value $remoteVersion
     Write-Host "The script has been updated successfully to version $remoteVersion. Rerun the script to apply the update." -ForegroundColor Green
-    Write-LogMessage -Message "The script has been updated successfully to version $remoteVersion." -Level "INFO"
 }
 #endregion

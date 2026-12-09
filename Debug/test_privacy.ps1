@@ -6,7 +6,7 @@ $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw "Network script has parse errors." }
 
-foreach ($name in @('Get-GDPRConsent', 'Hide-IPAddress', 'Write-LogMessage')) {
+foreach ($name in @('Get-GDPRConsent', 'Import-GDPRConsent', 'Set-LoggingConsent', 'Hide-IPAddress', 'Write-LogMessage')) {
     $definition = $ast.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst]

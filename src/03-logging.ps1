@@ -139,6 +139,7 @@ function Open-LogFile {
 
 function Get-NetworkLogEntries {
     [CmdletBinding()]
+    [OutputType([object[]])]
     param (
         [string]$LogPath = $script:LogFile,
         [ValidateRange(0,100)][int]$MaxArchives = $script:MaxLogArchives,

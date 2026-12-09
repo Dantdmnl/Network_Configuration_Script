@@ -60,6 +60,65 @@ function Test-SystemDNSResolution {
     return $false
 }
 
+function Get-IPv4PingStatistics {
+    <#
+    .SYNOPSIS
+        Pings one or more IPv4 hosts and returns one result per target: Target, Sent, Received,
+        Minimum, Maximum and Average (milliseconds; $null when nothing came back).
+
+    .DESCRIPTION
+        Uses System.Net.NetworkInformation.Ping, which behaves the same in Windows PowerShell 5.1
+        and PowerShell 7 (Test-Connection returns different objects in each). All targets are
+        pinged at the same time, once per round.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory=$true)][string[]]$Target,
+        [ValidateRange(1,10)][int]$Count = 2,
+        [ValidateRange(100,5000)][int]$TimeoutMs = 1000
+    )
+
+    $targets = @($Target | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    $times = @{}
+    foreach ($name in $targets) { $times[$name] = New-Object System.Collections.Generic.List[long] }
+    for ($round = 1; $round -le $Count; $round++) {
+        $pending = @()
+        foreach ($name in $targets) {
+            $ping = New-Object System.Net.NetworkInformation.Ping
+            try { $pending += [pscustomobject]@{ Target = $name; Ping = $ping; Task = $ping.SendPingAsync($name, $TimeoutMs) } }
+            catch {
+                $ping.Dispose()
+                Write-LogMessage -Message "Ping to $name could not start: $($_.Exception.Message)" -Level "DEBUG"
+            }
+        }
+        foreach ($item in $pending) {
+            try {
+                # The timeout covers name resolution as well; a reply never takes longer than this.
+                if ($item.Task.Wait($TimeoutMs + 2000) -and $item.Task.Result.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                    $times[$item.Target].Add($item.Task.Result.RoundtripTime)
+                }
+            } catch {
+                Write-LogMessage -Message "Ping to $($item.Target) failed: $($_.Exception.InnerException.Message)" -Level "DEBUG"
+            } finally {
+                $item.Ping.Dispose()
+            }
+        }
+    }
+
+    foreach ($name in $targets) {
+        $replies = $times[$name]
+        $measure = if ($replies.Count) { $replies | Measure-Object -Minimum -Maximum -Average } else { $null }
+        [pscustomobject]@{
+            Target = $name
+            Sent = $Count
+            Received = $replies.Count
+            Minimum = if ($measure) { [long]$measure.Minimum } else { $null }
+            Maximum = if ($measure) { [long]$measure.Maximum } else { $null }
+            Average = if ($measure) { [math]::Round($measure.Average, 1) } else { $null }
+        }
+    }
+}
+
 function Invoke-DontFragmentPing {
     <#
     .SYNOPSIS
@@ -319,10 +378,7 @@ function Test-NetworkConnectivity {
         [ValidateNotNullOrEmpty()]
         [string]$InterfaceName,
         
-        [bool]$QuickTest = $false,
-        
-        [ValidateRange(5,120)]
-        [int]$TimeoutSeconds = 30
+        [bool]$QuickTest = $false
     )
 
     Write-Host "Performing network connectivity test on interface: $InterfaceName" -ForegroundColor Cyan
@@ -377,30 +433,18 @@ function Test-NetworkConnectivity {
         Write-Host "`nTesting Gateway connectivity..." -ForegroundColor Yellow
         Write-Host "Gateway: $gateway" -ForegroundColor White
 
-        try {
-            $pingCount = if ($QuickTest) { 2 } else { 4 }
-            $gatewayResult = Test-Connection -ComputerName $gateway -Count $pingCount -ErrorAction Stop
-            
-            if ($gatewayResult) {
-                $avgMs = [math]::Round(($gatewayResult | Measure-Object -Property ResponseTime -Average).Average, 1)
-                $maxMs = ($gatewayResult | Measure-Object -Property ResponseTime -Maximum).Maximum
-                $minMs = ($gatewayResult | Measure-Object -Property ResponseTime -Minimum).Minimum
-                
-                Write-Host "[OK] Gateway is reachable" -ForegroundColor Green
-                Write-Host "  Response time: Min=$minMs ms, Max=$maxMs ms, Avg=$avgMs ms" -ForegroundColor Gray
-                
-                $testResults.Gateway = @{ 
-                    Status = "Success"; 
-                    IP = $gateway; 
-                    AvgResponseTime = $avgMs 
-                }
-                Write-LogMessage -Message "Gateway $gateway is reachable. Avg: $avgMs ms" -Level "INFO"
-            }
-        } catch {
+        $pingCount = if ($QuickTest) { 2 } else { 4 }
+        $gatewayResult = Get-IPv4PingStatistics -Target $gateway -Count $pingCount | Select-Object -First 1
+        if ($gatewayResult -and $gatewayResult.Received -gt 0) {
+            Write-Host "[OK] Gateway is reachable" -ForegroundColor Green
+            Write-Host "  Response time: Min=$($gatewayResult.Minimum) ms, Max=$($gatewayResult.Maximum) ms, Avg=$($gatewayResult.Average) ms ($($gatewayResult.Received)/$pingCount replies)" -ForegroundColor Gray
+            $testResults.Gateway = @{ Status = "Success"; IP = $gateway; AvgResponseTime = $gatewayResult.Average }
+            Write-LogMessage -Message "Gateway $gateway is reachable. Avg: $($gatewayResult.Average) ms" -Level "INFO"
+        } else {
             Write-Host "[FAIL] Gateway is unreachable" -ForegroundColor Red
-            $testResults.Gateway = @{ Status = "Failed"; IP = $gateway; Error = $_.Exception.Message }
+            $testResults.Gateway = @{ Status = "Failed"; IP = $gateway; Error = 'No reply' }
             $testResults.OverallSuccess = $false
-            Write-LogMessage -Message "Gateway $gateway is unreachable: $_" -Level "ERROR"
+            Write-LogMessage -Message "Gateway $gateway is unreachable" -Level "ERROR"
         }
     } else {
         Write-Host "`n! No default gateway configured" -ForegroundColor DarkYellow
@@ -416,62 +460,31 @@ function Test-NetworkConnectivity {
         @("1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9")
     }
     
-    $dnsJobs = @()
     $pingCount = if ($QuickTest) { 2 } else { 3 }
-    foreach ($dns in $publicDnsServers) {
-        $dnsJobs += Start-Job -ScriptBlock {
-            try {
-                $result = Test-Connection -ComputerName $using:dns -Count $using:pingCount -ErrorAction Stop
-                if ($result) {
-                    $avg = [math]::Round(($result | Measure-Object -Property ResponseTime -Average).Average, 1)
-                    return @{ Server = $using:dns; Status = "Success"; AvgResponseTime = $avg }
-                }
-            } catch {
-                return @{ Server = $using:dns; Status = "Failed"; Error = $_.Exception.Message }
-            }
-            return @{ Server = $using:dns; Status = "Failed"; Error = "No response" }
+    foreach ($result in @(Get-IPv4PingStatistics -Target $publicDnsServers -Count $pingCount)) {
+        if ($result.Received -gt 0) {
+            Write-Host "[OK] $($result.Target) - $($result.Average) ms" -ForegroundColor Green
+            $testResults.PublicDNS += @{ Server = $result.Target; Status = "Success"; AvgResponseTime = $result.Average }
+        } else {
+            Write-Host "[FAIL] $($result.Target) - No reply" -ForegroundColor Red
+            $testResults.PublicDNS += @{ Server = $result.Target; Status = "Failed"; Error = 'No reply' }
         }
-    }
-
-    # Wait for DNS tests with timeout
-    $dnsJobResults = @()
-    foreach ($job in $dnsJobs) {
-        try {
-            $result = Wait-Job $job -Timeout $TimeoutSeconds | Receive-Job
-            if ($result) {
-                $dnsJobResults += $result
-                
-                if ($result.Status -eq "Success") {
-                    Write-Host "[OK] $($result.Server) - $($result.AvgResponseTime) ms" -ForegroundColor Green
-                    $testResults.PublicDNS += $result
-                } else {
-                    Write-Host "[FAIL] $($result.Server) - Failed" -ForegroundColor Red
-                }
-            }
-        } catch {
-            Write-Host "[FAIL] DNS test timeout for job" -ForegroundColor Red
-        }
-        Remove-Job $job -Force -ErrorAction SilentlyContinue
     }
 
     # 3. Test Local DNS Servers
     if ($ipConfig.DnsServer -and $ipConfig.DnsServer.ServerAddresses) {
         Write-Host "`nTesting Local DNS servers..." -ForegroundColor Yellow
         
-        foreach ($localDns in $ipConfig.DnsServer.ServerAddresses) {
-            if (Test-ValidIPAddress -IPAddress $localDns) {
-                try {
-                    $pingCount = if ($QuickTest) { 2 } else { 3 }
-                    $result = Test-Connection -ComputerName $localDns -Count $pingCount -ErrorAction Stop
-                    
-                    if ($result) {
-                        $avg = [math]::Round(($result | Measure-Object -Property ResponseTime -Average).Average, 1)
-                        Write-Host "[OK] $localDns - $avg ms" -ForegroundColor Green
-                        $testResults.LocalDNS += @{ Server = $localDns; Status = "Success"; AvgResponseTime = $avg }
-                    }
-                } catch {
-                    Write-Host "[FAIL] $localDns - Failed" -ForegroundColor Red
-                    $testResults.LocalDNS += @{ Server = $localDns; Status = "Failed"; Error = $_.Exception.Message }
+        $localServers = @($ipConfig.DnsServer.ServerAddresses | Where-Object { Test-ValidIPAddress -IPAddress $_ })
+        if ($localServers.Count) {
+            foreach ($result in @(Get-IPv4PingStatistics -Target $localServers -Count $pingCount)) {
+                if ($result.Received -gt 0) {
+                    Write-Host "[OK] $($result.Target) - $($result.Average) ms" -ForegroundColor Green
+                    $testResults.LocalDNS += @{ Server = $result.Target; Status = "Success"; AvgResponseTime = $result.Average }
+                } else {
+                    # Many DNS servers do not answer pings; the resolution test below is what counts.
+                    Write-Host "[FAIL] $($result.Target) - No reply to ping" -ForegroundColor Red
+                    $testResults.LocalDNS += @{ Server = $result.Target; Status = "Failed"; Error = 'No reply' }
                 }
             }
         }

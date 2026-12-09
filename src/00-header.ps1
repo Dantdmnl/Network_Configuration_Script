@@ -18,9 +18,26 @@
 #   including work from robert-gaines, Jzubia, and other contributors
 #
 # This file is built from the parts in src/ by scripts/build.ps1. Edit src/, then build.
+#
+# Usage:
+#   .\Network_Configuration.ps1                    Ask whether to open the window or the console menu
+#   .\Network_Configuration.ps1 -StartupMode GUI   Open the window
+#   .\Network_Configuration.ps1 -StartupMode CLI   Open the console menu
+
+[CmdletBinding()]
+param (
+    [ValidateSet('', 'CLI', 'GUI')]
+    [string]$StartupMode = '',
+
+    # Set when the script moved itself to another PowerShell for the window; it does not move again.
+    [switch]$NoHostSwitch
+)
+
+# The GUI's background runner loads this file for its functions only ($NetworkConfigLibraryMode).
+$script:LibraryMode = [bool](Get-Variable -Name NetworkConfigLibraryMode -ValueOnly -ErrorAction SilentlyContinue)
 
 # Set console colors for better visibility
-if ($Host.UI.SupportsVirtualTerminal -or $Host.Name -eq 'ConsoleHost') {
+if (-not $script:LibraryMode -and ($Host.UI.SupportsVirtualTerminal -or $Host.Name -eq 'ConsoleHost')) {
     try {
         $Host.UI.RawUI.BackgroundColor = 'Black'
         $Host.UI.RawUI.ForegroundColor = 'Gray'
@@ -49,6 +66,9 @@ $script:InterfacePath = Join-Path $script:AppDataDir $script:InterfaceFile
 $script:ConsentPath = Join-Path $script:AppDataDir $script:ConsentFile
 $script:ProfilesPath = Join-Path $script:AppDataDir $script:ProfilesDirName
 $script:BackupsPath = Join-Path $script:AppDataDir $script:BackupsDirName
+$script:PreferencesPath = Join-Path $script:AppDataDir 'preferences.json'
+$script:ApplicationPath = $MyInvocation.MyCommand.Path
+$script:DocumentationUrl = 'https://dantdmnl.github.io/Network_Configuration_Script/'
 foreach ($directory in @($script:ProfilesPath, $script:BackupsPath)) {
     if (-not (Test-Path $directory)) {
         New-Item -Path $directory -ItemType Directory | Out-Null
@@ -98,7 +118,7 @@ try {
 }
 
 # Check for elevation and re-run as administrator if needed
-if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
+if (-not $script:LibraryMode -and -not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
     Write-Host ""
     Write-Host "Administrator privileges are required to change network adapter settings." -ForegroundColor Yellow
     Write-Host "A User Account Control prompt will open. Choose Yes to continue." -ForegroundColor Gray
@@ -107,7 +127,13 @@ if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdent
     try {
         $scriptPath = $MyInvocation.MyCommand.Definition
         $launchArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
-        Start-Process -FilePath "powershell.exe" -ArgumentList $launchArgs -Verb RunAs -WorkingDirectory $scriptDir -ErrorAction Stop | Out-Null
+        if ($StartupMode) { $launchArgs += " -StartupMode $StartupMode" }
+        if ($NoHostSwitch) { $launchArgs += ' -NoHostSwitch' }
+        # Elevate the same PowerShell that runs now. The window starts without a console window.
+        $elevatedHost = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
+        if ($StartupMode -eq 'GUI') { $launchArgs = "-STA $launchArgs" }
+        $windowStyle = if ($StartupMode -eq 'GUI') { 'Hidden' } else { 'Normal' }
+        Start-Process -FilePath $elevatedHost -ArgumentList $launchArgs -Verb RunAs -WorkingDirectory $scriptDir -WindowStyle $windowStyle -ErrorAction Stop | Out-Null
         exit
     } catch {
         Write-Host "[ERROR] The script was not started as administrator." -ForegroundColor Red
