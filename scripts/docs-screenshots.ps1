@@ -34,7 +34,9 @@ param(
     [ValidateSet('', 'fluent', 'winforms', 'cli')][string]$Mode = '',
     [string]$OutFile,
     [switch]$Dark,
-    [ValidateSet('Modern', 'Classic')][string]$Theme = 'Modern'
+    [ValidateSet('Modern', 'Classic')][string]$Theme = 'Modern',
+    # Internal: start with Hide addresses saved as on, as after a restart.
+    [switch]$HideAddresses
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,6 +86,10 @@ if (-not $Mode) {
 $dataFolder = Join-Path ([IO.Path]::GetTempPath()) ('ncs_screenshots_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $dataFolder | Out-Null
 $env:APPDATA = $dataFolder
+if ($HideAddresses) {
+    $appFolder = New-Item -ItemType Directory -Path (Join-Path $dataFolder 'Network_Configuration_Script') -Force
+    Set-Content -LiteralPath (Join-Path $appFolder.FullName 'preferences.json') -Value '{"HideAddresses":true}'
+}
 $NetworkConfigLibraryMode = $true
 . (Join-Path $root 'Network_Configuration.ps1')
 $script:LoggingConsent = $false

@@ -14,6 +14,7 @@ it. In the console menu they have their own key.
 | Subnet calculator | `S` | Network, broadcast, mask, wildcard and host range of an address |
 | MAC vendor lookup | `V` | The manufacturer of a network card |
 | Flush DNS cache | `D` | Clears the Windows DNS cache, so names are looked up again |
+| Traffic monitor | (window only; the console has the [live monitor](monitor.md)) | Download and upload speed of an adapter, with a two-minute graph. See [The window](window.md#traffic-monitor) |
 
 ## Connectivity test
 

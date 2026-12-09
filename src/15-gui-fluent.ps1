@@ -581,6 +581,160 @@ function Show-FluentToolDialog {
     [void](Show-FluentWindowDialog -Window $toolWindow)
 }
 
+function Show-FluentTrafficDialog {
+    <#
+    .SYNOPSIS
+        Traffic monitor: the download and upload speed of an adapter, live, with a graph of the
+        last two minutes. The adapter can be changed in the dialog.
+    #>
+    param ([string]$AdapterName)
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Traffic monitor" Width="700" Height="500" MinWidth="460" MinHeight="380"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
+  <Grid Margin="24,20,24,16">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <DockPanel>
+      <TextBlock Text="Traffic" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <ComboBox x:Name="AdapterBox" MinWidth="220" DisplayMemberPath="Label" ToolTip="The adapter to show"/>
+        <Button x:Name="PauseButton" Content="Pause" MinWidth="88" Margin="8,0,0,0"/>
+      </StackPanel>
+    </DockPanel>
+    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,16,0,12">
+      <StackPanel MinWidth="180">
+        <StackPanel Orientation="Horizontal">
+          <Rectangle x:Name="DownSwatch" Width="10" Height="10" RadiusX="2" RadiusY="2" Margin="0,0,6,0" VerticalAlignment="Center"/>
+          <TextBlock Text="Download" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+        </StackPanel>
+        <TextBlock x:Name="DownText" Text="-" FontSize="26" FontWeight="SemiBold"/>
+      </StackPanel>
+      <StackPanel MinWidth="180">
+        <StackPanel Orientation="Horizontal">
+          <Rectangle x:Name="UpSwatch" Width="10" Height="10" RadiusX="2" RadiusY="2" Margin="0,0,6,0" VerticalAlignment="Center"/>
+          <TextBlock Text="Upload" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+        </StackPanel>
+        <TextBlock x:Name="UpText" Text="-" FontSize="26" FontWeight="SemiBold"/>
+      </StackPanel>
+    </StackPanel>
+    <Border Grid.Row="2" CornerRadius="8" BorderThickness="1" Padding="12,8,12,6"
+            BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+      <Grid>
+        <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <Canvas x:Name="Graph" ClipToBounds="True"/>
+        <TextBlock x:Name="ScaleText" HorizontalAlignment="Left" VerticalAlignment="Top" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+        <DockPanel Grid.Row="1" Margin="0,4,0,0">
+          <TextBlock x:Name="SpanText" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+          <TextBlock Text="now" FontSize="12" HorizontalAlignment="Right" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+        </DockPanel>
+      </Grid>
+    </Border>
+    <TextBlock x:Name="SummaryText" Grid.Row="3" Margin="0,10,0,0" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+    <DockPanel Grid.Row="4" Margin="0,12,0,0" LastChildFill="False">
+      <Button x:Name="CloseButton" Content="Close" MinWidth="96" DockPanel.Dock="Right" IsCancel="True"/>
+    </DockPanel>
+  </Grid>
+</Window>
+'@
+    $trafficWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $trafficUi = @{}
+    foreach ($controlName in @('AdapterBox', 'PauseButton', 'DownSwatch', 'UpSwatch', 'DownText', 'UpText', 'Graph', 'ScaleText', 'SpanText', 'SummaryText', 'CloseButton')) {
+        $trafficUi[$controlName] = $trafficWindow.FindName($controlName)
+    }
+    $trafficState = New-GuiTrafficHistory -Name $null
+
+    # Download in the accent color, upload in orange; both readable in light and dark mode.
+    $trafficUpBrush = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.Color]::FromRgb(0xF7, 0x63, 0x0C))
+    $trafficShapes = @{
+        Grid = @(1..3 | ForEach-Object { $gridLine = New-Object System.Windows.Shapes.Line; $gridLine.StrokeThickness = 1; $gridLine.Opacity = 0.2; $gridLine.SetResourceReference([System.Windows.Shapes.Shape]::StrokeProperty, 'TextFillColorSecondaryBrush'); $gridLine })
+        DownFill = New-Object System.Windows.Shapes.Polygon
+        DownLine = New-Object System.Windows.Shapes.Polyline
+        UpLine = New-Object System.Windows.Shapes.Polyline
+    }
+    $trafficShapes.DownFill.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'AccentFillColorDefaultBrush')
+    $trafficShapes.DownFill.Opacity = 0.18
+    $trafficShapes.DownLine.SetResourceReference([System.Windows.Shapes.Shape]::StrokeProperty, 'AccentFillColorDefaultBrush')
+    $trafficShapes.DownLine.StrokeThickness = 2
+    $trafficShapes.DownLine.StrokeLineJoin = 'Round'
+    $trafficShapes.UpLine.Stroke = $trafficUpBrush
+    $trafficShapes.UpLine.StrokeThickness = 2
+    $trafficShapes.UpLine.StrokeLineJoin = 'Round'
+    $trafficUi.DownSwatch.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'AccentFillColorDefaultBrush')
+    $trafficUi.UpSwatch.Fill = $trafficUpBrush
+    foreach ($shape in @($trafficShapes.Grid) + @($trafficShapes.DownFill, $trafficShapes.DownLine, $trafficShapes.UpLine)) { [void]$trafficUi.Graph.Children.Add($shape) }
+
+    $trafficShow = {
+        $trafficWidth = $trafficUi.Graph.ActualWidth; $trafficHeight = $trafficUi.Graph.ActualHeight
+        $trafficView = Get-GuiTrafficView -History $trafficState -Width $trafficWidth -Height $trafficHeight
+        $trafficUi.DownText.Text = $trafficView.DownText
+        $trafficUi.UpText.Text = $trafficView.UpText
+        $trafficUi.ScaleText.Text = $trafficView.ScaleText
+        $trafficUi.SpanText.Text = $trafficView.SpanText
+        $trafficUi.SummaryText.Text = $(if ($trafficState.Paused) { 'Paused. ' + $trafficView.Summary } else { $trafficView.Summary })
+        for ($trafficIndex = 0; $trafficIndex -lt 3; $trafficIndex++) {
+            $trafficLine = $trafficShapes.Grid[$trafficIndex]
+            $trafficLine.X1 = 0; $trafficLine.X2 = $trafficWidth
+            $trafficLine.Y1 = $trafficLine.Y2 = [Math]::Round($trafficHeight * ($trafficIndex + 1) / 4) + 0.5
+        }
+        $trafficDown = New-Object System.Windows.Media.PointCollection
+        foreach ($trafficPoint in $trafficView.DownPoints) { $trafficDown.Add((New-Object System.Windows.Point($trafficPoint.X, $trafficPoint.Y))) }
+        $trafficUp = New-Object System.Windows.Media.PointCollection
+        foreach ($trafficPoint in $trafficView.UpPoints) { $trafficUp.Add((New-Object System.Windows.Point($trafficPoint.X, $trafficPoint.Y))) }
+        $trafficFill = New-Object System.Windows.Media.PointCollection
+        if ($trafficDown.Count -ge 2) {
+            foreach ($trafficPoint in $trafficDown) { $trafficFill.Add($trafficPoint) }
+            $trafficFill.Add((New-Object System.Windows.Point($trafficDown[$trafficDown.Count - 1].X, $trafficHeight)))
+            $trafficFill.Add((New-Object System.Windows.Point($trafficDown[0].X, $trafficHeight)))
+        }
+        $trafficShapes.DownLine.Points = $trafficDown
+        $trafficShapes.UpLine.Points = $trafficUp
+        $trafficShapes.DownFill.Points = $trafficFill
+    }
+    $trafficRead = {
+        if (-not $trafficState.Name) { return }
+        try {
+            $trafficSample = Read-GuiTrafficCounters -Name $trafficState.Name
+            if (-not $trafficSample) { $trafficState.Previous = $null; $trafficUi.SummaryText.Text = "$($trafficState.Name) is no longer available."; return }
+            [void](Add-GuiTrafficSample -History $trafficState -Sample $trafficSample)
+            & $trafficShow
+        } catch {
+            Write-LogMessage -Message "Traffic monitor could not read $($trafficState.Name): $($_.Exception.Message)" -Level "DEBUG"
+        }
+    }
+
+    $trafficAdapters = @(Get-GuiTrafficAdapters)
+    foreach ($trafficAdapter in $trafficAdapters) { [void]$trafficUi.AdapterBox.Items.Add($trafficAdapter) }
+    $trafficStart = @($trafficAdapters | Where-Object { $_.Name -eq $AdapterName })[0]
+    if (-not $trafficStart) { $trafficStart = @($trafficAdapters | Where-Object { $_.Up })[0] }
+    if (-not $trafficStart) { $trafficStart = $trafficAdapters[0] }
+    $trafficUi.AdapterBox.Add_SelectionChanged({
+        $trafficChosen = $trafficUi.AdapterBox.SelectedItem
+        Reset-GuiTrafficHistory -History $trafficState -Name $(if ($trafficChosen) { $trafficChosen.Name } else { $null })
+        & $trafficRead
+        & $trafficShow
+    })
+    if ($trafficStart) { $trafficUi.AdapterBox.SelectedItem = $trafficStart } else { $trafficUi.SummaryText.Text = 'No network adapters found.' }
+
+    $trafficTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $trafficTimer.Interval = [TimeSpan]::FromMilliseconds((Get-GuiTrafficInterval))
+    $trafficTimer.Add_Tick({ if (-not $trafficState.Paused) { & $trafficRead } })
+    $trafficUi.PauseButton.Add_Click({
+        $trafficState.Paused = -not $trafficState.Paused
+        $trafficUi.PauseButton.Content = $(if ($trafficState.Paused) { 'Resume' } else { 'Pause' })
+        # Resuming starts a new measurement: the pause is not counted as a quiet period.
+        if (-not $trafficState.Paused) { $trafficState.Previous = $null; & $trafficRead }
+        & $trafficShow
+    })
+    $trafficUi.Graph.Add_SizeChanged({ & $trafficShow })
+    $trafficUi.CloseButton.Add_Click({ $trafficWindow.Close() })
+    $trafficWindow.Add_Loaded({ $trafficTimer.Start(); & $trafficShow })
+    $trafficWindow.Add_Closed({ $trafficTimer.Stop() })
+    [void](Show-FluentWindowDialog -Window $trafficWindow)
+}
+
 function Show-FluentProfilesDialog {
     <#
     .SYNOPSIS
@@ -685,6 +839,10 @@ function Show-FluentPreferencesDialog {
       <RadioButton x:Name="ThemeClassic" GroupName="Theme" Content="Classic" Margin="0,8,0,0"/>
       <TextBlock Text="Monitoring" FontWeight="SemiBold" Margin="0,18,0,6"/>
       <CheckBox x:Name="AutoRefresh" Content="Watch adapters and report changes in Activity"/>
+      <TextBlock Text="On screen" FontWeight="SemiBold" Margin="0,18,0,6"/>
+      <CheckBox x:Name="HideAddresses" Content="Hide addresses: mask IP and MAC addresses, for screen sharing"/>
+      <TextBlock Margin="28,2,0,0" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                 Text="Stays on until you turn it off. Copy still gives the full values. Ctrl+H switches it in the window."/>
       <TextBlock Text="Updates" FontWeight="SemiBold" Margin="0,18,0,6"/>
       <TextBlock Text="Update source (GitHub owner/repository)" Margin="0,0,0,4"/>
       <Grid>
@@ -711,6 +869,7 @@ function Show-FluentPreferencesDialog {
     (& $get 'FluentStyle').IsChecked = $prefCurrent.FluentStyle
     (& $get 'FluentNote').Text = $fluent.Reason
     (& $get 'AutoRefresh').IsChecked = $prefCurrent.AutoRefresh
+    (& $get 'HideAddresses').IsChecked = $prefCurrent.HideAddresses
     (& $get 'UpdateRepository').Text = $prefCurrent.UpdateRepository
     $prefSyncSource = {
         $prefTyped = ConvertTo-NetworkScriptRepository -Text (& $get 'UpdateRepository').Text
@@ -733,7 +892,7 @@ function Show-FluentPreferencesDialog {
         $theme = if ((& $get 'ThemeClassic').IsChecked) { 'Classic' } else { 'Modern' }
         $prefRepository = Resolve-GuiUpdateRepository -Text (& $get 'UpdateRepository').Text -Current $prefCurrent.UpdateRepository
         if (-not $prefRepository) { (& $get 'UpdateRepository').Focus() | Out-Null; return }
-        $changes = @{ PreferredMode = $mode; Theme = $theme; FluentStyle = [bool](& $get 'FluentStyle').IsChecked; AutoRefresh = [bool](& $get 'AutoRefresh').IsChecked; UpdateRepository = $prefRepository }
+        $changes = @{ PreferredMode = $mode; Theme = $theme; FluentStyle = [bool](& $get 'FluentStyle').IsChecked; AutoRefresh = [bool](& $get 'AutoRefresh').IsChecked; HideAddresses = [bool](& $get 'HideAddresses').IsChecked; UpdateRepository = $prefRepository }
         try { $script:FluentPreferencesRestart = Save-GuiPreferences -Changes $changes }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
         $prefWindow.Close()
@@ -915,6 +1074,9 @@ function Show-FluentGUI {
                 <MenuItem x:Name="CtxTest" Header="Test connection" InputGestureText="Ctrl+T">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D9;"/></MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="CtxTraffic" Header="Traffic monitor...">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D2;"/></MenuItem.Icon>
+                </MenuItem>
                 <Separator/>
                 <MenuItem x:Name="CtxRename" Header="Rename..." InputGestureText="F2">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8AC;"/></MenuItem.Icon>
@@ -1048,7 +1210,7 @@ function Show-FluentGUI {
         $mainUi = @{}
         foreach ($name in @('SummaryText', 'HideDownToggle', 'CommandPanel', 'ConfigureButton', 'DhcpButton', 'RenewButton', 'TestButton', 'RefreshButton',
                 'ToolsButton', 'ToolsMenu', 'MoreButton', 'MoreProfiles', 'MorePrivacy', 'MorePreferences', 'MoreDocs', 'MoreShortcuts', 'MoreUpdates',
-                'MoreAbout', 'MoreCli', 'MoreShortcut', 'MoreHide', 'AdapterMenu', 'CtxConfigure', 'CtxDhcp', 'CtxRenew', 'CtxTest', 'CtxRename', 'CtxCopyIp',
+                'MoreAbout', 'MoreCli', 'MoreShortcut', 'MoreHide', 'AdapterMenu', 'CtxConfigure', 'CtxDhcp', 'CtxRenew', 'CtxTest', 'CtxTraffic', 'CtxRename', 'CtxCopyIp',
                 'CtxCopyMac', 'CtxCopyName', 'CtxConnections', 'DetailsScroll', 'DetailsCopyValue', 'DetailsCopyAll', 'ActivityCopy', 'ActivityCopyAll', 'ActivityClear', 'TitleText', 'ActivityRow', 'ContentGrid', 'ListCard', 'ContentSplitter', 'DetailsCard', 'AdapterList', 'ListEmpty', 'DetailsPanel', 'CopyDetailsButton', 'ClearActivityButton', 'CopyActivityButton',
                 'ActivityList', 'StatusText', 'BusyBar', 'VersionText')) {
             $mainUi[$name] = $mainWindow.FindName($name)
@@ -1284,6 +1446,11 @@ function Show-FluentGUI {
     $mainUi.TestButton.Add_Click({ & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiConnectivityTest -Row $mainState.Selected) } } })
     $mainUi.RefreshButton.Add_Click({ & $mainRunAction { & $mainRefresh -ForceDetails; Set-GuiStatus -Message 'Refreshed.' -DurationMs 2000 } })
 
+    $trafficItem = New-Object System.Windows.Controls.MenuItem
+    $trafficItem.Header = 'Traffic monitor...'
+    $trafficItem.Add_Click({ & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
+    [void]$mainUi.ToolsMenu.Items.Add($trafficItem)
+    [void]$mainUi.ToolsMenu.Items.Add((New-Object System.Windows.Controls.Separator))
     foreach ($tool in @(Get-GuiToolDefinitions)) {
         $item = New-Object System.Windows.Controls.MenuItem
         $item.Header = $tool.Title + '...'
@@ -1308,6 +1475,7 @@ function Show-FluentGUI {
             }
             $mainPreferences = Get-NetworkPreferences
             if ($mainPreferences.AutoRefresh) { $mainWatchTimer.Start() } else { $mainWatchTimer.Stop() }
+            if ([bool]$mainPreferences.HideAddresses -ne [bool]$script:GuiHideAddresses) { & $mainToggleHide }
         }
     }
     $mainUi.MorePreferences.Add_Click($showPreferences)
@@ -1357,6 +1525,7 @@ function Show-FluentGUI {
         $mainUi.CtxRenew.IsEnabled = $mainUi.RenewButton.IsEnabled
         $mainUi.CtxTest.IsEnabled = $mainUi.TestButton.IsEnabled
         $mainUi.CtxRename.IsEnabled = $row -and -not (Test-GuiBusy)
+        $mainUi.CtxTraffic.IsEnabled = $row -and -not (Test-GuiBusy)
         $mainUi.CtxCopyIp.IsEnabled = $row -and @($row.Addresses).Count -gt 0
         $mainUi.CtxCopyMac.IsEnabled = $row -and [bool]$row.MacAddress
         $mainUi.CtxCopyName.IsEnabled = [bool]$row
@@ -1366,6 +1535,7 @@ function Show-FluentGUI {
     $mainUi.CtxRenew.Add_Click({ $mainUi.RenewButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxTest.Add_Click({ $mainUi.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxRename.Add_Click({ & $mainRename })
+    $mainUi.CtxTraffic.Add_Click({ & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
     $mainUi.CtxCopyIp.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } })
     $mainUi.CtxCopyMac.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'MAC address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What MAC)) } })
     $mainUi.CtxCopyName.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'Name' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What Name)) } })

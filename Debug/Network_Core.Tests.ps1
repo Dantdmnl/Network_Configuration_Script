@@ -743,6 +743,58 @@ Er is 1 interface op het systeem:
             Assert-MockCalled Set-DesktopShortcut -Times 1 -Exactly -Scope It
             Test-NetworkFirstRun | Should Be $false
         }
+        It 'turns traffic counters into rates, peaks, totals and graph points' {
+            $history = New-GuiTrafficHistory -Name 'Lab' -Capacity 3
+            $start = [DateTime]::UtcNow
+            (Add-GuiTrafficSample -History $history -Sample ([pscustomobject]@{ Time = $start; Received = 1000; Sent = 500 })) | Should Be $false
+            (Add-GuiTrafficSample -History $history -Sample ([pscustomobject]@{ Time = $start.AddSeconds(2); Received = 251000; Sent = 13000 })) | Should Be $true
+            $history.LastDown | Should Be 1000000
+            $history.LastUp | Should Be 50000
+            # A counter that goes back (the adapter restarted) counts as no traffic.
+            [void](Add-GuiTrafficSample -History $history -Sample ([pscustomobject]@{ Time = $start.AddSeconds(3); Received = 10; Sent = 10 }))
+            $history.LastDown | Should Be 0
+            # The same time twice adds nothing.
+            (Add-GuiTrafficSample -History $history -Sample ([pscustomobject]@{ Time = $start.AddSeconds(3); Received = 20; Sent = 20 })) | Should Be $false
+            foreach ($second in 4..6) { [void](Add-GuiTrafficSample -History $history -Sample ([pscustomobject]@{ Time = $start.AddSeconds($second); Received = 10 + $second * 1000; Sent = 10 })) }
+            $history.Down.Count | Should Be 3
+            $history.PeakDown | Should Be 1000000
+            $history.Received | Should Be (250000 + 3990 + 2000)
+            Reset-GuiTrafficHistory -History $history -Name 'Ethernet'
+            $history.Name | Should Be 'Ethernet'
+            $history.Down.Count | Should Be 0
+            $history.Previous | Should BeNullOrEmpty
+
+            (Format-GuiTrafficRate 0) | Should Be '0 bit/s'
+            (Format-GuiTrafficRate 999) | Should Be '999 bit/s'
+            (Format-GuiTrafficRate 1234) | Should Be '1.23 kbit/s'
+            (Format-GuiTrafficRate 12345678) | Should Be '12.3 Mbit/s'
+            (Format-GuiTrafficRate 999999) | Should Be '1.00 Mbit/s'
+            (Format-GuiTrafficRate 2.5e9) | Should Be '2.50 Gbit/s'
+            (Format-GuiTrafficBytes 512) | Should Be '512 B'
+            (Format-GuiTrafficBytes 3565158) | Should Be '3.40 MB'
+            (Format-GuiTrafficBytes 125829120) | Should Be '120 MB'
+
+            (Get-GuiTrafficScale 0) | Should Be 10000
+            (Get-GuiTrafficScale 15000) | Should Be 20000
+            (Get-GuiTrafficScale 4.6e6) | Should Be 1e7
+            (Get-GuiTrafficScale 16.7e6) | Should Be 2e7
+
+            $points = @(Get-GuiTrafficPoints -Values @(0, 50, 100, 200) -Width 300 -Height 100 -Scale 100 -Capacity 4)
+            $points.Count | Should Be 4
+            $points[0].X | Should Be 0
+            $points[3].X | Should Be 300
+            $points[0].Y | Should Be 100
+            $points[1].Y | Should Be 50
+            $points[3].Y | Should Be 0
+            # Fewer readings than the capacity start further right, so the newest is always at the edge.
+            (@(Get-GuiTrafficPoints -Values @(10) -Width 300 -Height 100 -Scale 100 -Capacity 4))[0].X | Should Be 300
+            @(Get-GuiTrafficPoints -Values @(10) -Width 0 -Height 100 -Scale 100).Count | Should Be 0
+
+            $view = Get-GuiTrafficView -History (New-GuiTrafficHistory -Name 'Lab') -Width 100 -Height 50
+            $view.DownText | Should Be '-'
+            $view.Summary | Should Be 'Measuring...'
+            $view.SpanText | Should Be '2 minutes ago'
+        }
         It 'hides the last part of IP and MAC addresses but keeps subnet masks' {
             (Hide-GuiAddressText -Text 'Ethernet: IPv4 192.168.1.42/24 -> 10.0.0.7') | Should Be 'Ethernet: IPv4 192.168.1.xxx/24 -> 10.0.0.xxx'
             (Hide-GuiAddressText -Text 'Mask 255.255.255.0, route 0.0.0.0') | Should Be 'Mask 255.255.255.0, route 0.0.0.0'

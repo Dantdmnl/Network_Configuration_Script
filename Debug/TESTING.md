@@ -96,6 +96,7 @@ Run after changing the window parts, in each look: *Modern* with PowerShell 7.5+
 | Busy state | Buttons disable (clearly faded in the Windows 11 style) and the progress bar shows while a change runs; the window refuses to close until it finishes |
 | Watching | Unplugging a cable or changing an address in Windows appears in Activity within ten seconds |
 | Tools | Each tool runs, shows its output while it runs, can't run twice at once, and single lines or all output can be copied |
+| Traffic monitor | Opens on the selected adapter; a download (for example a large file) shows in the speed, graph and totals within two seconds; switching adapter starts a new graph; Pause stops and Resume restarts without a false dip; closing stops reading; an adapter that disappears shows a message instead of an error |
 | Right-click menus | Adapter menu runs each action for the clicked adapter; Copy IPv4, MAC and name copy full values; details, Activity and tool output copy a single line or everything |
 | Rename | `F2` or the menu renames an adapter; empty, invalid and duplicate names are refused in the dialog; the new name shows in the list, in Network Connections, and as the saved adapter |
 | Hide addresses | `Ctrl+H` masks IPv4 and MAC addresses in the list, details and Activity; copying still gives the full values; the setting is remembered |

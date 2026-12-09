@@ -109,6 +109,16 @@ Activity: an adapter connecting or disconnecting, a new address, a different gat
 servers, an adapter added or removed. This happens quietly, so the buttons don't flicker. Turn it
 off under **Preferences** with **Watch adapters and report changes in Activity**.
 
+## Traffic monitor
+
+**Tools** > **Traffic monitor** (also on the right-click menu of an adapter) shows how fast the
+adapter downloads and uploads, refreshed every second, with a graph of the last two minutes. Pick
+another adapter in the dialog to watch that one instead. **Pause** stops the graph; the summary
+under it shows the peak speeds and how much was received and sent since the monitor opened.
+
+The speeds count all traffic of the adapter, not only that of this script. Nothing is sent
+anywhere to measure them: Windows already counts the bytes.
+
 ## Desktop shortcut
 
 **...** > **Add desktop shortcut** (in the standard and classic looks **File** > **Add desktop

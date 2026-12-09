@@ -463,13 +463,181 @@ function Show-WinFormsProfilesDialog {
     return $script:WinFormsProfileChoice
 }
 
+function Show-WinFormsTrafficDialog {
+    <#
+    .SYNOPSIS
+        Traffic monitor: the download and upload speed of an adapter, live, with a graph of the
+        last two minutes. The adapter can be changed in the dialog.
+    #>
+    param ([string]$AdapterName)
+    $trafficForm = New-WinFormsDialog -Title 'Traffic monitor' -Width 680 -Height 470 -Resizable
+    $trafficState = New-GuiTrafficHistory -Name $null
+    $trafficDownColor = [System.Drawing.Color]::FromArgb(0, 120, 215)
+    $trafficUpColor = [System.Drawing.Color]::FromArgb(218, 84, 10)
+    $trafficPens = @{
+        Down = New-Object System.Drawing.Pen($trafficDownColor, 2)
+        Up = New-Object System.Drawing.Pen($trafficUpColor, 2)
+        Grid = New-Object System.Drawing.Pen([System.Drawing.SystemColors]::ControlLight, 1)
+        Fill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(40, $trafficDownColor))
+        Text = New-Object System.Drawing.SolidBrush([System.Drawing.SystemColors]::GrayText)
+    }
+    $trafficPens.Down.LineJoin = 'Round'; $trafficPens.Up.LineJoin = 'Round'
+
+    $trafficLayout = New-Object System.Windows.Forms.TableLayoutPanel
+    $trafficLayout.Dock = 'Fill'
+    $trafficLayout.ColumnCount = 1
+    $trafficLayout.RowCount = 5
+    $trafficLayout.Padding = New-Object System.Windows.Forms.Padding(12, 10, 12, 0)
+    foreach ($trafficRowStyle in @('AutoSize', 'AutoSize', 'Percent', 'AutoSize', 'AutoSize')) {
+        [void]$trafficLayout.RowStyles.Add($(if ($trafficRowStyle -eq 'Percent') { New-Object System.Windows.Forms.RowStyle('Percent', 100) } else { New-Object System.Windows.Forms.RowStyle('AutoSize') }))
+    }
+
+    $trafficTop = New-Object System.Windows.Forms.FlowLayoutPanel
+    $trafficTop.AutoSize = $true
+    $trafficTop.WrapContents = $false
+    $trafficTop.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 6)
+    $trafficAdapterLabel = New-WinFormsLabel -Text 'Adapter:'
+    $trafficAdapterLabel.Margin = New-Object System.Windows.Forms.Padding(0, 6, 6, 0)
+    $trafficAdapterBox = New-Object System.Windows.Forms.ComboBox
+    $trafficAdapterBox.DropDownStyle = 'DropDownList'
+    $trafficAdapterBox.Width = 260
+    $trafficAdapterBox.DisplayMember = 'Label'
+    $trafficPause = New-WinFormsButton -Text 'Pause'
+    $trafficPause.Margin = New-Object System.Windows.Forms.Padding(8, 0, 0, 0)
+    [void]$trafficTop.Controls.AddRange(@($trafficAdapterLabel, $trafficAdapterBox, $trafficPause))
+
+    $trafficValues = New-Object System.Windows.Forms.FlowLayoutPanel
+    $trafficValues.AutoSize = $true
+    $trafficValues.WrapContents = $false
+    $trafficBigFont = New-Object System.Drawing.Font($script:WinFormsFont.FontFamily, [float]($script:WinFormsFont.Size * 1.8), [System.Drawing.FontStyle]::Bold)
+    $trafficNewValue = {
+        param($Caption, $Color)
+        $panel = New-Object System.Windows.Forms.FlowLayoutPanel
+        $panel.FlowDirection = 'TopDown'; $panel.AutoSize = $true; $panel.WrapContents = $false
+        $panel.Margin = New-Object System.Windows.Forms.Padding(0, 0, 40, 4)
+        $caption = New-WinFormsLabel -Text $Caption -Muted
+        $value = New-Object System.Windows.Forms.Label
+        $value.AutoSize = $true; $value.Text = '-'; $value.Font = $trafficBigFont; $value.ForeColor = $Color
+        $value.MinimumSize = New-Object System.Drawing.Size(170, 0)
+        [void]$panel.Controls.AddRange(@($caption, $value))
+        [void]$trafficValues.Controls.Add($panel)
+        return $value
+    }
+    $trafficDownLabel = & $trafficNewValue 'Download' $trafficDownColor
+    $trafficUpLabel = & $trafficNewValue 'Upload' $trafficUpColor
+
+    $trafficGraph = New-Object System.Windows.Forms.PictureBox
+    $trafficGraph.Dock = 'Fill'
+    $trafficGraph.BackColor = [System.Drawing.SystemColors]::Window
+    $trafficGraph.BorderStyle = 'FixedSingle'
+    $trafficGraph.MinimumSize = New-Object System.Drawing.Size(200, 120)
+    $trafficSpan = New-Object System.Windows.Forms.TableLayoutPanel
+    $trafficSpan.Dock = 'Fill'; $trafficSpan.AutoSize = $true; $trafficSpan.ColumnCount = 2
+    [void]$trafficSpan.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 50)))
+    [void]$trafficSpan.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle('Percent', 50)))
+    $trafficSpanLeft = New-WinFormsLabel -Text '' -Muted
+    $trafficSpanRight = New-WinFormsLabel -Text 'now' -Muted
+    $trafficSpanRight.Anchor = 'Right'
+    $trafficSpan.Controls.Add($trafficSpanLeft, 0, 0)
+    $trafficSpan.Controls.Add($trafficSpanRight, 1, 0)
+    $trafficSummary = New-WinFormsLabel -Text '' -Muted -Width 640
+    $trafficSummary.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 4)
+
+    $trafficLayout.Controls.Add($trafficTop, 0, 0)
+    $trafficLayout.Controls.Add($trafficValues, 0, 1)
+    $trafficLayout.Controls.Add($trafficGraph, 0, 2)
+    $trafficLayout.Controls.Add($trafficSpan, 0, 3)
+    $trafficLayout.Controls.Add($trafficSummary, 0, 4)
+
+    $trafficGraph.Add_Paint({
+        param($paintSender, $paintArgs)
+        $trafficCanvas = $paintArgs.Graphics
+        $trafficCanvas.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $trafficWidth = [double]($paintSender.ClientSize.Width - 1); $trafficHeight = [double]($paintSender.ClientSize.Height - 1)
+        if ($trafficWidth -le 0 -or $trafficHeight -le 0) { return }
+        $trafficView = Get-GuiTrafficView -History $trafficState -Width $trafficWidth -Height $trafficHeight
+        for ($trafficIndex = 1; $trafficIndex -le 3; $trafficIndex++) {
+            $trafficY = [float][Math]::Round($trafficHeight * $trafficIndex / 4)
+            $trafficCanvas.DrawLine($trafficPens.Grid, [float]0, $trafficY, [float]$trafficWidth, $trafficY)
+        }
+        $trafficDown = [System.Drawing.PointF[]]@($trafficView.DownPoints | ForEach-Object { New-Object System.Drawing.PointF([float]$_.X, [float]$_.Y) })
+        $trafficUp = [System.Drawing.PointF[]]@($trafficView.UpPoints | ForEach-Object { New-Object System.Drawing.PointF([float]$_.X, [float]$_.Y) })
+        if ($trafficDown.Count -ge 2) {
+            $trafficArea = [System.Drawing.PointF[]](@($trafficDown) + @((New-Object System.Drawing.PointF($trafficDown[-1].X, [float]$trafficHeight)), (New-Object System.Drawing.PointF($trafficDown[0].X, [float]$trafficHeight))))
+            $trafficCanvas.FillPolygon($trafficPens.Fill, $trafficArea)
+            $trafficCanvas.DrawLines($trafficPens.Down, $trafficDown)
+        }
+        if ($trafficUp.Count -ge 2) { $trafficCanvas.DrawLines($trafficPens.Up, $trafficUp) }
+        $trafficCanvas.DrawString($trafficView.ScaleText, $script:WinFormsFont, $trafficPens.Text, [float]4, [float]2)
+    })
+    $trafficShow = {
+        $trafficView = Get-GuiTrafficView -History $trafficState -Width 0 -Height 0
+        $trafficDownLabel.Text = $trafficView.DownText
+        $trafficUpLabel.Text = $trafficView.UpText
+        $trafficSpanLeft.Text = $trafficView.SpanText
+        $trafficSummary.Text = $(if ($trafficState.Paused) { 'Paused. ' + $trafficView.Summary } else { $trafficView.Summary })
+        $trafficGraph.Invalidate()
+    }
+    $trafficRead = {
+        if (-not $trafficState.Name) { return }
+        try {
+            $trafficSample = Read-GuiTrafficCounters -Name $trafficState.Name
+            if (-not $trafficSample) { $trafficState.Previous = $null; $trafficSummary.Text = "$($trafficState.Name) is no longer available."; return }
+            [void](Add-GuiTrafficSample -History $trafficState -Sample $trafficSample)
+            & $trafficShow
+        } catch {
+            Write-LogMessage -Message "Traffic monitor could not read $($trafficState.Name): $($_.Exception.Message)" -Level "DEBUG"
+        }
+    }
+
+    $trafficAdapters = @(Get-GuiTrafficAdapters)
+    foreach ($trafficAdapter in $trafficAdapters) { [void]$trafficAdapterBox.Items.Add($trafficAdapter) }
+    $trafficStart = @($trafficAdapters | Where-Object { $_.Name -eq $AdapterName })[0]
+    if (-not $trafficStart) { $trafficStart = @($trafficAdapters | Where-Object { $_.Up })[0] }
+    if (-not $trafficStart) { $trafficStart = $trafficAdapters[0] }
+    $trafficAdapterBox.Add_SelectedIndexChanged({
+        $trafficChosen = $trafficAdapterBox.SelectedItem
+        Reset-GuiTrafficHistory -History $trafficState -Name $(if ($trafficChosen) { $trafficChosen.Name } else { $null })
+        & $trafficRead
+        & $trafficShow
+    })
+    if ($trafficStart) { $trafficAdapterBox.SelectedItem = $trafficStart } else { $trafficSummary.Text = 'No network adapters found.' }
+
+    $trafficTimer = New-Object System.Windows.Forms.Timer
+    $trafficTimer.Interval = Get-GuiTrafficInterval
+    $trafficTimer.Add_Tick({ if (-not $trafficState.Paused) { & $trafficRead } })
+    $trafficPause.Add_Click({
+        $trafficState.Paused = -not $trafficState.Paused
+        $trafficPause.Text = $(if ($trafficState.Paused) { 'Resume' } else { 'Pause' })
+        # Resuming starts a new measurement: the pause is not counted as a quiet period.
+        if (-not $trafficState.Paused) { $trafficState.Previous = $null; & $trafficRead }
+        & $trafficShow
+    })
+    $trafficGraph.Add_Resize({ $trafficGraph.Invalidate() })
+    $trafficClose = New-WinFormsButton -Text 'Close'
+    $trafficClose.DialogResult = 'Cancel'
+    $trafficForm.CancelButton = $trafficClose
+    $trafficForm.Controls.Add($trafficLayout)
+    $trafficForm.Controls.Add((New-WinFormsButtonBar -Buttons @($trafficClose)))
+    $trafficForm.Add_Shown({ $trafficTimer.Start(); & $trafficShow })
+    $trafficForm.Add_FormClosed({ $trafficTimer.Stop() })
+    Set-WinFormsDialogFit -Form $trafficForm
+    try { [void](Show-WinFormsDialog -Form $trafficForm) }
+    finally {
+        $trafficTimer.Dispose()
+        foreach ($trafficResource in $trafficPens.Values) { $trafficResource.Dispose() }
+        $trafficBigFont.Dispose()
+        $trafficForm.Dispose()
+    }
+}
+
 function Show-WinFormsPreferencesDialog {
     <# .SYNOPSIS
         Preferences. Returns $true when a change needs a restart of the window.
     #>
     $prefCurrent = Get-NetworkPreferences
     $fluent = Get-FluentAvailability
-    $prefForm = New-WinFormsDialog -Title 'Preferences' -Width 500 -Height 530
+    $prefForm = New-WinFormsDialog -Title 'Preferences' -Width 500 -Height 600
     $prefLayout = New-Object System.Windows.Forms.FlowLayoutPanel
     $prefLayout.FlowDirection = 'TopDown'
     $prefLayout.WrapContents = $false
@@ -516,6 +684,15 @@ function Show-WinFormsPreferencesDialog {
     $autoRefresh.AutoSize = $true
     $autoRefresh.Checked = $prefCurrent.AutoRefresh
     [void]$monitor.Controls.Add($autoRefresh)
+    $prefScreen = & $newGroup 'On screen'
+    $prefHide = New-Object System.Windows.Forms.CheckBox
+    $prefHide.Text = 'Hide addresses: mask IP and MAC addresses, for screen sharing'
+    $prefHide.AutoSize = $true
+    $prefHide.Checked = $prefCurrent.HideAddresses
+    [void]$prefScreen.Controls.Add($prefHide)
+    $prefHideNote = New-WinFormsLabel -Text 'Stays on until you turn it off. Copy still gives the full values. Ctrl+H switches it in the window.' -Muted -Width 420
+    $prefHideNote.Margin = New-Object System.Windows.Forms.Padding(18, 0, 0, 4)
+    [void]$prefScreen.Controls.Add($prefHideNote)
     $updates = & $newGroup 'Updates'
     $prefSourceLabel = New-WinFormsLabel -Text 'Update source (GitHub owner/repository)' -Width 420
     [void]$updates.Controls.Add($prefSourceLabel)
@@ -561,7 +738,7 @@ function Show-WinFormsPreferencesDialog {
         $theme = if ($classic.Checked) { 'Classic' } else { 'Modern' }
         $prefRepository = Resolve-GuiUpdateRepository -Text $prefSourceBox.Text -Current $prefCurrent.UpdateRepository
         if (-not $prefRepository) { [void]$prefSourceBox.Focus(); return }
-        try { $script:WinFormsPreferencesRestart = Save-GuiPreferences -Changes @{ PreferredMode = $mode; Theme = $theme; FluentStyle = $fluentCheck.Checked; AutoRefresh = $autoRefresh.Checked; UpdateRepository = $prefRepository } }
+        try { $script:WinFormsPreferencesRestart = Save-GuiPreferences -Changes @{ PreferredMode = $mode; Theme = $theme; FluentStyle = $fluentCheck.Checked; AutoRefresh = $autoRefresh.Checked; HideAddresses = $prefHide.Checked; UpdateRepository = $prefRepository } }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
         $prefForm.DialogResult = 'OK'
     })
@@ -838,7 +1015,7 @@ function Show-WinFormsGUI {
     $toolbar.GripStyle = 'Hidden'
     $toolbar.Padding = New-Object System.Windows.Forms.Padding(6, 2, 6, 2)
     $newToolButton = { param($Text, $Tip) $button = New-Object System.Windows.Forms.ToolStripButton($Text); $button.ToolTipText = $Tip; $button.Margin = New-Object System.Windows.Forms.Padding(0, 1, 4, 2); [void]$toolbar.Items.Add($button); return $button }
-    $configureButton = & $newToolButton 'Configure IP...' 'Change the IPv4 settings of the selected adapter (Ctrl+E)'
+    $configureButton = & $newToolButton 'Configure IP' 'Change the IPv4 settings of the selected adapter (Ctrl+E)'
     $configureButton.Font = New-Object System.Drawing.Font($script:WinFormsFont, [System.Drawing.FontStyle]::Bold)
     $dhcpButton = & $newToolButton 'Use DHCP' 'Get IPv4 settings automatically from the network'
     $renewButton = & $newToolButton 'Renew lease' 'Ask the DHCP server for a new lease'
@@ -1137,7 +1314,9 @@ function Show-WinFormsGUI {
             $answer = Show-GuiMessage -Title 'Restart the window?' -Icon Question -Buttons YesNo -YesText 'Restart now' -NoText 'Later' -Message 'The new look is used after the window restarts.'
             if ($answer -eq 'Yes') { $script:GuiExitResult = 'Restart'; $mainForm.Close() }
         }
-        if ((Get-NetworkPreferences).AutoRefresh) { $mainWatchTimer.Start() } else { $mainWatchTimer.Stop() }
+        $mainSaved = Get-NetworkPreferences
+        if ($mainSaved.AutoRefresh) { $mainWatchTimer.Start() } else { $mainWatchTimer.Stop() }
+        if ([bool]$mainSaved.HideAddresses -ne [bool]$script:GuiHideAddresses) { & $doToggleHide }
     } }
     $doSwitchCli = { if (-not (Test-GuiBusy)) { $script:GuiExitResult = 'SwitchToCli'; $mainForm.Close() } }
     $doRename = { & $mainRunAction { if ($mainState.Selected -and (Invoke-GuiRenameAdapter -Row $mainState.Selected)) { $mainState.Selected = $null; & $mainAfterChange } } }
@@ -1177,6 +1356,8 @@ function Show-WinFormsGUI {
     $hideItem.Checked = $script:GuiHideAddresses
     $connectedItem = & $addMenu $viewMenu '&Connected adapters only' { $connectedOnly.Checked = -not $connectedOnly.Checked; & $mainShowRows }
     $viewMenu.Add_DropDownOpening({ $connectedItem.Checked = $connectedOnly.Checked })
+    [void](& $addMenu $toolsMenu '&Traffic monitor...' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
+    [void]$toolsMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     foreach ($tool in @(Get-GuiToolDefinitions)) {
         $item = & $addMenu $toolsMenu ($tool.Title + '...') $null
         $item.Tag = $tool
@@ -1257,6 +1438,7 @@ function Show-WinFormsGUI {
     $contextItems.Dhcp = & $newContextItem 'Use DHCP' $doDhcp
     $contextItems.Renew = & $newContextItem 'Renew lease' $doRenew
     $contextItems.Test = & $newContextItem 'Test connection' $doTest 'Ctrl+T'
+    $contextItems.Traffic = & $newContextItem 'Traffic monitor...' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } }
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $contextItems.Rename = & $newContextItem 'Rename...' $doRename 'F2'
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
@@ -1272,6 +1454,7 @@ function Show-WinFormsGUI {
         $contextItems.Renew.Enabled = $renewButton.Enabled
         $contextItems.Test.Enabled = $testButton.Enabled
         $contextItems.Rename.Enabled = $row -and -not (Test-GuiBusy)
+        $contextItems.Traffic.Enabled = $row -and -not (Test-GuiBusy)
         $contextItems.CopyIp.Enabled = $row -and @($row.Addresses).Count -gt 0
         $contextItems.CopyMac.Enabled = $row -and [bool]$row.MacAddress
         $contextItems.CopyName.Enabled = [bool]$row

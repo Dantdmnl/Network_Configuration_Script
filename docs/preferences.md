@@ -9,7 +9,7 @@ Open **Preferences** in the window with **...** > **Preferences** or `Ctrl+,`.
 | Windows 11 style | For Modern: use the Windows 11 style when PowerShell 7.5 or later is installed | On |
 | Monitoring | Watch adapters and report changes in Activity | On |
 | Update source | The GitHub repository updates come from, as owner/repository or its github.com address; **Official** returns to the official repository | `Dantdmnl/Network_Configuration_Script` |
-| Hide addresses | Mask IPv4 and MAC addresses on screen (View or **...** menu, `Ctrl+H`); copying still gives the full values | Off |
+| Hide addresses | Mask IPv4 and MAC addresses on screen, for screen sharing. Also in the View or **...** menu and with `Ctrl+H`; it stays on until you turn it off. Copying still gives the full values | Off |
 
 A change of look takes effect after a restart of the window; the window offers to restart.
 

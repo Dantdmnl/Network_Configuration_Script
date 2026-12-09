@@ -817,6 +817,191 @@ function Invoke-GuiTool {
     }
 }
 
+function Get-GuiTrafficAdapters {
+    <#
+    .SYNOPSIS
+        The adapters the traffic monitor can show: Name (the connection name, as in the list),
+        Label and Up. Connected adapters first. Loopback and tunnel interfaces are left out.
+    #>
+    $adapters = foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ([string]$nic.NetworkInterfaceType -in @('Loopback', 'Tunnel')) { continue }
+        $up = [string]$nic.OperationalStatus -eq 'Up'
+        [pscustomobject]@{ Name = $nic.Name; Up = $up; Label = $(if ($up) { $nic.Name } else { "$($nic.Name) (not connected)" }) }
+    }
+    return @($adapters | Sort-Object -Property @{ Expression = 'Up'; Descending = $true }, @{ Expression = 'Name'; Descending = $false })
+}
+
+function Read-GuiTrafficCounters {
+    <#
+    .SYNOPSIS
+        Reads the byte counters of an adapter: Time, Received, Sent (bytes since Windows started
+        counting) and Up. $null when the adapter is gone. Fast enough to call every second.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$Name)
+    $nic = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -eq $Name })[0]
+    if (-not $nic) { return $null }
+    $statistics = $nic.GetIPStatistics()
+    return [pscustomobject]@{
+        Time = [DateTime]::UtcNow
+        Received = [long]$statistics.BytesReceived
+        Sent = [long]$statistics.BytesSent
+        Up = ([string]$nic.OperationalStatus -eq 'Up')
+    }
+}
+
+function New-GuiTrafficHistory {
+    <#
+    .SYNOPSIS
+        The state of the traffic monitor for one adapter: the last Capacity rates (bits per second),
+        peaks and totals since it started. Pure function.
+    #>
+    param ([string]$Name, [int]$Capacity = 120)
+    return @{
+        Name = $Name; Capacity = $Capacity; Previous = $null; Paused = $false
+        Down = New-Object 'System.Collections.Generic.List[double]'
+        Up = New-Object 'System.Collections.Generic.List[double]'
+        LastDown = 0.0; LastUp = 0.0; PeakDown = 0.0; PeakUp = 0.0; Received = [long]0; Sent = [long]0
+    }
+}
+
+function Reset-GuiTrafficHistory {
+    <# .SYNOPSIS
+        Clears the history and switches it to another adapter. Pure function.
+    #>
+    param ([Parameter(Mandatory=$true)][hashtable]$History, [string]$Name)
+    $History.Name = $Name; $History.Previous = $null
+    $History.Down.Clear(); $History.Up.Clear()
+    $History.LastDown = 0.0; $History.LastUp = 0.0; $History.PeakDown = 0.0; $History.PeakUp = 0.0
+    $History.Received = [long]0; $History.Sent = [long]0
+}
+
+function Add-GuiTrafficSample {
+    <#
+    .SYNOPSIS
+        Adds a counter reading. From the second reading on, adds the download and upload rate in
+        bits per second and returns $true. A counter that went back (the adapter restarted) counts
+        as no traffic. Pure function.
+    #>
+    param ([Parameter(Mandatory=$true)][hashtable]$History, [Parameter(Mandatory=$true)]$Sample)
+    $previous = $History.Previous
+    $History.Previous = $Sample
+    if (-not $previous) { return $false }
+    $seconds = ($Sample.Time - $previous.Time).TotalSeconds
+    if ($seconds -le 0) { return $false }
+    $received = [Math]::Max([long]0, [long]$Sample.Received - [long]$previous.Received)
+    $sent = [Math]::Max([long]0, [long]$Sample.Sent - [long]$previous.Sent)
+    $History.LastDown = $received * 8 / $seconds
+    $History.LastUp = $sent * 8 / $seconds
+    $History.Received += $received
+    $History.Sent += $sent
+    $History.PeakDown = [Math]::Max($History.PeakDown, $History.LastDown)
+    $History.PeakUp = [Math]::Max($History.PeakUp, $History.LastUp)
+    $History.Down.Add($History.LastDown)
+    $History.Up.Add($History.LastUp)
+    while ($History.Down.Count -gt $History.Capacity) { $History.Down.RemoveAt(0) }
+    while ($History.Up.Count -gt $History.Capacity) { $History.Up.RemoveAt(0) }
+    return $true
+}
+
+function Format-GuiTrafficRate {
+    <# .SYNOPSIS
+        A speed in bits per second as text, such as 840 kbit/s or 12.4 Mbit/s. Pure function.
+    #>
+    param ([double]$BitsPerSecond)
+    $units = @('bit/s', 'kbit/s', 'Mbit/s', 'Gbit/s', 'Tbit/s')
+    $value = [Math]::Max(0.0, $BitsPerSecond); $unit = 0
+    while ($value -ge 999.5 -and $unit -lt $units.Count - 1) { $value /= 1000; $unit++ }
+    $format = if ($unit -eq 0 -or $value -ge 99.95) { '{0:0} {1}' } elseif ($value -ge 9.995) { '{0:0.0} {1}' } else { '{0:0.00} {1}' }
+    return [string]::Format([Globalization.CultureInfo]::InvariantCulture, $format, $value, $units[$unit])
+}
+
+function Format-GuiTrafficBytes {
+    <# .SYNOPSIS
+        An amount of data as text, such as 512 B, 3.4 MB or 1.20 GB (1 KB = 1024 bytes). Pure function.
+    #>
+    param ([double]$Bytes)
+    $units = @('B', 'KB', 'MB', 'GB', 'TB')
+    $value = [Math]::Max(0.0, $Bytes); $unit = 0
+    while ($value -ge 1023.5 -and $unit -lt $units.Count - 1) { $value /= 1024; $unit++ }
+    $format = if ($unit -eq 0 -or $value -ge 99.95) { '{0:0} {1}' } elseif ($value -ge 9.995) { '{0:0.0} {1}' } else { '{0:0.00} {1}' }
+    return [string]::Format([Globalization.CultureInfo]::InvariantCulture, $format, $value, $units[$unit])
+}
+
+function Get-GuiTrafficScale {
+    <# .SYNOPSIS
+        The top of the graph: the next 1, 2 or 5 times a power of ten above the peak, at least
+        10 kbit/s, so the lines never touch the top. Pure function.
+    #>
+    param ([double]$Peak)
+    $target = [Math]::Max($Peak * 1.1, 10000.0)
+    $magnitude = [Math]::Pow(10, [Math]::Floor([Math]::Log10($target)))
+    foreach ($factor in @(1, 2, 5, 10)) { if ($factor * $magnitude -ge $target) { return [double]($factor * $magnitude) } }
+    return [double](10 * $magnitude)
+}
+
+function Get-GuiTrafficPoints {
+    <#
+    .SYNOPSIS
+        The points of a graph line: the newest value at the right edge, one step per reading,
+        0 at the bottom and Scale at the top. Returns objects with X and Y. Pure function.
+    #>
+    param ([double[]]$Values, [double]$Width, [double]$Height, [double]$Scale, [int]$Capacity = 120)
+    if (-not $Values -or $Values.Count -eq 0 -or $Width -le 0 -or $Height -le 0 -or $Scale -le 0) { return @() }
+    $step = $Width / [Math]::Max(1, $Capacity - 1)
+    $start = $Width - ($Values.Count - 1) * $step
+    $points = for ($index = 0; $index -lt $Values.Count; $index++) {
+        $share = [Math]::Min(1.0, [Math]::Max(0.0, $Values[$index] / $Scale))
+        [pscustomobject]@{ X = $start + $index * $step; Y = $Height - $share * $Height }
+    }
+    return @($points)
+}
+
+function Get-GuiTrafficView {
+    <#
+    .SYNOPSIS
+        What the traffic monitor draws for a history: Scale and ScaleText, the DownPoints and
+        UpPoints of a graph of Width by Height, and the texts under it. Pure function.
+    #>
+    param ([Parameter(Mandatory=$true)][hashtable]$History, [double]$Width, [double]$Height)
+    $down = $History.Down.ToArray(); $up = $History.Up.ToArray()
+    $peak = 0.0
+    foreach ($value in $down + $up) { if ($value -gt $peak) { $peak = $value } }
+    $scale = Get-GuiTrafficScale -Peak $peak
+    $summary = if ($History.Down.Count -eq 0) { 'Measuring...' } else {
+        'Peak {0} down, {1} up. Since opened: {2} received, {3} sent.' -f (Format-GuiTrafficRate $History.PeakDown), (Format-GuiTrafficRate $History.PeakUp),
+            (Format-GuiTrafficBytes $History.Received), (Format-GuiTrafficBytes $History.Sent)
+    }
+    $minutes = [Math]::Round($History.Capacity / 60.0, 1)
+    return [pscustomobject]@{
+        Scale = $scale
+        ScaleText = Format-GuiTrafficRate -BitsPerSecond $scale
+        DownText = $(if ($History.Down.Count) { Format-GuiTrafficRate -BitsPerSecond $History.LastDown } else { '-' })
+        UpText = $(if ($History.Up.Count) { Format-GuiTrafficRate -BitsPerSecond $History.LastUp } else { '-' })
+        Summary = $summary
+        SpanText = $(if ($minutes -eq 1) { '1 minute ago' } else { "$minutes minutes ago" })
+        DownPoints = @(Get-GuiTrafficPoints -Values $down -Width $Width -Height $Height -Scale $scale -Capacity $History.Capacity)
+        UpPoints = @(Get-GuiTrafficPoints -Values $up -Width $Width -Height $Height -Scale $scale -Capacity $History.Capacity)
+    }
+}
+
+function Get-GuiTrafficInterval {
+    <# .SYNOPSIS
+        How often the traffic monitor reads the counters, in milliseconds.
+    #>
+    $interval = [int](Get-Variable -Name GuiTrafficIntervalMs -Scope Script -ValueOnly -ErrorAction SilentlyContinue)
+    if ($interval -ge 10) { return $interval }
+    return 1000
+}
+
+function Show-GuiTrafficMonitor {
+    <# .SYNOPSIS
+        Opens the traffic monitor in the active window style, on the given adapter when it has one.
+    #>
+    param ($Row)
+    $name = if ($Row) { [string]$Row.Name } else { $null }
+    if ($script:GuiFlavor -eq 'Fluent') { Show-FluentTrafficDialog -AdapterName $name } else { Show-WinFormsTrafficDialog -AdapterName $name }
+}
+
 function Get-GuiUpdateState {
     <#
     .SYNOPSIS
@@ -1332,7 +1517,7 @@ function Set-GuiHideAddresses {
     $script:GuiHideAddresses = $Hidden
     try { Set-NetworkPreference -Name HideAddresses -Value $Hidden }
     catch { Write-LogMessage -Message "Could not remember Hide addresses: $($_.Exception.Message)" -Level "DEBUG" }
-    Set-GuiStatus -Message $(if ($Hidden) { 'Addresses are hidden. Copy still gives the full values.' } else { 'Addresses are shown.' }) -DurationMs 4000
+    Set-GuiStatus -Message $(if ($Hidden) { 'Addresses are hidden, also after a restart. Copy still gives the full values.' } else { 'Addresses are shown.' }) -DurationMs 4000
 }
 
 function Get-GuiAdapterCopyText {
