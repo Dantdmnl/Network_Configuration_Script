@@ -13,7 +13,7 @@ if ($NoConsole -and $startMode -ne 'GUI') {
     Start-NetworkConsoleWindow -StartupMode $(if ($startMode -eq 'CLI') { 'CLI' } else { '' })
     return
 }
-if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode -FirstRun:(Test-NetworkFirstRun) }
+if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode }
 if ($startMode -eq 'GUI') {
     $guiResult = Start-GuiMode -NoHostSwitch:$NoHostSwitch
     if ($guiResult -in @('Closed', 'Relaunched')) { return }
