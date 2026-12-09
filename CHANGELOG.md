@@ -6,6 +6,8 @@ This project follows a practical changelog format for a single-file Windows Powe
 
 ## [Unreleased]
 
+## [3.1] - 2026-12-09
+
 ### Added
 
 - A window, next to the console menu. It lists the adapters with their status, IPv4 address and mode, shows the details of the selected one, and offers Configure IP, Use DHCP, Renew lease, Test connection, the network tools, IP profiles, privacy controls and preferences. Changes go through the same validation, backup and recovery as the console menu. An Activity pane reports adapter changes while the window is open.
@@ -22,6 +24,7 @@ This project follows a practical changelog format for a single-file Windows Powe
 - Update source: updates can come from another GitHub repository, set under Preferences > Updates or with `U` > `S` in the console. The same release checks apply. The script asks before it saves a source other than the official repository and names that source when it checks.
 - Preferences (startup mode, look, adapter watching, hidden addresses, update source) in `preferences.json`, included in the data export and removed with all local data.
 - Unavailable buttons in the Windows 11 style are clearly faded.
+- Traffic monitor (Tools, or right-click an adapter): live download and upload speed with a two-minute graph, peaks and totals; the adapter can be changed in the dialog.
 - A documentation site, published from `docs/` to GitHub Pages.
 
 ### Security
@@ -48,6 +51,7 @@ This project follows a practical changelog format for a single-file Windows Powe
 - Saving a profile, installing an update, exporting data and changing logging consent are separate functions that the console menu and the window share.
 - The Pester runner keeps the window layouts out of code coverage, which shortens every Pester suite.
 - `scripts/docs-screenshots.ps1` makes the documentation screenshots from fictional adapters, without reading or changing real settings.
+- The README is shorter, like the documentation home page, and links to the documentation for details.
 
 ## [3.0] - 2026-10-06
 

@@ -13,8 +13,8 @@ from a window or from the console. One PowerShell script, no installation.
   apply them in one step.
 - **Diagnostics**: connectivity test, ping, DNS lookup, traceroute, TCP port check, ARP table,
   subnet calculator and MAC vendor lookup.
-- **Watching**: the window reports adapter changes as they happen; the console has a live
-  monitor with traffic statistics.
+- **Watching**: the window reports adapter changes as they happen and has a traffic monitor with
+  a live graph; the console has a live monitor with traffic statistics.
 - **Privacy**: logging is off unless you turn it on, and IP addresses in the log are masked.
   Everything stays on your PC except two lookups you start yourself.
 
@@ -27,8 +27,8 @@ from a window or from the console. One PowerShell script, no installation.
 
 ## Two ways to use it
 
-The script asks at startup whether to open the window or the console menu, and can remember the
-answer. Both call the same code: validation, backups and recovery are identical.
+The script asks at startup whether to open the window or the console menu; press `3` or `4` to
+remember the answer. Both call the same code: validation, backups and recovery are identical.
 
 | | Window | Console menu |
 | --- | --- | --- |

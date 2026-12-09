@@ -31,7 +31,7 @@ key to choose; `Esc` redraws the menu.
 | `D` | Flush the DNS cache |
 | `L` | Query the log. See [Privacy and data](privacy.md#the-log) |
 | `P` | Privacy controls |
-| `U` | Check for [updates](updates.md) |
+| `U` | [Updates](updates.md): Enter checks for updates, `S` changes the update source |
 | `C` | Refresh the menu |
 | `G` | Open the [window](window.md) |
 | `0` | Exit |

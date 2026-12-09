@@ -1,4 +1,4 @@
-# Version: 3.0
+# Version: 3.1
 #Requires -Version 5.1
 # Network Configuration Script
 #
