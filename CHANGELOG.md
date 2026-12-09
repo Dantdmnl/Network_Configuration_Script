@@ -6,7 +6,13 @@ This project follows a practical changelog format for a single-file Windows Powe
 
 ## [Unreleased]
 
+### Security
+
+- Install updates only from the latest stable GitHub release instead of the `main` branch. The release must have exactly one `Network_Configuration.ps1` asset with a SHA-256 digest and the expected download URL. The download must match that digest and size, parse, carry the release version in its header and be a complete script before it replaces the running script. The script is not replaced when it changes during the download.
+
 ### Changed
+
+- CI publishes a release, with `Network_Configuration.ps1` as its only asset, when a `v<version>` tag on `main` passes all checks.
 
 - Split the source into numbered parts in `src/`. `scripts/build.ps1` joins them into the single `Network_Configuration.ps1` that users download; CI fails when the two differ. Functions are unchanged; startup code that ran between function definitions now runs, in the same order, from one entry point at the end of the script.
 - Added `scripts/check.ps1` (runs the same checks as CI) and `scripts/set-version.ps1` (keeps the version in the script header, README and changelog in step).

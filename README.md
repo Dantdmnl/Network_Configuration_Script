@@ -40,7 +40,7 @@ Profile and manual static reapplication, static-to-DHCP, and DHCP-to-static have
 - **Logging Choice**: Explicit opt-in for logging; profiles and backups are created by user actions
 - **Stored Data**: Interface names, timestamps, masked log IP addresses, and full settings in saved profiles/backups
 - **Data Controls**: Access, logs-only deletion, full local-data deletion, consent changes, and export
-- **Local Storage**: Logs, profiles, and backups stay in `%APPDATA%\Network_Configuration_Script`. MAC vendor lookup sends the first six MAC digits (the vendor prefix) to `api.macvendors.com`; update checks download the script from GitHub.
+- **Local Storage**: Logs, profiles, and backups stay in `%APPDATA%\Network_Configuration_Script`. MAC vendor lookup sends the first six MAC digits (the vendor prefix) to `api.macvendors.com`; update checks read the latest release from the GitHub API and download its script asset from GitHub.
 - **Privacy Dashboard**: Dedicated menu for privacy controls
 - **Retention Controls**: Log rotation plus age/count cleanup for logs and managed backups
 - **Log Viewer**: Search current and rotated JSON logs by message text, severity, and date; page through results in the console
@@ -51,7 +51,7 @@ Profile and manual static reapplication, static-to-DHCP, and DHCP-to-static have
 - **Input Validation**: IPv4 addresses, subnet masks, and DNS server addresses
 - **Consistent Prompts**: `y/yes/n/no` confirmation handling across common workflows
 - **Auto Version Sync**: Version tracking from script header
-- **Safer Updates**: Downloads are parsed and staged before replacement, with a managed backup of the previous script
+- **Verified Updates**: Updates come only from the latest stable GitHub release. The download must match the SHA-256 digest GitHub publishes for the release asset, its size and version header, and must parse before it replaces the script; the previous script is kept as a managed backup
 - **PSScriptAnalyzer Clean**: Clean with the included project settings for this interactive console utility
 
 ## Quick Actions

@@ -10,7 +10,7 @@ $functionNames = @('Read-YesNo', 'Get-ValidatedInput', 'Read-IPConfigurationSett
     'Get-IPv4NetworkDetails', 'Get-SuggestedGateway', 'Remove-OldFiles', 'Remove-LocalItemSafe', 'New-ManagedBackupPath',
     'Write-IPProfileFile', 'Get-IPProfiles', 'Get-SavedIPConfig', 'Save-SelectedInterface', 'Get-SavedInterface',
     'Get-NetworkLogEntries', 'Hide-IPAddress', 'Get-GDPRConsent', 'Get-MACVendor', 'Invoke-DNSLookup',
-    'Invoke-Traceroute', 'Invoke-PortCheck', 'Test-TcpPort', 'Install-ValidatedScriptUpdate', 'Get-SafeProfileFileName',
+    'Invoke-Traceroute', 'Invoke-PortCheck', 'Test-TcpPort', 'ConvertTo-NetworkScriptReleaseInfo', 'Get-NetworkScriptRelease', 'Install-NetworkScriptUpdate', 'Get-SafeProfileFileName',
     'Write-MenuOption', 'Write-MenuSection', 'Show-MainMenu', 'Get-InterfaceStatus', 'Start-LiveInterfaceMonitor', 'Remove-AllLogs', 'Update-NetworkScript')
 if ($TestLibraryPath) { . $TestLibraryPath }
 else { foreach ($name in $functionNames) {
@@ -335,36 +335,57 @@ Describe 'Core helpers and user flows' {
         }
     }
     Context 'Updates and console rendering' {
-        It 'does not update after a rejected upgrade' {
+        $releaseVersions = @(
+            @{ Remote = '2.0'; Reply = 'n'; Scenario = 'a declined upgrade' },
+            @{ Remote = '1.0'; Reply = $null; Scenario = 'the same version' },
+            @{ Remote = '0.5'; Reply = $null; Scenario = 'an older release' }
+        )
+        It 'does not install for <Scenario>' -TestCases $releaseVersions {
+            param($Remote, $Reply, $Scenario)
             $path = Join-Path $script:caseRoot 'Network.ps1'; $old = "# Version: 1.0`nWrite-Output 'old'"
             [IO.File]::WriteAllText($path, $old)
+            $script:VersionPath = Join-Path $script:caseRoot 'version.txt'; '1.0' | Set-Content -LiteralPath $script:VersionPath
+            $script:ScriptVersion = '1.0'; $script:remote = $Remote
+            Mock Get-NetworkScriptRelease { [pscustomobject]@{ Version = [version]$script:remote; Tag = "v$script:remote"; ReleaseUrl = 'https://example.invalid' } }
+            Mock Install-NetworkScriptUpdate { throw 'Unexpected replacement' }
+            $script:replies = @($Reply | Where-Object { $_ })
+            Update-NetworkScript -CurrentScriptPath $path
+            ([IO.File]::ReadAllText($path)) | Should Be $old
+            $script:replyIndex | Should Be $script:replies.Count
+            Assert-MockCalled Install-NetworkScriptUpdate -Times 0 -Exactly -Scope It
+        }
+        It 'does not install when the release check fails' {
+            $path = Join-Path $script:caseRoot 'Network.ps1'; [IO.File]::WriteAllText($path, "# Version: 1.0`n")
             $script:VersionPath = Join-Path $script:caseRoot 'version.txt'; '1.0' | Set-Content -LiteralPath $script:VersionPath
             $script:ScriptVersion = '1.0'
-            Mock Invoke-WebRequest { [pscustomobject]@{ Content = "# Version: 2.0`nWrite-Output 'new'" } }
-            Mock Install-ValidatedScriptUpdate { throw 'Unexpected replacement' }
-            $script:replies = @('n')
+            Mock Invoke-RestMethod { throw 'offline' }
+            Mock Install-NetworkScriptUpdate { throw 'Unexpected replacement' }
             Update-NetworkScript -CurrentScriptPath $path
-            ([IO.File]::ReadAllText($path)) | Should Be $old
-            Assert-MockCalled Install-ValidatedScriptUpdate -Times 0 -Exactly -Scope It
+            Assert-MockCalled Install-NetworkScriptUpdate -Times 0 -Exactly -Scope It
         }
-        $badDownloads = @(
-            @{ Content = ''; Scenario = 'empty' }, @{ Content = 'Write-Output 1'; Scenario = 'missing header' },
-            @{ Content = "# Version: nope`nWrite-Output 1"; Scenario = 'invalid version' },
-            @{ Content = "# Version: 2.0`nfunction Broken {"; Scenario = 'invalid syntax' },
-            @{ Content = "# Version: 1.0`nWrite-Output 1"; Scenario = 'same version' },
-            @{ Content = "# Version: 0.5`nWrite-Output 1"; Scenario = 'older version' }
+        $badReleases = @(
+            @{ Scenario = 'draft'; Change = { param($r) $r.draft = $true } },
+            @{ Scenario = 'prerelease'; Change = { param($r) $r.prerelease = $true } },
+            @{ Scenario = 'tag without v'; Change = { param($r) $r.tag_name = '2.0' } },
+            @{ Scenario = 'suffixed tag'; Change = { param($r) $r.tag_name = 'v2.0-rc1' } },
+            @{ Scenario = 'no asset'; Change = { param($r) $r.assets = @() } },
+            @{ Scenario = 'two assets'; Change = { param($r) $r.assets = @($r.assets[0], $r.assets[0]) } },
+            @{ Scenario = 'renamed asset'; Change = { param($r) $r.assets[0].name = 'network_configuration.ps1' } },
+            @{ Scenario = 'pending upload'; Change = { param($r) $r.assets[0].state = 'starter' } },
+            @{ Scenario = 'missing digest'; Change = { param($r) $r.assets[0].digest = $null } },
+            @{ Scenario = 'non-SHA-256 digest'; Change = { param($r) $r.assets[0].digest = 'md5:0123456789abcdef0123456789abcdef' } },
+            @{ Scenario = 'empty asset'; Change = { param($r) $r.assets[0].size = 0 } },
+            @{ Scenario = 'oversized asset'; Change = { param($r) $r.assets[0].size = 6MB } },
+            @{ Scenario = 'other download URL'; Change = { param($r) $r.assets[0].browser_download_url = 'https://example.invalid/Network_Configuration.ps1' } }
         )
-        It 'keeps the script for an <Scenario> download' -TestCases $badDownloads {
-            param($Content, $Scenario)
-            $path = Join-Path $script:caseRoot 'Network.ps1'; $old = "# Version: 1.0`nWrite-Output 'old'"
-            [IO.File]::WriteAllText($path, $old)
-            $script:VersionPath = Join-Path $script:caseRoot 'version.txt'; '1.0' | Set-Content -LiteralPath $script:VersionPath
-            $script:ScriptVersion = '1.0'; $script:download = $Content
-            Mock Invoke-WebRequest { [pscustomobject]@{ Content = $script:download } }
-            Mock Install-ValidatedScriptUpdate { throw 'Unexpected replacement' }
-            Update-NetworkScript -CurrentScriptPath $path
-            ([IO.File]::ReadAllText($path)) | Should Be $old
-            Assert-MockCalled Install-ValidatedScriptUpdate -Times 0 -Exactly -Scope It
+        It 'rejects release metadata with <Scenario>' -TestCases $badReleases {
+            param($Scenario, $Change)
+            $release = [pscustomobject]@{ tag_name = 'v2.0'; draft = $false; prerelease = $false; assets = @([pscustomobject]@{
+                name = 'Network_Configuration.ps1'; state = 'uploaded'; size = 1000; digest = 'sha256:' + ('a' * 64)
+                browser_download_url = 'https://github.com/Dantdmnl/Network_Configuration_Script/releases/download/v2.0/Network_Configuration.ps1' }) }
+            (ConvertTo-NetworkScriptReleaseInfo -Release $release).Version | Should Be ([version]'2.0')
+            & $Change $release
+            { ConvertTo-NetworkScriptReleaseInfo -Release $release } | Should Throw
         }
         It 'renders all menu sections and a no-adapter hint without network reads' {
             Mock Get-InterfaceStatus { return 'No adapter' }

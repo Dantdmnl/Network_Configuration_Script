@@ -12,6 +12,7 @@ name: PowerShell quality checks
 on:
   push:
     branches: [ "main" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
   schedule:
@@ -93,3 +94,62 @@ jobs:
         uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: results.sarif
+
+  release:
+    # Runs for a pushed version tag such as v3.1, after every check passed on that tag.
+    name: Publish GitHub release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [regression-tests, build]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # only this job may create the release
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check tag, version and changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = git rev-parse "$env:TAG^{commit}"
+          git merge-base --is-ancestor $commit origin/main
+          if ($LASTEXITCODE -ne 0) { throw "$env:TAG is not on main. Tag a commit that is on main." }
+          & .\scripts\build.ps1 -Check
+          if ($LASTEXITCODE -ne 0) { throw 'Network_Configuration.ps1 does not match src/.' }
+          & .\scripts\set-version.ps1 -Check
+          if ($LASTEXITCODE -ne 0) { throw 'The version is not the same everywhere.' }
+          $match = [regex]::Match([IO.File]::ReadAllText("$PWD\Network_Configuration.ps1"), '\A# Version: (\d+(?:\.\d+){1,3})\r?\n')
+          if (-not $match.Success) { throw 'Network_Configuration.ps1 has no version header.' }
+          $version = $match.Groups[1].Value
+          if ($env:TAG -cne "v$version") { throw "Tag $env:TAG does not match the script version $version; expected v$version." }
+          $notes = & .\scripts\set-version.ps1 -Notes
+          if ($LASTEXITCODE -ne 0) { throw 'No release notes.' }
+          $footer = "Download ``Network_Configuration.ps1`` below, or update an installed copy with ``u`` in the main menu."
+          # Windows PowerShell writes a BOM with -Encoding UTF8; GitHub files must not have one.
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\notes.md", (($notes -join "`n") + "`n`n---`n`n" + $footer + "`n"), $utf8)
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "VERSION=$version`n", $utf8)
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # "release not found" on stderr is the expected answer for a new tag; it must not stop the step.
+          $ErrorActionPreference = 'Continue'
+          gh release view $env:TAG --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+              Write-Host "Release $env:TAG already exists; its notes and assets are left unchanged."
+              exit 0
+          }
+          # The updater requires exactly one asset named Network_Configuration.ps1; GitHub adds its SHA-256 digest.
+          gh release create $env:TAG Network_Configuration.ps1 --repo $env:GITHUB_REPOSITORY --verify-tag --latest `
+              --title "Network Configuration Script v$env:VERSION" --notes-file "$env:RUNNER_TEMP\notes.md"
+          exit $LASTEXITCODE

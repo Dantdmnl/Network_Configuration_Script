@@ -1,41 +1,140 @@
 #region Script updates
 
-function Install-ValidatedScriptUpdate {
+function ConvertTo-NetworkScriptReleaseInfo {
+    <#
+    .SYNOPSIS
+        Validates a GitHub release object and returns what the updater needs from it.
+    .DESCRIPTION
+        Accepts only a stable release tagged v<version> with exactly one uploaded
+        Network_Configuration.ps1 asset that has a SHA-256 digest and the expected download URL.
+    #>
+    param ([Parameter(Mandatory=$true)]$Release)
+
+    $tag = [string]$Release.tag_name
+    if ($Release.draft -or $Release.prerelease -or $tag -cnotmatch '^[Vv]\d+(\.\d+){1,3}$') {
+        throw 'The latest release is not a supported stable version.'
+    }
+    $assets = @($Release.assets | Where-Object { $_.name -ceq 'Network_Configuration.ps1' -and $_.state -eq 'uploaded' })
+    if ($assets.Count -ne 1) { throw 'The release must contain exactly one Network_Configuration.ps1 asset.' }
+    $asset = $assets[0]
+    if ([string]$asset.digest -notmatch '^sha256:[a-fA-F0-9]{64}$') {
+        throw 'The release asset has no SHA-256 digest. Download the update manually from the release page.'
+    }
+    $size = [long]$asset.size
+    if ($size -le 0 -or $size -gt 5MB) { throw 'Unexpected release asset size.' }
+
+    $releasesUrl = 'https://github.com/Dantdmnl/Network_Configuration_Script/releases'
+    $downloadUrl = "$releasesUrl/download/$tag/Network_Configuration.ps1"
+    if ([string]$asset.browser_download_url -cne $downloadUrl) { throw 'Unexpected release download URL.' }
+
+    return [pscustomobject]@{
+        Version = [version]$tag.Substring(1)
+        Tag = $tag
+        DownloadUrl = $downloadUrl
+        Digest = [string]$asset.digest
+        Size = $size
+        ReleaseUrl = "$releasesUrl/tag/$tag"
+    }
+}
+
+function Get-NetworkScriptRelease {
+    <#
+    .SYNOPSIS
+        Reads the latest stable release from GitHub without downloading or running code.
+    #>
+    $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = $previousProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/Dantdmnl/Network_Configuration_Script/releases/latest' `
+            -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Network-Configuration-Script-Updater' } `
+            -TimeoutSec 20 -ErrorAction Stop
+        return ConvertTo-NetworkScriptReleaseInfo -Release $release
+    } finally {
+        [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
+    }
+}
+
+function Get-NetworkScriptFileVersion {
+    <#
+    .SYNOPSIS
+        Returns the version of a Network Configuration script file after checking that it is complete.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$Path)
+
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        throw "The script did not pass PowerShell parser validation: $($parseErrors[0].Message)"
+    }
+    $versionMatch = [regex]::Match([System.IO.File]::ReadAllText($Path), '\A# Version: ([0-9]+(?:\.[0-9]+){1,3})\s*(?:\r?\n|$)')
+    if (-not $versionMatch.Success) { throw 'The script is missing a valid version header.' }
+
+    $functions = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Name })
+    foreach ($required in @('Set-StaticIP', 'Set-DHCP', 'Update-NetworkScript')) {
+        if ($functions -notcontains $required) { throw 'The script is not a complete Network Configuration script.' }
+    }
+    return [version]$versionMatch.Groups[1].Value
+}
+
+function Install-NetworkScriptUpdate {
+    <#
+    .SYNOPSIS
+        Downloads a release asset, verifies it, and replaces the current script, keeping a backup.
+    #>
     param (
+        [Parameter(Mandatory=$true)]$Release,
         [Parameter(Mandatory=$true)][string]$CurrentScriptPath,
-        [Parameter(Mandatory=$true)][string]$Content,
         [Parameter(Mandatory=$true)][string]$BackupPath
     )
 
-    $scriptDirectory = Split-Path -Parent $CurrentScriptPath
-    $stagedPath = Join-Path $scriptDirectory (".{0}.{1}.update" -f (Split-Path -Leaf $CurrentScriptPath), [guid]::NewGuid().ToString('N'))
-    $replaceBackupPath = Join-Path $scriptDirectory (".{0}.{1}.backup" -f (Split-Path -Leaf $CurrentScriptPath), [guid]::NewGuid().ToString('N'))
+    # Revalidate the input and use only the URL built from the repository and tag.
+    $checked = ConvertTo-NetworkScriptReleaseInfo -Release ([pscustomobject]@{
+        tag_name = $Release.Tag; draft = $false; prerelease = $false
+        assets = @([pscustomobject]@{
+            name = 'Network_Configuration.ps1'; state = 'uploaded'; digest = $Release.Digest
+            size = $Release.Size; browser_download_url = $Release.DownloadUrl
+        })
+    })
+    $currentFile = Get-Item -LiteralPath $CurrentScriptPath -ErrorAction Stop
+    if ($currentFile.PSIsContainer -or $currentFile.Extension -ne '.ps1') { throw 'The current script path must be a .ps1 file.' }
+    $currentPath = $currentFile.FullName
+    $originalHash = (Get-FileHash -LiteralPath $currentPath -Algorithm SHA256 -ErrorAction Stop).Hash
+
+    # Stage next to the script so the final replacement stays on one volume.
+    $id = [guid]::NewGuid().ToString('N')
+    $stagedPath = Join-Path $currentFile.DirectoryName (".{0}.{1}.update" -f $currentFile.Name, $id)
+    $replaceBackupPath = Join-Path $currentFile.DirectoryName (".{0}.{1}.backup" -f $currentFile.Name, $id)
+    $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
     try {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($stagedPath, $Content, $utf8NoBom)
-
-        $parseErrors = $null
-        $null = [System.Management.Automation.Language.Parser]::ParseFile($stagedPath, [ref]$null, [ref]$parseErrors)
-        if ($parseErrors -and $parseErrors.Count -gt 0) {
-            throw "Staged update did not pass PowerShell parser validation: $($parseErrors[0].Message)"
+        [Net.ServicePointManager]::SecurityProtocol = $previousProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri $checked.DownloadUrl -UseBasicParsing -TimeoutSec 60 -OutFile $stagedPath -ErrorAction Stop | Out-Null
+        if ((Get-Item -LiteralPath $stagedPath -ErrorAction Stop).Length -ne $checked.Size) {
+            throw 'The downloaded size does not match the release asset.'
+        }
+        $downloadHash = (Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256 -ErrorAction Stop).Hash
+        if (('sha256:' + $downloadHash) -ine $checked.Digest) { throw 'The downloaded SHA-256 does not match the release asset.' }
+        if ((Get-NetworkScriptFileVersion -Path $stagedPath) -ne $checked.Version) {
+            throw 'The script version does not match the release tag.'
+        }
+        if ((Get-FileHash -LiteralPath $currentPath -Algorithm SHA256 -ErrorAction Stop).Hash -ne $originalHash) {
+            throw 'The local script changed during the download.'
         }
 
-        Copy-Item -LiteralPath $CurrentScriptPath -Destination $BackupPath -ErrorAction Stop
-        # Both files are in the script directory, so replacement does not expose a partial write.
-        [System.IO.File]::Replace($stagedPath, $CurrentScriptPath, $replaceBackupPath)
+        Copy-Item -LiteralPath $currentPath -Destination $BackupPath -ErrorAction Stop
+        [System.IO.File]::Replace($stagedPath, $currentPath, $replaceBackupPath)
+        return $checked.Version
     } finally {
-        if (Test-Path -LiteralPath $stagedPath) {
-            Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
-        }
-        if (Test-Path -LiteralPath $replaceBackupPath) {
-            Remove-Item -LiteralPath $replaceBackupPath -Force -ErrorAction SilentlyContinue
+        [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
+        foreach ($temporaryPath in @($stagedPath, $replaceBackupPath)) {
+            if (Test-Path -LiteralPath $temporaryPath) {
+                Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 }
 
 function Update-NetworkScript {
     param (
-        [string]$RemoteScriptURL = "https://raw.githubusercontent.com/Dantdmnl/Network_Configuration_Script/refs/heads/main/Network_Configuration.ps1",
         [string]$CurrentScriptPath
     )
 
@@ -59,7 +158,7 @@ function Update-NetworkScript {
             $manualPath
         }
     }
-    
+
     if (-not $CurrentScriptPath -or -not (Test-Path -LiteralPath $CurrentScriptPath -PathType Leaf)) {
         Write-Host "Error: Could not determine script path. Update cancelled." -ForegroundColor Red
         Write-LogMessage -Message "Could not determine script path for update." -Level "ERROR"
@@ -83,79 +182,60 @@ function Update-NetworkScript {
     }
 
     try {
-        try {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        } catch {
-            Write-LogMessage -Message "Could not enable TLS 1.2 for update check: $_" -Level "DEBUG"
-        }
-
-        # Fetch the remote script content
-        $RemoteScriptContent = Invoke-WebRequest -Uri $RemoteScriptURL -UseBasicParsing -TimeoutSec 15 -ErrorAction Stop
-        if (-not $RemoteScriptContent -or -not $RemoteScriptContent.Content) {
-            Write-Host "Failed to fetch the remote script. Please check the URL." -ForegroundColor Red
-            Write-LogMessage -Message "Failed to fetch the remote script. Please check the URL." -Level "ERROR"
-            return
-        }
-
-        # Validate the downloaded script parses before offering to replace the local copy
-        $tokens = $null
-        $parseErrors = $null
-        $null = [System.Management.Automation.Language.Parser]::ParseInput($RemoteScriptContent.Content, [ref]$tokens, [ref]$parseErrors)
-        if ($parseErrors -and $parseErrors.Count -gt 0) {
-            Write-Host "Downloaded update did not pass PowerShell parser validation. Update cancelled." -ForegroundColor Red
-            Write-LogMessage -Message "Remote update parser validation failed: $($parseErrors[0].Message)" -Level "CRITICAL"
-            return
-        }
-
-        # Extract the version line from the remote script
-        $versionMatch = [regex]::Match($RemoteScriptContent.Content, '\A# Version: ([0-9]+(?:\.[0-9]+){1,3})\s*(?:\r?\n|$)')
-        if (-not $versionMatch.Success) {
-            Write-Host "Downloaded script is missing a valid version header. Update cancelled." -ForegroundColor Red
-            Write-LogMessage -Message "Remote update is missing a valid version header." -Level "ERROR"
-            return
-        }
-        $RemoteVersion = $versionMatch.Groups[1].Value
-
-        # Compare versions
-        try {
-            $remoteVer = [version]$RemoteVersion
-            $currentVer = [version]$currentVersion
-            
-            if ($remoteVer -gt $currentVer) {
-                Write-Host "An updated version of the script is available (Current: $currentVersion, Remote: $RemoteVersion)." -ForegroundColor Cyan
-                Write-LogMessage -Message "An updated version of the script is available (Current: $currentVersion, Remote: $RemoteVersion)." -Level "WARN"
-
-                # Ask the user if they want to update
-                if (Read-YesNo -Prompt "Would you like to update to the latest version?" -Default $false) {
-                    # Backup the current script in the managed backup folder.
-                    $BackupPath = New-ManagedBackupPath -BaseName "script_update" -Extension "ps1"
-                    Install-ValidatedScriptUpdate -CurrentScriptPath $CurrentScriptPath -Content $RemoteScriptContent.Content -BackupPath $BackupPath
-                    Invoke-BackupRetention -Filter "script_update_*.ps1"
-                    Write-Host "A backup of the current script has been saved as $BackupPath." -ForegroundColor Yellow
-                    Write-LogMessage -Message "A backup of the current script has been saved as $BackupPath." -Level "INFO"
-
-                    Set-Content -Path $versionFilePath -Value $RemoteVersion
-                    Write-Host "The script has been updated successfully to version $RemoteVersion. Rerun the script to apply the update." -ForegroundColor Green
-                    Write-LogMessage -Message "The script has been updated successfully to version $RemoteVersion." -Level "INFO"
-                } else {
-                    Write-Host "The script was not updated." -ForegroundColor Yellow
-                    Write-LogMessage -Message "Update skipped by user." -Level "INFO"
-                }
-            } elseif ($remoteVer -eq $currentVer) {
-                Write-Host "The script is up-to-date (Version: $currentVersion)." -ForegroundColor Green
-                Write-LogMessage -Message "The script is up-to-date (Version: $currentVersion)." -Level "INFO"
-            } else {
-                Write-Host "Your version ($currentVersion) is newer than the remote version ($RemoteVersion)." -ForegroundColor Yellow
-                Write-LogMessage -Message "Local version ($currentVersion) is newer than remote ($RemoteVersion)." -Level "INFO"
-            }
-        } catch {
-            Write-Host "Update failed: $_" -ForegroundColor Red
-            Write-LogMessage -Message "Update failed (Current: $currentVersion, Remote: $RemoteVersion): $_" -Level "ERROR"
-            return
-        }
+        $release = Get-NetworkScriptRelease
     } catch {
-        Write-Host "An error occurred while checking for updates: $_" -ForegroundColor Red
-        Write-LogMessage -Message "An error occurred while checking for updates: $_" -Level "CRITICAL"
+        Write-Host "Could not check for updates: $($_.Exception.Message)" -ForegroundColor Red
+        Write-LogMessage -Message "Update check failed: $($_.Exception.Message)" -Level "ERROR"
+        return
     }
+
+    try {
+        $currentVer = [version]$currentVersion
+    } catch {
+        Write-Host "The installed version '$currentVersion' could not be read. Update cancelled." -ForegroundColor Red
+        Write-LogMessage -Message "Installed version '$currentVersion' could not be read." -Level "ERROR"
+        return
+    }
+    $remoteVersion = $release.Version.ToString()
+
+    if ($release.Version -le $currentVer) {
+        if ($release.Version -eq $currentVer) {
+            Write-Host "The script is up-to-date (Version: $currentVersion)." -ForegroundColor Green
+            Write-LogMessage -Message "The script is up-to-date (Version: $currentVersion)." -Level "INFO"
+        } else {
+            Write-Host "Your version ($currentVersion) is newer than the latest release ($remoteVersion)." -ForegroundColor Yellow
+            Write-LogMessage -Message "Local version ($currentVersion) is newer than the latest release ($remoteVersion)." -Level "INFO"
+        }
+        return
+    }
+
+    Write-Host "An updated version of the script is available (Current: $currentVersion, Latest: $remoteVersion)." -ForegroundColor Cyan
+    Write-Host "Release notes: $($release.ReleaseUrl)" -ForegroundColor Gray
+    Write-LogMessage -Message "An updated version of the script is available (Current: $currentVersion, Latest: $remoteVersion)." -Level "WARN"
+
+    if (-not (Read-YesNo -Prompt "Would you like to update to the latest version?" -Default $false)) {
+        Write-Host "The script was not updated." -ForegroundColor Yellow
+        Write-LogMessage -Message "Update skipped by user." -Level "INFO"
+        return
+    }
+
+    try {
+        Write-Host "Downloading and verifying the release..." -ForegroundColor Yellow
+        # Back up the current script in the managed backup folder.
+        $BackupPath = New-ManagedBackupPath -BaseName "script_update" -Extension "ps1"
+        $null = Install-NetworkScriptUpdate -Release $release -CurrentScriptPath $CurrentScriptPath -BackupPath $BackupPath
+    } catch {
+        Write-Host "Update failed: $($_.Exception.Message) The script was not changed." -ForegroundColor Red
+        Write-LogMessage -Message "Update to $remoteVersion failed: $($_.Exception.Message)" -Level "ERROR"
+        return
+    }
+
+    Invoke-BackupRetention -Filter "script_update_*.ps1"
+    Write-Host "A backup of the current script has been saved as $BackupPath." -ForegroundColor Yellow
+    Write-LogMessage -Message "A backup of the current script has been saved as $BackupPath." -Level "INFO"
+
+    Set-Content -Path $versionFilePath -Value $remoteVersion
+    Write-Host "The script has been updated successfully to version $remoteVersion. Rerun the script to apply the update." -ForegroundColor Green
+    Write-LogMessage -Message "The script has been updated successfully to version $remoteVersion." -Level "INFO"
 }
 #endregion

@@ -17,7 +17,7 @@ file name order into `Network_Configuration.ps1`.
 | `01-helpers.ps1` | Console prompts (`Read-YesNo`, `Get-ValidatedInput`, `Read-MenuChoice`) and file cleanup |
 | `02-privacy.ps1` | Consent, IP masking, privacy menu, data deletion and export |
 | `03-logging.ps1` | Log rotation, `Write-LogMessage`, managed backups, log viewer |
-| `04-updates.ps1` | Update check and staged script replacement |
+| `04-updates.ps1` | Release check, verified download (SHA-256, size, version) and staged script replacement |
 | `05-validation.ps1` | IPv4, subnet and DNS validation, IPv4 math, subnet calculator |
 | `06-ipv4-transactions.ps1` | Address, route and DNS store operations, backup snapshot and recovery |
 | `07-profiles.ps1` | Saved adapter, IP profiles and the settings prompts |
@@ -63,6 +63,33 @@ depends on real adapters, drivers or DHCP servers still needs the live checklist
 Change the version only with `.\scripts\set-version.ps1 -Version x.y`. It updates the script
 header, `README.md` and `CHANGELOG.md` (the **Unreleased** notes become the new release, dated
 today) and rebuilds the script. `.\scripts\set-version.ps1 -Check` runs in CI.
+
+## Releases
+
+Releases are published by CI from a pushed version tag; the updater installs only those.
+
+1. Make sure `CHANGELOG.md` lists the changes under **Unreleased**.
+2. Run `.\scripts\set-version.ps1 -Version x.y` and `.\scripts\check.ps1`.
+3. Commit, push to `main`, and wait until CI passes on that commit.
+4. Tag that commit and push the tag:
+
+   ```powershell
+   git tag -a v3.1 -m "Network Configuration Script 3.1"
+   git push origin v3.1
+   ```
+
+CI runs all checks again on the tag. The **Publish GitHub release** job then checks that the tag
+is on `main`, that it is `v` plus the script version, and that `CHANGELOG.md` has a dated section
+for it (`.\scripts\set-version.ps1 -Notes` shows the notes beforehand). It creates the release
+with `Network_Configuration.ps1` as its only asset. GitHub adds the SHA-256 digest that the
+updater checks. If a check fails, nothing is published: delete the tag
+(`git push origin --delete v3.1` and `git tag -d v3.1`), fix the cause on `main` and tag again.
+
+Do not move a published tag or replace its asset; publish a fix as a new version.
+
+Copies of version 3.0 and earlier update from the `Network_Configuration.ps1` file on `main`
+instead of from releases. Bump the version only when you release (step 2), so `main` never
+offers those copies an unreleased version.
 
 ## Pull request checklist
 

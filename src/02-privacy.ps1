@@ -37,7 +37,7 @@ function Get-GDPRConsent {
     Write-Host "Data Protection:" -ForegroundColor Green
     Write-Host "  [OK] Logs, profiles, and backups are stored locally" -ForegroundColor Gray
     Write-Host "  - MAC vendor lookup sends a MAC prefix to api.macvendors.com" -ForegroundColor Gray
-    Write-Host "  - Checking for updates downloads the script from GitHub" -ForegroundColor Gray
+    Write-Host "  - Checking for updates contacts GitHub and downloads the release script" -ForegroundColor Gray
     Write-Host "  [OK] IP addresses are pseudonymized (last octet hidden)" -ForegroundColor Gray
     Write-Host "  [OK] You can delete logs or all local data at any time" -ForegroundColor Gray
     Write-Host "  [OK] Logs are stored in: $script:AppDataDir" -ForegroundColor Gray
@@ -214,7 +214,7 @@ function Show-PrivacyNotice {
     Write-Host "6. DATA SHARING" -ForegroundColor Yellow
     Write-Host "   - Logs, profiles, and backups are stored locally" -ForegroundColor Green
     Write-Host "   - MAC vendor lookup sends the first 6 MAC digits to api.macvendors.com" -ForegroundColor White
-    Write-Host "   - Update checks download the script from GitHub" -ForegroundColor White
+    Write-Host "   - Update checks read the latest GitHub release and download its script" -ForegroundColor White
     Write-Host ""
     Write-Host "7. DATA CONTROLS" -ForegroundColor Yellow
     Write-Host "   - View logs" -ForegroundColor White

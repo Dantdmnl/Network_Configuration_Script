@@ -36,7 +36,7 @@ The suite includes existing privacy, updater, network math, export, profiles, an
 - Address, gateway, DNS, and final verification failures in each starting state, with rollback comparisons.
 - Repeated applies, operation ordering, transient retries, gateway-free profiles, incomplete recovery, snapshot failure, conflict cancellation, and WhatIf.
 - Durable route creation with the documented dual-store default, active-route collisions, asymmetric route stores, differing recovery metrics, and visible gateway provider errors. The route mock rejects explicit PersistentStore creation.
-- Input validation, subnet arithmetic, narrow subnets, prompt cancellation, corrupt profiles, file retention, unique backups, consent types, MAC cache, DNS and traceroute boundaries, TCP resource cleanup, update rejection, and console guards.
+- Input validation, subnet arithmetic, narrow subnets, prompt cancellation, corrupt profiles, file retention, unique backups, consent types, MAC cache, DNS and traceroute boundaries, TCP resource cleanup, release metadata rejection (draft, prerelease, tag, asset, digest, size, URL), update rejection, and console guards.
 - Runner crash, missing-suite, empty-suite, timeout, and successful-suite reporting.
 
 Networking and external-service boundaries are mocked. Tests do not change real adapter settings. Filesystem cases use isolated fixtures beneath the ignored `Debug/test-results` directory.
