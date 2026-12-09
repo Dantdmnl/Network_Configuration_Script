@@ -8,8 +8,11 @@ Open **Preferences** in the window with **...** > **Preferences** or `Ctrl+,`.
 | Look | Modern or Classic | Modern |
 | Windows 11 style | For Modern: use the Windows 11 style when PowerShell 7.5 or later is installed | On |
 | Monitoring | Watch adapters and report changes in Activity | On |
+| Hide addresses | Mask IPv4 and MAC addresses on screen (View or **...** menu, `Ctrl+H`); copying still gives the full values | Off |
 
 A change of look takes effect after a restart of the window; the window offers to restart.
+
+The first launch asks for the startup choice, look and adapter in one setup step; everything it sets can be changed here later.
 
 The preferences are stored in `%APPDATA%\Network_Configuration_Script\preferences.json`. A damaged
 or edited file never stops the script: values it doesn't recognize fall back to the defaults.

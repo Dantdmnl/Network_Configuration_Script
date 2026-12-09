@@ -17,17 +17,15 @@ Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
 1. Right-click `Network_Configuration.ps1` and choose **Run with PowerShell**.
 2. Allow the administrator prompt. Changing network settings needs administrator rights; the
    script asks for them itself.
-3. Choose how to continue:
+3. Choose **1** for the GUI (a window) or **2** for the CLI (the menu in the console). Press
+   `Enter` for the GUI. Later starts also ask whether to always start that way.
+4. The first time, a short setup follows: whether to keep a log, what to open when the script
+   starts, the look, the adapter to start with and a desktop shortcut. Logging is optional; the
+   script works the same without it. See [Privacy and data](privacy.md). Choose **Get started**
+   (in the console, answer the four questions). You can change everything later under
+   **Preferences** and **Privacy**.
 
-    | Choice | What happens |
-    | --- | --- |
-    | 1 | Open the window this time |
-    | 2 | Open the console menu this time |
-    | 3 | Always open the window |
-    | 4 | Always open the console menu |
-
-4. The first time, the script asks whether to keep a log. Logging is optional; the script works
-   the same without it. See [Privacy and data](privacy.md).
+While the window loads, a small startup window shows that the script is working.
 
 ## Make a change
 

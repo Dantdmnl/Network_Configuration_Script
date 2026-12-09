@@ -138,7 +138,7 @@ function Show-FluentMessage {
     $defaultIndex = if ($DefaultButton -eq 'Second' -and $specs.Count -gt 1) { 1 } else { 0 }
     $cancelResult = switch ($Buttons) { 'YesNo' { 'No' } 'OK' { 'OK' } default { 'Cancel' } }
     $dialog.Tag = $cancelResult
-    $panel = $dialog.FindName('ButtonPanel')
+    $msgPanel = $dialog.FindName('ButtonPanel')
     for ($i = 0; $i -lt $specs.Count; $i++) {
         $button = New-Object System.Windows.Controls.Button
         $button.Content = $specs[$i].Text
@@ -151,9 +151,9 @@ function Show-FluentMessage {
         }
         if ($specs[$i].Result -eq $cancelResult) { $button.IsCancel = $true }
         $button.Add_Click({ param($eventSender) $dialog.Tag = [string]$eventSender.Tag; $dialog.Close() })
-        [void]$panel.Children.Add($button)
+        [void]$msgPanel.Children.Add($button)
     }
-    $dialog.Add_ContentRendered({ $panel.Children[$defaultIndex].Focus() | Out-Null })
+    $dialog.Add_ContentRendered({ $msgPanel.Children[$defaultIndex].Focus() | Out-Null })
     [void](Show-FluentWindowDialog -Window $dialog)
     return [string]$dialog.Tag
 }
@@ -171,9 +171,9 @@ function Show-FluentShortcuts {
   </StackPanel>
 </Window>
 '@
-    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $keysWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
     $groups = Get-GuiShortcutList
-    $panel = $window.FindName('Groups')
+    $panel = $keysWindow.FindName('Groups')
     foreach ($groupName in $groups.Keys) {
         $header = New-Object System.Windows.Controls.TextBlock
         $header.Text = $groupName
@@ -208,8 +208,8 @@ function Show-FluentShortcuts {
             [void]$panel.Children.Add($row)
         }
     }
-    $window.FindName('CloseButton').Add_Click({ $window.Close() })
-    [void](Show-FluentWindowDialog -Window $window)
+    $keysWindow.FindName('CloseButton').Add_Click({ $keysWindow.Close() })
+    [void](Show-FluentWindowDialog -Window $keysWindow)
 }
 
 function New-FluentFieldXaml {
@@ -235,6 +235,8 @@ function Show-FluentIPDialog {
         SaveProfile, or $null when cancelled.
     #>
     param ([Parameter(Mandatory=$true)]$Row, $Prefill, [object[]]$Profiles = @())
+    $ipProfiles = $Profiles
+    $ipRow = $Row
     $fieldXaml = @(
         '<UniformGrid Columns="2">',
         (New-FluentFieldXaml -Name 'IPAddress' -Label 'IPv4 address' -Hint 'For example 192.168.1.25'),
@@ -283,82 +285,135 @@ function Show-FluentIPDialog {
   </Grid>
 </Window>
 "@
-    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
-    $ui = @{}
+    $ipWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $ipUi = @{}
     foreach ($name in @('Heading', 'SubHeading', 'DhcpOption', 'StaticOption', 'StaticPanel', 'ProfileRow', 'ProfileBox', 'SaveProfileCheck', 'SavePanel',
             'Note', 'ApplyButton', 'CancelButton', 'IPAddressBox', 'SubnetMaskBox', 'GatewayBox', 'PrimaryDNSBox', 'SecondaryDNSBox',
             'IPAddressError', 'SubnetMaskError', 'GatewayError', 'PrimaryDNSError', 'SecondaryDNSError', 'ProfileNameBox', 'ProfileGroupBox', 'ProfileNameError')) {
-        $ui[$name] = $window.FindName($name)
+        $ipUi[$name] = $ipWindow.FindName($name)
     }
-    $ui.Heading.Text = "IP settings for $($Row.Name)"
-    $ui.SubHeading.Text = "Now: $($Row.Mode), $($Row.AddressText)"
-    $ui.Note.Text = "Applying replaces the adapter's IPv4 address, gateway and DNS servers. A backup is made first and restored if something fails." + (Get-GuiRemoteSessionWarning)
+    $ipUi.Heading.Text = "IP settings for $($ipRow.Name)"
+    $ipUi.SubHeading.Text = "Now: $($ipRow.Mode), $($ipRow.AddressText)"
+    $ipUi.Note.Text = "Applying replaces the adapter's IPv4 address, gateway and DNS servers. A backup is made first and restored if something fails." + (Get-GuiRemoteSessionWarning)
 
-    $initial = Get-GuiIPDialogDefaults -Row $Row -Prefill $Prefill
-    foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS')) { $ui["${field}Box"].Text = [string]$initial[$field] }
-    $ui.ProfileNameBox.Text = "$($Row.Name) $($initial.IPAddress)".Trim()
-    if ($Prefill -or $Row.Mode -ne 'DHCP') { $ui.StaticOption.IsChecked = $true } else { $ui.DhcpOption.IsChecked = $true }
+    $initial = Get-GuiIPDialogDefaults -Row $ipRow -Prefill $Prefill
+    foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS')) { $ipUi["${field}Box"].Text = [string]$initial[$field] }
+    $ipUi.ProfileNameBox.Text = "$($ipRow.Name) $($initial.IPAddress)".Trim()
+    if ($Prefill -or $ipRow.Mode -ne 'DHCP') { $ipUi.StaticOption.IsChecked = $true } else { $ipUi.DhcpOption.IsChecked = $true }
 
-    if ($Profiles.Count) {
-        [void]$ui.ProfileBox.Items.Add('Choose a profile...')
-        foreach ($ipProfile in $Profiles) { [void]$ui.ProfileBox.Items.Add((Get-GuiProfileLabel -IPProfile $ipProfile)) }
-        $ui.ProfileBox.SelectedIndex = 0
-        $ui.ProfileBox.Add_SelectionChanged({
-            $index = $ui.ProfileBox.SelectedIndex - 1
+    if ($ipProfiles.Count) {
+        [void]$ipUi.ProfileBox.Items.Add('Choose a profile...')
+        foreach ($ipProfile in $ipProfiles) { [void]$ipUi.ProfileBox.Items.Add((Get-GuiProfileLabel -IPProfile $ipProfile)) }
+        $ipUi.ProfileBox.SelectedIndex = 0
+        $ipUi.ProfileBox.Add_SelectionChanged({
+            $index = $ipUi.ProfileBox.SelectedIndex - 1
             if ($index -lt 0) { return }
-            $ipProfile = $Profiles[$index]
-            foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS')) { $ui["${field}Box"].Text = [string]$ipProfile.$field }
-            $ui.StaticOption.IsChecked = $true
+            $ipProfile = $ipProfiles[$index]
+            foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS')) { $ipUi["${field}Box"].Text = [string]$ipProfile.$field }
+            $ipUi.StaticOption.IsChecked = $true
         })
     } else {
-        $ui.ProfileRow.Visibility = [System.Windows.Visibility]::Collapsed
+        $ipUi.ProfileRow.Visibility = [System.Windows.Visibility]::Collapsed
     }
     $updateMode = {
-        $static = [bool]$ui.StaticOption.IsChecked
-        $ui.StaticPanel.IsEnabled = $static
-        $ui.StaticPanel.Opacity = $(if ($static) { 1.0 } else { 0.5 })
+        $static = [bool]$ipUi.StaticOption.IsChecked
+        $ipUi.StaticPanel.IsEnabled = $static
+        $ipUi.StaticPanel.Opacity = $(if ($static) { 1.0 } else { 0.5 })
     }
-    $ui.DhcpOption.Add_Checked($updateMode)
-    $ui.StaticOption.Add_Checked($updateMode)
+    $ipUi.DhcpOption.Add_Checked($updateMode)
+    $ipUi.StaticOption.Add_Checked($updateMode)
     & $updateMode
-    $ui.SaveProfileCheck.Add_Click({
-        $ui.SavePanel.Visibility = $(if ($ui.SaveProfileCheck.IsChecked) { 'Visible' } else { 'Collapsed' })
+    $ipUi.SaveProfileCheck.Add_Click({
+        $ipUi.SavePanel.Visibility = $(if ($ipUi.SaveProfileCheck.IsChecked) { 'Visible' } else { 'Collapsed' })
     })
 
     $script:FluentIPDialogResult = $null
-    $ui.CancelButton.Add_Click({ $window.Close() })
-    $ui.ApplyButton.Add_Click({
-        foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS', 'ProfileName')) { $ui["${field}Error"].Visibility = 'Collapsed' }
-        if ($ui.DhcpOption.IsChecked) {
+    $ipUi.CancelButton.Add_Click({ $ipWindow.Close() })
+    $ipUi.ApplyButton.Add_Click({
+        foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS', 'ProfileName')) { $ipUi["${field}Error"].Visibility = 'Collapsed' }
+        if ($ipUi.DhcpOption.IsChecked) {
             $script:FluentIPDialogResult = [pscustomobject]@{ Mode = 'DHCP'; Check = $null; SaveProfile = $null }
-            $window.Close()
+            $ipWindow.Close()
             return
         }
-        $check = Test-GuiStaticInput -IPAddress $ui.IPAddressBox.Text -SubnetMask $ui.SubnetMaskBox.Text -Gateway $ui.GatewayBox.Text `
-            -PrimaryDNS $ui.PrimaryDNSBox.Text -SecondaryDNS $ui.SecondaryDNSBox.Text
+        $check = Test-GuiStaticInput -IPAddress $ipUi.IPAddressBox.Text -SubnetMask $ipUi.SubnetMaskBox.Text -Gateway $ipUi.GatewayBox.Text `
+            -PrimaryDNS $ipUi.PrimaryDNSBox.Text -SecondaryDNS $ipUi.SecondaryDNSBox.Text
         $firstError = $null
         foreach ($field in $check.Errors.Keys) {
-            $ui["${field}Error"].Text = $check.Errors[$field]
-            $ui["${field}Error"].Visibility = 'Visible'
-            if (-not $firstError) { $firstError = $ui["${field}Box"] }
+            $ipUi["${field}Error"].Text = $check.Errors[$field]
+            $ipUi["${field}Error"].Visibility = 'Visible'
+            if (-not $firstError) { $firstError = $ipUi["${field}Box"] }
         }
         $save = $null
-        if ($ui.SaveProfileCheck.IsChecked) {
-            if ([string]::IsNullOrWhiteSpace($ui.ProfileNameBox.Text)) {
-                $ui.ProfileNameError.Text = 'Enter a name for the profile.'
-                $ui.ProfileNameError.Visibility = 'Visible'
-                if (-not $firstError) { $firstError = $ui.ProfileNameBox }
+        if ($ipUi.SaveProfileCheck.IsChecked) {
+            if ([string]::IsNullOrWhiteSpace($ipUi.ProfileNameBox.Text)) {
+                $ipUi.ProfileNameError.Text = 'Enter a name for the profile.'
+                $ipUi.ProfileNameError.Visibility = 'Visible'
+                if (-not $firstError) { $firstError = $ipUi.ProfileNameBox }
             } elseif ($check.IsValid) {
-                $save = New-GuiProfileRequest -Name $ui.ProfileNameBox.Text -Environment $ui.ProfileGroupBox.Text -InterfaceName $Row.Name -Values $check.Values
+                $save = New-GuiProfileRequest -Name $ipUi.ProfileNameBox.Text -Environment $ipUi.ProfileGroupBox.Text -InterfaceName $ipRow.Name -Values $check.Values
             }
         }
         if ($firstError) { [void]$firstError.Focus(); $firstError.SelectAll(); return }
         $script:FluentIPDialogResult = [pscustomobject]@{ Mode = 'Static'; Check = $check; SaveProfile = $save }
-        $window.Close()
+        $ipWindow.Close()
     })
-    $window.Add_ContentRendered({ if ($ui.StaticOption.IsChecked) { [void]$ui.IPAddressBox.Focus(); $ui.IPAddressBox.SelectAll() } })
-    [void](Show-FluentWindowDialog -Window $window)
+    $ipWindow.Add_ContentRendered({ if ($ipUi.StaticOption.IsChecked) { [void]$ipUi.IPAddressBox.Focus(); $ipUi.IPAddressBox.SelectAll() } })
+    [void](Show-FluentWindowDialog -Window $ipWindow)
     return $script:FluentIPDialogResult
+}
+
+function Show-FluentInputDialog {
+    <# .SYNOPSIS
+        Windows 11 style dialog that asks for one line of text. Returns it, or $null when cancelled.
+    #>
+    param ([string]$Title, [string]$Prompt, [string]$Text = '', [string]$OkText = 'OK', [scriptblock]$Validate)
+    $inputValidate = $Validate
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Network Configuration" Width="460" SizeToContent="Height" ResizeMode="NoResize"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <StackPanel Margin="24,20,24,24">
+      <TextBlock x:Name="Heading" FontSize="20" FontWeight="SemiBold" TextWrapping="Wrap"/>
+      <TextBlock x:Name="PromptText" Margin="0,10,0,6" TextWrapping="Wrap"/>
+      <TextBox x:Name="InputBox"/>
+      <TextBlock x:Name="ErrorText" Margin="0,6,0,0" TextWrapping="Wrap" Foreground="{DynamicResource SystemFillColorCriticalBrush}" Visibility="Collapsed"/>
+    </StackPanel>
+    <Border Grid.Row="1" Padding="24,20" BorderThickness="0,1,0,0"
+            Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="OkButton" MinWidth="96" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
+        <Button x:Name="CancelButton" Content="Cancel" MinWidth="96" Margin="8,0,0,0" IsCancel="True"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>
+'@
+    $inputWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $inputWindow.Title = $Title
+    $inputWindow.FindName('Heading').Text = $Title
+    $inputWindow.FindName('PromptText').Text = $Prompt
+    $inputBox = $inputWindow.FindName('InputBox')
+    $inputBox.Text = $Text
+    $inputError = $inputWindow.FindName('ErrorText')
+    $inputOk = $inputWindow.FindName('OkButton')
+    $inputOk.Content = $OkText
+    $script:GuiInputResult = $null
+    $inputCheck = {
+        $problem = if ($inputValidate) { [string](& $inputValidate $inputBox.Text) } else { '' }
+        $inputError.Text = $problem
+        $inputError.Visibility = $(if ($problem) { 'Visible' } else { 'Collapsed' })
+        $inputOk.IsEnabled = -not $problem
+        return (-not $problem)
+    }
+    $inputBox.Add_TextChanged({ [void](& $inputCheck) })
+    $inputOk.Add_Click({ if (& $inputCheck) { $script:GuiInputResult = $inputBox.Text; $inputWindow.Close() } })
+    $inputWindow.Add_ContentRendered({ [void]$inputBox.Focus(); $inputBox.SelectAll() })
+    [void](Show-FluentWindowDialog -Window $inputWindow)
+    return $script:GuiInputResult
 }
 
 function Show-FluentToolDialog {
@@ -367,22 +422,30 @@ function Show-FluentToolDialog {
         Shows one network tool: its inputs, a Run button and the output.
     #>
     param ([Parameter(Mandatory=$true)]$Tool, $Row)
+    $toolRow = $Row
+    $toolDefinition = $Tool
     $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="$(ConvertTo-XmlText $Tool.Title)" Width="720" Height="560" MinWidth="460" MinHeight="380"
+        Title="$(ConvertTo-XmlText $toolDefinition.Title)" Width="720" Height="560" MinWidth="460" MinHeight="380"
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
   <Window.Resources>$(Get-FluentKindStyleXaml)</Window.Resources>
   <Grid Margin="24,20,24,20">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <TextBlock Text="$(ConvertTo-XmlText $Tool.Title)" FontSize="20" FontWeight="SemiBold"/>
-    <TextBlock Grid.Row="1" Text="$(ConvertTo-XmlText $Tool.Description)" TextWrapping="Wrap" Margin="0,2,0,12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+    <TextBlock Text="$(ConvertTo-XmlText $toolDefinition.Title)" FontSize="20" FontWeight="SemiBold"/>
+    <TextBlock Grid.Row="1" Text="$(ConvertTo-XmlText $toolDefinition.Description)" TextWrapping="Wrap" Margin="0,2,0,12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
     <WrapPanel x:Name="Inputs" Grid.Row="2" Orientation="Horizontal"/>
     <Border Grid.Row="3" Margin="0,8,0,0" CornerRadius="8" BorderThickness="1" Padding="4"
             Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
       <Grid>
         <ListBox x:Name="Output" BorderThickness="0" Background="Transparent" FontFamily="Cascadia Mono, Consolas" FontSize="13"
-                 ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                 SelectionMode="Extended" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+          <ListBox.ContextMenu>
+            <ContextMenu>
+              <MenuItem x:Name="OutputCopy" Header="Copy" InputGestureText="Ctrl+C"/>
+              <MenuItem x:Name="OutputCopyAll" Header="Copy all"/>
+            </ContextMenu>
+          </ListBox.ContextMenu>
           <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Text}" Style="{StaticResource KindText}" TextWrapping="NoWrap"/></DataTemplate></ListBox.ItemTemplate>
         </ListBox>
         <TextBlock x:Name="Placeholder" Text="The result appears here." HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource TextFillColorTertiaryBrush}"/>
@@ -397,18 +460,18 @@ function Show-FluentToolDialog {
   </Grid>
 </Window>
 "@
-    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
-    $inputs = $window.FindName('Inputs')
-    $output = $window.FindName('Output')
-    $placeholder = $window.FindName('Placeholder')
-    $busy = $window.FindName('Busy')
-    $runButton = $window.FindName('RunButton')
-    $copyButton = $window.FindName('CopyButton')
-    $runButton.Content = $Tool.RunText
-    $controls = @{}
-    $firstInput = $null
-    foreach ($field in $Tool.Fields) {
-        $default = Get-GuiToolDefault -Tool $Tool -Field $field -Row $Row
+    $toolWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $inputs = $toolWindow.FindName('Inputs')
+    $toolOutput = $toolWindow.FindName('Output')
+    $placeholder = $toolWindow.FindName('Placeholder')
+    $toolBusy = $toolWindow.FindName('Busy')
+    $runButton = $toolWindow.FindName('RunButton')
+    $copyButton = $toolWindow.FindName('CopyButton')
+    $runButton.Content = $toolDefinition.RunText
+    $toolControls = @{}
+    $toolFirstInput = $null
+    foreach ($field in $toolDefinition.Fields) {
+        $default = Get-GuiToolDefault -Tool $toolDefinition -Field $field -Row $toolRow
         $panel = New-Object System.Windows.Controls.StackPanel
         $panel.Margin = [System.Windows.Thickness]::new(0, 0, 12, 8)
         if ($field.Kind -eq 'Check') {
@@ -433,50 +496,65 @@ function Show-FluentToolDialog {
                 $box.Width = 240
                 $box.Text = [string]$default
                 if ($field.Hint) { $box.ToolTip = $field.Hint }
-                if (-not $firstInput) { $firstInput = $box }
+                if (-not $toolFirstInput) { $toolFirstInput = $box }
             }
             [void]$panel.Children.Add($box)
         }
-        $controls[$field.Name] = $box
+        $toolControls[$field.Name] = $box
         [void]$inputs.Children.Add($panel)
     }
-    if (-not $Tool.Fields.Count) { $inputs.Visibility = 'Collapsed' }
-    $lines = New-Object System.Collections.ObjectModel.ObservableCollection[object]
-    $output.ItemsSource = $lines
+    if (-not $toolDefinition.Fields.Count) { $inputs.Visibility = 'Collapsed' }
+    $toolLines = New-Object System.Collections.ObjectModel.ObservableCollection[object]
+    $toolOutput.ItemsSource = $toolLines
 
     $runButton.Add_Click({
         if (Test-GuiBusy) { return }
         $values = @{}
-        foreach ($field in $Tool.Fields) {
-            $control = $controls[$field.Name]
+        foreach ($field in $toolDefinition.Fields) {
+            $control = $toolControls[$field.Name]
             $values[$field.Name] = if ($field.Kind -eq 'Check') { [bool]$control.IsChecked } else { [string]$control.Text }
         }
-        $lines.Clear()
+        $toolLines.Clear()
         $placeholder.Visibility = 'Collapsed'
-        $busy.Visibility = 'Visible'
+        $toolBusy.Visibility = 'Visible'
         $runButton.IsEnabled = $false
         try {
-            $interfaceName = if ($Row) { $Row.Name } else { '' }
-            $result = Invoke-GuiRunner -CaptureHost -ArgumentList @($Tool.Id, $values, $interfaceName) -ScriptBlock {
-                param($Id, $Values, $InterfaceName) Invoke-GuiTool -Id $Id -Values $Values -InterfaceName $InterfaceName }
-            foreach ($line in $result.Lines) { $lines.Add($line) }
+            $interfaceName = if ($toolRow) { $toolRow.Name } else { '' }
+            # Lines appear as the tool prints them.
+            [void](Invoke-GuiRunner -ArgumentList @($toolDefinition.Id, $values, $interfaceName) -ScriptBlock {
+                param($Id, $Values, $InterfaceName) Invoke-GuiTool -Id $Id -Values $Values -InterfaceName $InterfaceName } -OnLines {
+                param($Lines)
+                foreach ($line in $Lines) { $toolLines.Add($line) }
+                if ($toolLines.Count) { $toolOutput.ScrollIntoView($toolLines[$toolLines.Count - 1]) }
+            })
         } catch {
-            $lines.Add([pscustomobject]@{ Text = "[ERROR] $($_.Exception.Message)"; Kind = 'Error' })
+            $toolLines.Add([pscustomobject]@{ Text = "[ERROR] $($_.Exception.Message)"; Kind = 'Error' })
         } finally {
-            $busy.Visibility = 'Collapsed'
+            $toolBusy.Visibility = 'Collapsed'
             $runButton.IsEnabled = $true
         }
-        if (-not $lines.Count) { $lines.Add([pscustomobject]@{ Text = 'No result.'; Kind = 'Muted' }) }
+        if (-not $toolLines.Count) { $toolLines.Add([pscustomobject]@{ Text = 'No result.'; Kind = 'Muted' }) }
         $copyButton.IsEnabled = $true
-        $output.ScrollIntoView($lines[$lines.Count - 1])
+        $toolOutput.ScrollIntoView($toolLines[$toolLines.Count - 1])
     })
     $copyButton.Add_Click({
-        [void](Set-GuiClipboardText -What 'Result' -Text (@($lines | ForEach-Object { $_.Text }) -join [Environment]::NewLine))
+        [void](Set-GuiClipboardText -What 'Result' -Text (@($toolLines | ForEach-Object { $_.Text }) -join [Environment]::NewLine))
     })
-    $window.FindName('CloseButton').Add_Click({ $window.Close() })
-    $window.Add_Closing({ $closingEvent = $args[1]; if (-not $runButton.IsEnabled) { $closingEvent.Cancel = $true } })
-    $window.Add_ContentRendered({ if ($firstInput) { [void]$firstInput.Focus(); $firstInput.SelectAll() } else { [void]$runButton.Focus() } })
-    [void](Show-FluentWindowDialog -Window $window)
+    # One result, or a few: select lines, then Ctrl+C or right-click.
+    $toolCopySelected = {
+        $chosen = @($toolLines | Where-Object { $toolOutput.SelectedItems.Contains($_) })
+        if ($chosen.Count) { [void](Set-GuiClipboardText -What $(if ($chosen.Count -eq 1) { 'Line' } else { 'Lines' }) -Text (@($chosen | ForEach-Object { $_.Text }) -join [Environment]::NewLine)) }
+    }
+    $toolWindow.FindName('OutputCopy').Add_Click({ & $toolCopySelected })
+    $toolWindow.FindName('OutputCopyAll').Add_Click({ $copyButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
+    $toolOutput.Add_PreviewKeyDown({
+        $keyEvent = $args[1]
+        if ($keyEvent.Key -eq 'C' -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) { & $toolCopySelected; $keyEvent.Handled = $true }
+    })
+    $toolWindow.FindName('CloseButton').Add_Click({ $toolWindow.Close() })
+    $toolWindow.Add_Closing({ $closingEvent = $args[1]; if (-not $runButton.IsEnabled) { $closingEvent.Cancel = $true } })
+    $toolWindow.Add_ContentRendered({ if ($toolFirstInput) { [void]$toolFirstInput.Focus(); $toolFirstInput.SelectAll() } else { [void]$runButton.Focus() } })
+    [void](Show-FluentWindowDialog -Window $toolWindow)
 }
 
 function Show-FluentProfilesDialog {
@@ -522,37 +600,37 @@ function Show-FluentProfilesDialog {
   </Grid>
 </Window>
 "@
-    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
-    $list = $window.FindName('ProfileList')
-    $empty = $window.FindName('Empty')
-    $apply = $window.FindName('ApplyButton')
-    $delete = $window.FindName('DeleteButton')
-    $reload = {
+    $profWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $profList = $profWindow.FindName('ProfileList')
+    $empty = $profWindow.FindName('Empty')
+    $profApply = $profWindow.FindName('ApplyButton')
+    $profDelete = $profWindow.FindName('DeleteButton')
+    $profReload = {
         $items = @(Get-IPProfiles | ForEach-Object { ConvertTo-GuiProfileRow -IPProfile $_ })
-        $list.ItemsSource = $items
+        $profList.ItemsSource = $items
         $empty.Visibility = $(if ($items.Count) { 'Collapsed' } else { 'Visible' })
     }
-    & $reload
-    $list.Add_SelectionChanged({
-        $has = $null -ne $list.SelectedItem
-        $apply.IsEnabled = $has -and $null -ne $Row
-        $delete.IsEnabled = $has
+    & $profReload
+    $profList.Add_SelectionChanged({
+        $has = $null -ne $profList.SelectedItem
+        $profApply.IsEnabled = $has -and $null -ne $Row
+        $profDelete.IsEnabled = $has
     })
     $script:FluentProfileChoice = $null
-    $apply.Add_Click({ if ($list.SelectedItem) { $script:FluentProfileChoice = $list.SelectedItem.Profile; $window.Close() } })
-    $list.Add_MouseDoubleClick({ if ($list.SelectedItem -and $Row) { $script:FluentProfileChoice = $list.SelectedItem.Profile; $window.Close() } })
-    $delete.Add_Click({
-        $item = $list.SelectedItem
+    $profApply.Add_Click({ if ($profList.SelectedItem) { $script:FluentProfileChoice = $profList.SelectedItem.Profile; $profWindow.Close() } })
+    $profList.Add_MouseDoubleClick({ if ($profList.SelectedItem -and $Row) { $script:FluentProfileChoice = $profList.SelectedItem.Profile; $profWindow.Close() } })
+    $profDelete.Add_Click({
+        $item = $profList.SelectedItem
         if (-not $item) { return }
         $answer = Show-GuiMessage -Title 'Delete profile' -Icon Warning -Buttons YesNo -DefaultButton Second -YesText 'Delete' -NoText 'Cancel' `
             -Message "Delete the profile '$($item.Name)' ($($item.Environment))?"
         if ($answer -ne 'Yes') { return }
         try { [void](Remove-IPProfile -Path $item.Path 6>$null) } catch { [void](Show-GuiMessage -Icon Error -Title 'Profile' -Message $_.Exception.Message) }
-        & $reload
+        & $profReload
     })
-    $window.FindName('FolderButton').Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
-    $window.FindName('CloseButton').Add_Click({ $window.Close() })
-    [void](Show-FluentWindowDialog -Window $window)
+    $profWindow.FindName('FolderButton').Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
+    $profWindow.FindName('CloseButton').Add_Click({ $profWindow.Close() })
+    [void](Show-FluentWindowDialog -Window $profWindow)
     return $script:FluentProfileChoice
 }
 
@@ -594,8 +672,8 @@ function Show-FluentPreferencesDialog {
   </Grid>
 </Window>
 '@
-    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
-    $get = { param($Name) $window.FindName($Name) }
+    $prefWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $get = { param($Name) $prefWindow.FindName($Name) }
     (& $get "Mode$(if ($preferences.PreferredMode -eq 'GUI') { 'Gui' } elseif ($preferences.PreferredMode -eq 'CLI') { 'Cli' } else { 'Prompt' })").IsChecked = $true
     (& $get "Theme$($preferences.Theme)").IsChecked = $true
     (& $get 'FluentStyle').IsChecked = $preferences.FluentStyle
@@ -606,16 +684,16 @@ function Show-FluentPreferencesDialog {
     (& $get 'ThemeClassic').Add_Checked($syncFluent)
     & $syncFluent
     $script:FluentPreferencesRestart = $false
-    (& $get 'CancelButton').Add_Click({ $window.Close() })
+    (& $get 'CancelButton').Add_Click({ $prefWindow.Close() })
     (& $get 'SaveButton').Add_Click({
         $mode = if ((& $get 'ModeGui').IsChecked) { 'GUI' } elseif ((& $get 'ModeCli').IsChecked) { 'CLI' } else { 'Prompt' }
         $theme = if ((& $get 'ThemeClassic').IsChecked) { 'Classic' } else { 'Modern' }
         $changes = @{ PreferredMode = $mode; Theme = $theme; FluentStyle = [bool](& $get 'FluentStyle').IsChecked; AutoRefresh = [bool](& $get 'AutoRefresh').IsChecked }
         try { $script:FluentPreferencesRestart = Save-GuiPreferences -Changes $changes }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
-        $window.Close()
+        $prefWindow.Close()
     })
-    [void](Show-FluentWindowDialog -Window $window)
+    [void](Show-FluentWindowDialog -Window $prefWindow)
     return $script:FluentPreferencesRestart
 }
 
@@ -643,21 +721,21 @@ function Show-FluentPrivacyDialog {
   </StackPanel>
 </Window>
 '@
-    $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
-    $logging = $window.FindName('LoggingCheck')
-    $logging.IsChecked = [bool]$script:LoggingConsent
-    $window.FindName('Summary').Text = Get-GuiPrivacySummary
-    $logging.Add_Click({
-        Set-LoggingConsent -Enabled ([bool]$logging.IsChecked)
-        Set-GuiStatus -Message $(if ($logging.IsChecked) { 'Logging is on.' } else { 'Logging is off.' })
+    $privWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $privLogging = $privWindow.FindName('LoggingCheck')
+    $privLogging.IsChecked = [bool]$script:LoggingConsent
+    $privWindow.FindName('Summary').Text = Get-GuiPrivacySummary
+    $privLogging.Add_Click({
+        Set-LoggingConsent -Enabled ([bool]$privLogging.IsChecked)
+        Set-GuiStatus -Message $(if ($privLogging.IsChecked) { 'Logging is on.' } else { 'Logging is off.' })
     })
-    $window.FindName('OpenLog').Add_Click({ Open-GuiLogFile })
-    $window.FindName('OpenFolder').Add_Click({ Open-GuiDataFolder })
-    $window.FindName('Export').Add_Click({ Invoke-GuiExportData })
-    $window.FindName('DeleteLogs').Add_Click({ if (Invoke-GuiDeleteLogs) { $logging.IsChecked = $false } })
-    $window.FindName('DeleteAll').Add_Click({ if (Invoke-GuiDeleteAllData) { $logging.IsChecked = $false } })
-    $window.FindName('CloseButton').Add_Click({ $window.Close() })
-    [void](Show-FluentWindowDialog -Window $window)
+    $privWindow.FindName('OpenLog').Add_Click({ Open-GuiLogFile })
+    $privWindow.FindName('OpenFolder').Add_Click({ Open-GuiDataFolder })
+    $privWindow.FindName('Export').Add_Click({ Invoke-GuiExportData })
+    $privWindow.FindName('DeleteLogs').Add_Click({ if (Invoke-GuiDeleteLogs) { $privLogging.IsChecked = $false } })
+    $privWindow.FindName('DeleteAll').Add_Click({ if (Invoke-GuiDeleteAllData) { $privLogging.IsChecked = $false } })
+    $privWindow.FindName('CloseButton').Add_Click({ $privWindow.Close() })
+    [void](Show-FluentWindowDialog -Window $privWindow)
 }
 
 function Show-FluentGUI {
@@ -669,7 +747,7 @@ function Show-FluentGUI {
     $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Network Configuration" Width="1120" Height="740" MinWidth="760" MinHeight="520"
+        Title="Network Configuration" Width="1120" Height="740" MinWidth="480" MinHeight="420"
         WindowStartupLocation="CenterScreen" ThemeMode="System" FontSize="14">
   <Window.Resources>
     <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
@@ -685,16 +763,16 @@ function Show-FluentGUI {
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
-      <RowDefinition Height="*" MinHeight="200"/>
+      <RowDefinition Height="*" MinHeight="160"/>
       <RowDefinition Height="Auto"/>
-      <RowDefinition Height="190" MinHeight="80"/>
+      <RowDefinition x:Name="ActivityRow" Height="190" MinHeight="70"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
 
     <Grid Grid.Row="0" Margin="24,16,24,12">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <StackPanel VerticalAlignment="Center">
-        <TextBlock Text="Network adapters" FontSize="28" FontWeight="SemiBold"/>
+        <TextBlock x:Name="TitleText" Text="Network adapters" FontSize="28" FontWeight="SemiBold"/>
         <TextBlock x:Name="SummaryText" Margin="0,2,0,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
       </StackPanel>
       <ToggleButton x:Name="HideDownToggle" Grid.Column="1" VerticalAlignment="Center" ToolTip="Show only connected adapters">
@@ -742,6 +820,12 @@ function Show-FluentGUI {
               <MenuItem x:Name="MorePreferences" Header="Preferences..." InputGestureText="Ctrl+,">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE713;"/></MenuItem.Icon>
               </MenuItem>
+              <MenuItem x:Name="MoreHide" Header="Hide addresses" IsCheckable="True" InputGestureText="Ctrl+H">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xED1A;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="MoreShortcut" Header="Add desktop shortcut">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8A7;"/></MenuItem.Icon>
+              </MenuItem>
               <Separator/>
               <MenuItem x:Name="MoreDocs" Header="Documentation">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE897;"/></MenuItem.Icon>
@@ -765,12 +849,43 @@ function Show-FluentGUI {
       </StackPanel>
     </Grid>
 
-    <Grid Grid.Row="2" Margin="24,0,24,0">
+    <Grid x:Name="ContentGrid" Grid.Row="2" Margin="24,0,24,0">
       <Grid.ColumnDefinitions><ColumnDefinition Width="340" MinWidth="240"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*" MinWidth="300"/></Grid.ColumnDefinitions>
-      <Border CornerRadius="8" BorderThickness="1" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+      <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="0"/><RowDefinition Height="0"/></Grid.RowDefinitions>
+      <Border x:Name="ListCard" CornerRadius="8" BorderThickness="1" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
         <Grid>
           <ListView x:Name="AdapterList" BorderThickness="0" Background="Transparent" Margin="4" SelectionMode="Single"
                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListView.ContextMenu>
+              <ContextMenu x:Name="AdapterMenu">
+                <MenuItem x:Name="CtxConfigure" Header="Configure IP..." InputGestureText="Ctrl+E">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE713;"/></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="CtxDhcp" Header="Use DHCP">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8AB;"/></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="CtxRenew" Header="Renew lease">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE895;"/></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="CtxTest" Header="Test connection" InputGestureText="Ctrl+T">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D9;"/></MenuItem.Icon>
+                </MenuItem>
+                <Separator/>
+                <MenuItem x:Name="CtxRename" Header="Rename..." InputGestureText="F2">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8AC;"/></MenuItem.Icon>
+                </MenuItem>
+                <Separator/>
+                <MenuItem x:Name="CtxCopyIp" Header="Copy IPv4 address">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="CtxCopyMac" Header="Copy MAC address"/>
+                <MenuItem x:Name="CtxCopyName" Header="Copy name"/>
+                <Separator/>
+                <MenuItem x:Name="CtxConnections" Header="Open Network Connections">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8A7;"/></MenuItem.Icon>
+                </MenuItem>
+              </ContextMenu>
+            </ListView.ContextMenu>
             <ListView.ItemTemplate>
               <DataTemplate>
                 <Grid Margin="2,6,2,6">
@@ -791,7 +906,7 @@ function Show-FluentGUI {
                   </TextBlock>
                   <StackPanel Grid.Column="1" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock Text="{Binding Summary}" FontSize="12" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                    <TextBlock Text="{Binding DisplaySummary}" FontSize="12" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
                   </StackPanel>
                   <Border Grid.Column="2" CornerRadius="4" Padding="6,1" Margin="8,0,0,0" VerticalAlignment="Center"
                           Background="{DynamicResource ControlFillColorSecondaryBrush}">
@@ -810,10 +925,18 @@ function Show-FluentGUI {
                      Foreground="{DynamicResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
         </Grid>
       </Border>
-      <GridSplitter Grid.Column="1" Width="12" HorizontalAlignment="Stretch" Background="Transparent" ResizeBehavior="PreviousAndNext"/>
-      <Border Grid.Column="2" CornerRadius="8" BorderThickness="1" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+      <GridSplitter x:Name="ContentSplitter" Grid.Column="1" Width="12" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Background="Transparent" ResizeBehavior="PreviousAndNext"/>
+      <Border x:Name="DetailsCard" Grid.Column="2" CornerRadius="8" BorderThickness="1" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
         <Grid>
-          <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20,16,20,16">
+          <ScrollViewer x:Name="DetailsScroll" VerticalScrollBarVisibility="Auto" Padding="20,16,20,16">
+            <ScrollViewer.ContextMenu>
+              <ContextMenu>
+                <MenuItem x:Name="DetailsCopyValue" Header="Copy value">
+                  <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="DetailsCopyAll" Header="Copy all details"/>
+              </ContextMenu>
+            </ScrollViewer.ContextMenu>
             <StackPanel x:Name="DetailsPanel"/>
           </ScrollViewer>
           <Button x:Name="CopyDetailsButton" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,12,0" ToolTip="Copy these details" Visibility="Collapsed">
@@ -835,7 +958,19 @@ function Show-FluentGUI {
           <Button x:Name="CopyActivityButton" Content="Copy" DockPanel.Dock="Right" Padding="10,2" Margin="0,0,8,0"/>
         </DockPanel>
         <ListBox x:Name="ActivityList" Grid.Row="1" BorderThickness="0" Background="Transparent" Margin="4,2,4,4"
-                 FontFamily="Cascadia Mono, Consolas" FontSize="12.5" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+                 FontFamily="Cascadia Mono, Consolas" FontSize="12.5" SelectionMode="Extended" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+          <ListBox.ContextMenu>
+            <ContextMenu>
+              <MenuItem x:Name="ActivityCopy" Header="Copy" InputGestureText="Ctrl+C">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
+              </MenuItem>
+              <MenuItem x:Name="ActivityCopyAll" Header="Copy all"/>
+              <Separator/>
+              <MenuItem x:Name="ActivityClear" Header="Clear">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE894;"/></MenuItem.Icon>
+              </MenuItem>
+            </ContextMenu>
+          </ListBox.ContextMenu>
           <ListBox.ItemContainerStyle>
             <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
               <Setter Property="Padding" Value="8,1"/>
@@ -864,76 +999,83 @@ function Show-FluentGUI {
 </Window>
 "@
     try {
-        $window = [System.Windows.Markup.XamlReader]::Parse($xaml)
-        $ui = @{}
+        $mainWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+        $mainUi = @{}
         foreach ($name in @('SummaryText', 'HideDownToggle', 'CommandPanel', 'ConfigureButton', 'DhcpButton', 'RenewButton', 'TestButton', 'RefreshButton',
                 'ToolsButton', 'ToolsMenu', 'MoreButton', 'MoreProfiles', 'MorePrivacy', 'MorePreferences', 'MoreDocs', 'MoreShortcuts', 'MoreUpdates',
-                'MoreAbout', 'MoreCli', 'AdapterList', 'ListEmpty', 'DetailsPanel', 'CopyDetailsButton', 'ClearActivityButton', 'CopyActivityButton',
+                'MoreAbout', 'MoreCli', 'MoreShortcut', 'MoreHide', 'AdapterMenu', 'CtxConfigure', 'CtxDhcp', 'CtxRenew', 'CtxTest', 'CtxRename', 'CtxCopyIp',
+                'CtxCopyMac', 'CtxCopyName', 'CtxConnections', 'DetailsScroll', 'DetailsCopyValue', 'DetailsCopyAll', 'ActivityCopy', 'ActivityCopyAll', 'ActivityClear', 'TitleText', 'ActivityRow', 'ContentGrid', 'ListCard', 'ContentSplitter', 'DetailsCard', 'AdapterList', 'ListEmpty', 'DetailsPanel', 'CopyDetailsButton', 'ClearActivityButton', 'CopyActivityButton',
                 'ActivityList', 'StatusText', 'BusyBar', 'VersionText')) {
-            $ui[$name] = $window.FindName($name)
-            if ($null -eq $ui[$name]) { throw "Window element '$name' is missing." }
+            $mainUi[$name] = $mainWindow.FindName($name)
+            if ($null -eq $mainUi[$name]) { throw "Window element '$name' is missing." }
         }
     } catch {
         Write-LogMessage -Message "The Windows 11 style window could not be built: $($_.Exception.Message)" -Level "ERROR"
         return $null
     }
 
-    $script:FluentMainWindow = $window
+    $script:FluentMainWindow = $mainWindow
     $script:GuiExitResult = 'Closed'
-    $preferences = Get-NetworkPreferences
-    $state = @{ Rows = $null; Selected = $null; Generation = 0; DetailGeneration = 0; DetailKey = ''; DetailText = ''; StatusSummary = 'Ready' }
-    $ui.VersionText.Text = "v$script:ScriptVersion  |  PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
+    $mainPreferences = Get-NetworkPreferences
+    $mainState = @{ Rows = $null; Selected = $null; Generation = 0; DetailGeneration = 0; DetailKey = ''; DetailText = ''; StatusSummary = 'Ready' }
+    $mainUi.VersionText.Text = "v$script:ScriptVersion  |  PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
+    $script:GuiHideAddresses = [bool]$mainPreferences.HideAddresses
+    $mainUi.MoreHide.IsChecked = $script:GuiHideAddresses
 
     # ---- Activity and status ------------------------------------------------------------
-    $activity = New-Object System.Collections.ObjectModel.ObservableCollection[object]
-    $ui.ActivityList.ItemsSource = $activity
+    $mainActivity = New-Object System.Collections.ObjectModel.ObservableCollection[object]
+    $mainUi.ActivityList.ItemsSource = $mainActivity
     $script:GuiActivitySink = {
         param($Entries)
-        foreach ($entry in $Entries) { $activity.Add($entry) }
-        while ($activity.Count -gt 1000) { $activity.RemoveAt(0) }
-        if ($activity.Count) { $ui.ActivityList.ScrollIntoView($activity[$activity.Count - 1]) }
+        foreach ($entry in $Entries) {
+            if ($entry.PSObject.Properties['Raw']) { $entry.Text = Get-GuiDisplayText -Text $entry.Raw }
+            $mainActivity.Add($entry)
+        }
+        while ($mainActivity.Count -gt 1000) { $mainActivity.RemoveAt(0) }
+        if ($mainActivity.Count) { $mainUi.ActivityList.ScrollIntoView($mainActivity[$mainActivity.Count - 1]) }
     }
-    $statusTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $statusTimer.Add_Tick({ $statusTimer.Stop(); $ui.StatusText.Text = $state.StatusSummary })
+    $mainStatusTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $mainStatusTimer.Add_Tick({ $mainStatusTimer.Stop(); $mainUi.StatusText.Text = $mainState.StatusSummary })
     $script:GuiStatusSink = {
         param($Message, $DurationMs)
-        $statusTimer.Stop()
-        $ui.StatusText.Text = $Message
-        if ($DurationMs -gt 0) { $statusTimer.Interval = [TimeSpan]::FromMilliseconds($DurationMs); $statusTimer.Start() }
+        $mainStatusTimer.Stop()
+        $mainUi.StatusText.Text = $Message
+        if ($DurationMs -gt 0) { $mainStatusTimer.Interval = [TimeSpan]::FromMilliseconds($DurationMs); $mainStatusTimer.Start() }
     }
-    $updateCommands = {
-        $row = $state.Selected
+    $mainUpdateCommands = {
+        $row = $mainState.Selected
         $busy = Test-GuiBusy
         $usable = $row -and $row.State -ne 'Disabled'
-        $ui.ConfigureButton.IsEnabled = -not $busy -and $usable
-        $ui.DhcpButton.IsEnabled = -not $busy -and $usable -and $row.Mode -ne 'DHCP'
-        $ui.RenewButton.IsEnabled = -not $busy -and $usable -and $row.Mode -eq 'DHCP' -and $row.State -eq 'Up'
-        $ui.TestButton.IsEnabled = -not $busy -and $row -and $row.State -eq 'Up'
-        $ui.RefreshButton.IsEnabled = -not $busy
-        $ui.ToolsButton.IsEnabled = -not $busy
+        $mainUi.ConfigureButton.IsEnabled = -not $busy -and $usable
+        $mainUi.DhcpButton.IsEnabled = -not $busy -and $usable -and $row.Mode -ne 'DHCP'
+        $mainUi.RenewButton.IsEnabled = -not $busy -and $usable -and $row.Mode -eq 'DHCP' -and $row.State -eq 'Up'
+        $mainUi.TestButton.IsEnabled = -not $busy -and $row -and $row.State -eq 'Up'
+        $mainUi.RefreshButton.IsEnabled = -not $busy
+        $mainUi.ToolsButton.IsEnabled = -not $busy
     }
     $script:GuiBusyChanged = {
         param($Busy)
-        $ui.BusyBar.Visibility = $(if ($Busy) { 'Visible' } else { 'Collapsed' })
-        & $updateCommands
+        $mainUi.BusyBar.Visibility = $(if ($Busy) { 'Visible' } else { 'Collapsed' })
+        & $mainUpdateCommands
     }
 
     # ---- Adapter list and details -------------------------------------------------------
-    $showRows = {
-        $rows = @($state.Rows)
-        $visible = @(if ($ui.HideDownToggle.IsChecked) { $rows | Where-Object { $_.State -eq 'Up' -or ($state.Selected -and $_.Name -eq $state.Selected.Name) } } else { $rows })
-        $selectedName = if ($state.Selected) { $state.Selected.Name } else { $null }
-        $state.Rendering = $true
+    $mainShowRows = {
+        $rows = @($mainState.Rows)
+        $visible = @(if ($mainUi.HideDownToggle.IsChecked) { $rows | Where-Object { $_.State -eq 'Up' -or ($mainState.Selected -and $_.Name -eq $mainState.Selected.Name) } } else { $rows })
+        $selectedName = if ($mainState.Selected) { $mainState.Selected.Name } else { $null }
+        $mainState.Rendering = $true
         try {
-            $ui.AdapterList.ItemsSource = $visible
+            foreach ($row in $visible) { $row | Add-Member -NotePropertyName DisplaySummary -NotePropertyValue (Get-GuiDisplayText -Text $row.Summary) -Force }
+            $mainUi.AdapterList.ItemsSource = $visible
             $match = @($visible | Where-Object { $_.Name -eq $selectedName })
-            if ($match.Count) { $ui.AdapterList.SelectedItem = $match[0] }
-        } finally { $state.Rendering = $false }
-        $ui.ListEmpty.Text = if (-not $rows.Count) { 'No network adapters found.' } else { 'No connected adapters. Turn off "Connected only" to see all.' }
-        $ui.ListEmpty.Visibility = $(if ($visible.Count) { 'Collapsed' } else { 'Visible' })
-        $state.StatusSummary = Get-GuiAdapterSummary -Rows $rows
-        $ui.SummaryText.Text = $state.StatusSummary
-        if (-not $statusTimer.IsEnabled -and -not (Test-GuiBusy)) { $ui.StatusText.Text = $state.StatusSummary }
+            if ($match.Count) { $mainUi.AdapterList.SelectedItem = $match[0] }
+        } finally { $mainState.Rendering = $false }
+        $mainUi.ListEmpty.Text = if (-not $rows.Count) { 'No network adapters found.' } else { 'No connected adapters. Turn off "Connected only" to see all.' }
+        $mainUi.ListEmpty.Visibility = $(if ($visible.Count) { 'Collapsed' } else { 'Visible' })
+        $mainState.StatusSummary = Get-GuiAdapterSummary -Rows $rows
+        $mainUi.SummaryText.Text = $mainState.StatusSummary
+        if (-not $mainStatusTimer.IsEnabled -and -not (Test-GuiBusy)) { $mainUi.StatusText.Text = $mainState.StatusSummary }
     }
     $addDetailText = {
         param($Panel, $Text, $Size, $Weight, $Brush, $Margin)
@@ -948,14 +1090,15 @@ function Show-FluentGUI {
         return $block
     }
     $kindBrush = @{ Success = 'SystemFillColorSuccessBrush'; Warning = 'SystemFillColorCautionBrush'; Error = 'SystemFillColorCriticalBrush'; Muted = 'TextFillColorSecondaryBrush' }
-    $renderDetails = {
+    $mainRenderDetails = {
         param($Details)
-        $panel = $ui.DetailsPanel
+        $mainState.Details = $Details
+        $panel = $mainUi.DetailsPanel
         $panel.Children.Clear()
         if (-not $Details) {
             [void](& $addDetailText $panel 'Select an adapter to see its settings.' 0 $null 'TextFillColorSecondaryBrush' ([System.Windows.Thickness]::new(0, 8, 0, 0)))
-            $ui.CopyDetailsButton.Visibility = 'Collapsed'
-            $state.DetailText = ''
+            $mainUi.CopyDetailsButton.Visibility = 'Collapsed'
+            $mainState.DetailText = ''
             return
         }
         $row = $Details.Row
@@ -979,7 +1122,10 @@ function Show-FluentGUI {
                 $label.Margin = [System.Windows.Thickness]::new(0, 3, 12, 3)
                 $label.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'TextFillColorSecondaryBrush')
                 $value = New-Object System.Windows.Controls.TextBlock
-                $value.Text = $item.Value
+                # The full value stays in Tag, for Copy value.
+                $value.Text = Get-GuiDisplayText -Text ([string]$item.Value)
+                $value.Tag = [string]$item.Value
+                $label.Tag = $value.Tag
                 $value.TextWrapping = 'Wrap'
                 $value.Margin = [System.Windows.Thickness]::new(0, 3, 0, 3)
                 if ($kindBrush.ContainsKey($item.Kind)) { $value.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, $kindBrush[$item.Kind]) }
@@ -993,86 +1139,89 @@ function Show-FluentGUI {
             }
             [void]$panel.Children.Add($grid)
         }
-        $state.DetailText = $copy.ToString()
-        $ui.CopyDetailsButton.Visibility = 'Visible'
+        $mainState.DetailText = $copy.ToString()
+        $mainUi.CopyDetailsButton.Visibility = 'Visible'
     }
-    $loadDetails = {
+    $mainLoadDetails = {
         param([switch]$Force)
-        $row = $state.Selected
-        if (-not $row) { & $renderDetails $null; return }
+        $row = $mainState.Selected
+        if (-not $row) { & $mainRenderDetails $null; return }
         $key = ($row | ConvertTo-Json -Compress -Depth 3)
-        if (-not $Force -and $key -eq $state.DetailKey) { return }
-        $state.DetailKey = $key
-        $state.DetailGeneration++
-        $generation = $state.DetailGeneration
+        if (-not $Force -and $key -eq $mainState.DetailKey) { return }
+        $mainState.DetailKey = $key
+        $mainState.DetailGeneration++
+        $generation = $mainState.DetailGeneration
         try {
-            $details = Invoke-GuiRunner -ArgumentList @($row.Name) -ScriptBlock { param($Name) Get-GuiAdapterDetails -InterfaceName $Name } | Select-Object -Last 1
+            $details = Invoke-GuiRunner -Background -ArgumentList @($row.Name) -ScriptBlock { param($Name) Get-GuiAdapterDetails -InterfaceName $Name } | Select-Object -Last 1
         } catch {
-            if ($generation -ne $state.DetailGeneration) { return }
-            $ui.DetailsPanel.Children.Clear()
-            [void](& $addDetailText $ui.DetailsPanel $row.Name 22 ([System.Windows.FontWeights]::SemiBold) $null $null)
-            [void](& $addDetailText $ui.DetailsPanel "The details could not be read: $($_.Exception.Message)" 0 $null 'SystemFillColorCriticalBrush' ([System.Windows.Thickness]::new(0, 8, 0, 0)))
-            $state.DetailKey = ''
+            if ($generation -ne $mainState.DetailGeneration) { return }
+            $mainUi.DetailsPanel.Children.Clear()
+            [void](& $addDetailText $mainUi.DetailsPanel $row.Name 22 ([System.Windows.FontWeights]::SemiBold) $null $null)
+            [void](& $addDetailText $mainUi.DetailsPanel "The details could not be read: $($_.Exception.Message)" 0 $null 'SystemFillColorCriticalBrush' ([System.Windows.Thickness]::new(0, 8, 0, 0)))
+            $mainState.DetailKey = ''
             return
         }
-        if ($generation -ne $state.DetailGeneration) { return }
-        & $renderDetails $details
+        if ($generation -ne $mainState.DetailGeneration) { return }
+        & $mainRenderDetails $details
     }
-    $refresh = {
+    $mainRefresh = {
         param([switch]$Quiet, [switch]$ForceDetails)
-        $state.Generation++
-        $generation = $state.Generation
+        # An automatic refresh is quiet: the buttons stay as they are, so nothing flickers.
+        if ($Quiet -and $mainState.Refreshing) { return }
+        $mainState.Generation++
+        $generation = $mainState.Generation
         try {
-            $rows = @(Invoke-GuiRunner -ScriptBlock { Get-GuiAdapterSnapshot })
+            $mainState.Refreshing = $true
+            $rows = @(Invoke-GuiRunner -Background:$Quiet -ScriptBlock { Get-GuiAdapterSnapshot })
         } catch {
             if (-not $Quiet) { Set-GuiStatus -Message "The adapters could not be read: $($_.Exception.Message)" -DurationMs 8000 }
             Write-LogMessage -Message "Adapter refresh failed: $($_.Exception.Message)" -Level "WARN"
             return
-        }
+        } finally { $mainState.Refreshing = $false }
         # A newer refresh (after a change) started while this one waited: keep its result.
-        if ($generation -ne $state.Generation) { return }
-        if ($null -ne $state.Rows) {
-            foreach ($change in @(Compare-GuiAdapterRows -Previous $state.Rows -Current $rows)) {
+        if ($generation -ne $mainState.Generation) { return }
+        if ($null -ne $mainState.Rows) {
+            foreach ($change in @(Compare-GuiAdapterRows -Previous $mainState.Rows -Current $rows)) {
                 Add-GuiActivity -Text $change.Text -Kind $change.Kind
                 Write-LogMessage -Message "Change detected: $($change.Text)" -Level "INFO"
             }
         }
-        $state.Rows = $rows
-        if ($state.Selected) {
-            $match = @($rows | Where-Object { $_.Name -eq $state.Selected.Name })
-            $state.Selected = if ($match.Count) { $match[0] } else { $null }
+        $mainState.Rows = $rows
+        if ($mainState.Selected) {
+            $match = @($rows | Where-Object { $_.Name -eq $mainState.Selected.Name })
+            $mainState.Selected = if ($match.Count) { $match[0] } else { $null }
         }
-        if (-not $state.Selected -and $rows.Count) {
+        if (-not $mainState.Selected -and $rows.Count) {
             $saved = Get-SavedInterface
             $match = @($rows | Where-Object { $_.Name -eq $saved })
-            $state.Selected = if ($match.Count) { $match[0] } else { @($rows | Where-Object { $_.State -eq 'Up' } | Select-Object -First 1) + @($rows[0]) | Select-Object -First 1 }
+            $mainState.Selected = if ($match.Count) { $match[0] } else { @($rows | Where-Object { $_.State -eq 'Up' } | Select-Object -First 1) + @($rows[0]) | Select-Object -First 1 }
         }
-        & $showRows
-        & $updateCommands
-        & $loadDetails -Force:$ForceDetails
+        & $mainShowRows
+        & $mainUpdateCommands
+        & $mainLoadDetails -Force:$ForceDetails
     }
-    $afterChange = { & $refresh -ForceDetails }
+    $mainAfterChange = { & $mainRefresh -ForceDetails }
 
-    $ui.AdapterList.Add_SelectionChanged({
-        if ($state.Rendering) { return }
-        $item = $ui.AdapterList.SelectedItem
-        if (-not $item -and $state.Selected) {
+    $mainUi.AdapterList.Add_SelectionChanged({
+        if ($mainState.Rendering) { return }
+        $item = $mainUi.AdapterList.SelectedItem
+        if (-not $item -and $mainState.Selected) {
             # Commands act on the current adapter, so keep it visibly selected.
-            $current = @($ui.AdapterList.Items | Where-Object { $_.Name -eq $state.Selected.Name }) | Select-Object -First 1
-            if ($current) { $ui.AdapterList.SelectedItem = $current }
+            $current = @($mainUi.AdapterList.Items | Where-Object { $_.Name -eq $mainState.Selected.Name }) | Select-Object -First 1
+            if ($current) { $mainUi.AdapterList.SelectedItem = $current }
             return
         }
-        if (-not $item -or ($state.Selected -and $item.Name -eq $state.Selected.Name)) { return }
-        $state.Selected = $item
+        if (-not $item -or ($mainState.Selected -and $item.Name -eq $mainState.Selected.Name)) { return }
+        $mainState.Selected = $item
         try { Save-SelectedInterface -InterfaceName $item.Name } catch { Write-LogMessage -Message "Could not remember the adapter: $($_.Exception.Message)" -Level "DEBUG" }
-        & $updateCommands
-        & $loadDetails
+        & $mainUpdateCommands
+        & $mainLoadDetails
     })
-    $ui.HideDownToggle.IsChecked = $false
-    $ui.HideDownToggle.Add_Click({ & $showRows })
+    $mainUi.HideDownToggle.IsChecked = $false
+    $mainUi.HideDownToggle.Add_Click({ & $mainShowRows })
 
     # ---- Commands ---------------------------------------------------------------------------
-    $runAction = {
+    $mainRunAction = {
         param([scriptblock]$Action)
         if (Test-GuiBusy) { Set-GuiStatus -Message 'Wait until the current task finishes.'; return }
         try { & $Action }
@@ -1081,77 +1230,141 @@ function Show-FluentGUI {
             Add-GuiActivity -Text "[ERROR] $($_.Exception.Message)" -Kind 'Error'
             [void](Show-GuiMessage -Icon Error -Title 'Something went wrong' -Message $_.Exception.Message)
         }
-        & $updateCommands
+        & $mainUpdateCommands
     }
-    $configure = { & $runAction { if ($state.Selected) { [void](Invoke-GuiConfigureAdapter -Row $state.Selected); & $afterChange } } }
-    $ui.ConfigureButton.Add_Click({ & $configure })
-    $ui.DhcpButton.Add_Click({ & $runAction { if ($state.Selected -and (Invoke-GuiEnableDhcp -Row $state.Selected)) { & $afterChange } } })
-    $ui.RenewButton.Add_Click({ & $runAction { if ($state.Selected) { [void](Invoke-GuiRenewLease -Row $state.Selected); & $afterChange } } })
-    $ui.TestButton.Add_Click({ & $runAction { if ($state.Selected) { [void](Invoke-GuiConnectivityTest -Row $state.Selected) } } })
-    $ui.RefreshButton.Add_Click({ & $runAction { & $refresh -ForceDetails; Set-GuiStatus -Message 'Refreshed.' -DurationMs 2000 } })
+    $configure = { & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiConfigureAdapter -Row $mainState.Selected); & $mainAfterChange } } }
+    $mainUi.ConfigureButton.Add_Click({ & $configure })
+    $mainUi.DhcpButton.Add_Click({ & $mainRunAction { if ($mainState.Selected -and (Invoke-GuiEnableDhcp -Row $mainState.Selected)) { & $mainAfterChange } } })
+    $mainUi.RenewButton.Add_Click({ & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiRenewLease -Row $mainState.Selected); & $mainAfterChange } } })
+    $mainUi.TestButton.Add_Click({ & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiConnectivityTest -Row $mainState.Selected) } } })
+    $mainUi.RefreshButton.Add_Click({ & $mainRunAction { & $mainRefresh -ForceDetails; Set-GuiStatus -Message 'Refreshed.' -DurationMs 2000 } })
 
     foreach ($tool in @(Get-GuiToolDefinitions)) {
         $item = New-Object System.Windows.Controls.MenuItem
         $item.Header = $tool.Title + '...'
         $item.Tag = $tool
-        $item.Add_Click({ param($itemSender) $chosen = $itemSender.Tag; & $runAction { Show-FluentToolDialog -Tool $chosen -Row $state.Selected } })
-        [void]$ui.ToolsMenu.Items.Add($item)
+        $item.Add_Click({ param($itemSender) $chosen = $itemSender.Tag; & $mainRunAction { Show-FluentToolDialog -Tool $chosen -Row $mainState.Selected } })
+        [void]$mainUi.ToolsMenu.Items.Add($item)
     }
     $openMenu = { param($Button) $Button.ContextMenu.PlacementTarget = $Button; $Button.ContextMenu.Placement = 'Bottom'; $Button.ContextMenu.IsOpen = $true }
-    $ui.ToolsButton.Add_Click({ & $openMenu $ui.ToolsButton })
-    $ui.MoreButton.Add_Click({ & $openMenu $ui.MoreButton })
-    $ui.MoreProfiles.Add_Click({ & $runAction {
+    $mainUi.ToolsButton.Add_Click({ & $openMenu $mainUi.ToolsButton })
+    $mainUi.MoreButton.Add_Click({ & $openMenu $mainUi.MoreButton })
+    $mainUi.MoreProfiles.Add_Click({ & $mainRunAction {
         $ipProfile = Show-FluentProfilesDialog
-        if ($ipProfile -and $state.Selected) { [void](Invoke-GuiConfigureAdapter -Row $state.Selected -Prefill $ipProfile); & $afterChange }
+        if ($ipProfile -and $mainState.Selected) { [void](Invoke-GuiConfigureAdapter -Row $mainState.Selected -Prefill $ipProfile); & $mainAfterChange }
     } })
-    $ui.MorePrivacy.Add_Click({ & $runAction { Show-FluentPrivacyDialog } })
+    $mainUi.MorePrivacy.Add_Click({ & $mainRunAction { Show-FluentPrivacyDialog } })
     $showPreferences = {
-        & $runAction {
+        & $mainRunAction {
             if (Show-FluentPreferencesDialog) {
                 $answer = Show-GuiMessage -Title 'Restart the window?' -Icon Question -Buttons YesNo -YesText 'Restart now' -NoText 'Later' `
                     -Message 'The new look is used after the window restarts.'
-                if ($answer -eq 'Yes') { $script:GuiExitResult = 'Restart'; $window.Close() }
+                if ($answer -eq 'Yes') { $script:GuiExitResult = 'Restart'; $mainWindow.Close() }
             }
-            $preferences = Get-NetworkPreferences
-            if ($preferences.AutoRefresh) { $watchTimer.Start() } else { $watchTimer.Stop() }
+            $mainPreferences = Get-NetworkPreferences
+            if ($mainPreferences.AutoRefresh) { $mainWatchTimer.Start() } else { $mainWatchTimer.Stop() }
         }
     }
-    $ui.MorePreferences.Add_Click($showPreferences)
-    $ui.MoreDocs.Add_Click({ Show-GuiDocumentation })
-    $ui.MoreShortcuts.Add_Click({ Show-FluentShortcuts })
-    $ui.MoreUpdates.Add_Click({ & $runAction { if ((Invoke-GuiCheckUpdates) -eq 'Restart') { $script:GuiExitResult = 'Restart'; $window.Close() } } })
-    $ui.MoreAbout.Add_Click({ Show-GuiAbout })
-    $switchToCli = { if (-not (Test-GuiBusy)) { $script:GuiExitResult = 'SwitchToCli'; $window.Close() } }
-    $ui.MoreCli.Add_Click($switchToCli)
-    $ui.CopyDetailsButton.Add_Click({ [void](Set-GuiClipboardText -What 'Details' -Text $state.DetailText) })
-    $ui.ClearActivityButton.Add_Click({ $activity.Clear() })
-    $ui.CopyActivityButton.Add_Click({
-        if ($activity.Count) {
-            [void](Set-GuiClipboardText -What 'Activity' -Text (@($activity | ForEach-Object { "$($_.Time)  $($_.Text)" }) -join [Environment]::NewLine))
+    $mainUi.MorePreferences.Add_Click($showPreferences)
+    $mainUi.MoreDocs.Add_Click({ Show-GuiDocumentation })
+    $mainUi.MoreShortcuts.Add_Click({ Show-FluentShortcuts })
+    $mainUi.MoreUpdates.Add_Click({ & $mainRunAction { if ((Invoke-GuiCheckUpdates) -eq 'Restart') { $script:GuiExitResult = 'Restart'; $mainWindow.Close() } } })
+    $mainUi.MoreAbout.Add_Click({ Show-GuiAbout })
+    $mainUi.MoreShortcut.Add_Click({ Set-GuiStatus -Message (Invoke-DesktopShortcutAction) -DurationMs 5000 })
+    $mainUi.MoreButton.ContextMenu.Add_Opened({ $mainUi.MoreShortcut.Header = (Get-DesktopShortcutAction -State (Get-DesktopShortcutStatus)).Label })
+    $switchToCli = { if (-not (Test-GuiBusy)) { $script:GuiExitResult = 'SwitchToCli'; $mainWindow.Close() } }
+    $mainUi.MoreCli.Add_Click($switchToCli)
+    $mainUi.CopyDetailsButton.Add_Click({ [void](Set-GuiClipboardText -What 'Details' -Text $mainState.DetailText) })
+    $mainUi.ClearActivityButton.Add_Click({ $mainActivity.Clear() })
+    $mainUi.ActivityClear.Add_Click({ $mainActivity.Clear() })
+    $mainUi.ActivityCopyAll.Add_Click({ $mainUi.CopyActivityButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
+    # One result, or a few: select lines, then Ctrl+C or right-click. Copy gives the full addresses.
+    $mainCopyActivity = {
+        $chosen = @($mainActivity | Where-Object { $mainUi.ActivityList.SelectedItems.Contains($_) })
+        if ($chosen.Count) {
+            [void](Set-GuiClipboardText -What $(if ($chosen.Count -eq 1) { 'Line' } else { 'Lines' }) -Text (@($chosen | ForEach-Object { "$($_.Time)  $($_.Raw)" }) -join [Environment]::NewLine))
+        }
+    }
+    $mainUi.ActivityCopy.Add_Click({ & $mainCopyActivity })
+    $mainUi.ActivityList.ContextMenu.Add_Opened({ $mainUi.ActivityCopy.IsEnabled = $mainUi.ActivityList.SelectedItems.Count -gt 0 })
+    $mainUi.ActivityList.Add_PreviewKeyDown({
+        $keyEvent = $args[1]
+        if ($keyEvent.Key -eq 'C' -and ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control)) { & $mainCopyActivity; $keyEvent.Handled = $true }
+    })
+
+    # Details: right-click a value to copy just that value.
+    $mainState.DetailValue = $null
+    $mainUi.DetailsScroll.Add_ContextMenuOpening({
+        $source = $args[1].OriginalSource
+        $mainState.DetailValue = if ($source -is [System.Windows.Controls.TextBlock] -and $null -ne $source.Tag) { [string]$source.Tag } else { $null }
+        $mainUi.DetailsCopyValue.IsEnabled = $null -ne $mainState.DetailValue
+        $mainUi.DetailsCopyAll.IsEnabled = [bool]$mainState.DetailText
+    })
+    $mainUi.DetailsCopyValue.Add_Click({ if ($null -ne $mainState.DetailValue) { [void](Set-GuiClipboardText -What 'Value' -Text $mainState.DetailValue) } })
+    $mainUi.DetailsCopyAll.Add_Click({ [void](Set-GuiClipboardText -What 'Details' -Text $mainState.DetailText) })
+
+    # Adapter list: the commands, rename and copy for the adapter that was right-clicked.
+    $mainRename = { & $mainRunAction { if ($mainState.Selected -and (Invoke-GuiRenameAdapter -Row $mainState.Selected)) { $mainState.Selected = $null; & $mainAfterChange } } }
+    $mainUi.AdapterMenu.Add_Opened({
+        $row = $mainState.Selected
+        $mainUi.CtxConfigure.IsEnabled = $mainUi.ConfigureButton.IsEnabled
+        $mainUi.CtxDhcp.IsEnabled = $mainUi.DhcpButton.IsEnabled
+        $mainUi.CtxRenew.IsEnabled = $mainUi.RenewButton.IsEnabled
+        $mainUi.CtxTest.IsEnabled = $mainUi.TestButton.IsEnabled
+        $mainUi.CtxRename.IsEnabled = $row -and -not (Test-GuiBusy)
+        $mainUi.CtxCopyIp.IsEnabled = $row -and @($row.Addresses).Count -gt 0
+        $mainUi.CtxCopyMac.IsEnabled = $row -and [bool]$row.MacAddress
+        $mainUi.CtxCopyName.IsEnabled = [bool]$row
+    })
+    $mainUi.CtxConfigure.Add_Click({ & $configure })
+    $mainUi.CtxDhcp.Add_Click({ $mainUi.DhcpButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
+    $mainUi.CtxRenew.Add_Click({ $mainUi.RenewButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
+    $mainUi.CtxTest.Add_Click({ $mainUi.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
+    $mainUi.CtxRename.Add_Click({ & $mainRename })
+    $mainUi.CtxCopyIp.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } })
+    $mainUi.CtxCopyMac.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'MAC address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What MAC)) } })
+    $mainUi.CtxCopyName.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'Name' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What Name)) } })
+    $mainUi.CtxConnections.Add_Click({ Open-GuiNetworkConnections })
+
+    # Hide addresses: for screen sharing and screenshots. Copy still gives the full values.
+    $mainToggleHide = {
+        Set-GuiHideAddresses -Hidden (-not $script:GuiHideAddresses)
+        $mainUi.MoreHide.IsChecked = $script:GuiHideAddresses
+        foreach ($entry in $mainActivity) { if ($entry.PSObject.Properties['Raw']) { $entry.Text = Get-GuiDisplayText -Text $entry.Raw } }
+        $mainUi.ActivityList.Items.Refresh()
+        & $mainShowRows
+        if ($mainState.Details) { & $mainRenderDetails $mainState.Details }
+    }
+    $mainUi.MoreHide.Add_Click({ & $mainToggleHide })
+    $mainUi.CopyActivityButton.Add_Click({
+        if ($mainActivity.Count) {
+            [void](Set-GuiClipboardText -What 'Activity' -Text (@($mainActivity | ForEach-Object { "$($_.Time)  $($_.Text)" }) -join [Environment]::NewLine))
         }
     })
 
-    $window.Add_PreviewKeyDown({
+    $mainWindow.Add_PreviewKeyDown({
         $keyEvent = $args[1]
         $ctrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
         $key = $keyEvent.Key
         $handled = $true
-        if ($key -eq 'F5') { if ($ui.RefreshButton.IsEnabled) { $ui.RefreshButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
+        if ($key -eq 'F5') { if ($mainUi.RefreshButton.IsEnabled) { $mainUi.RefreshButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
         elseif ($key -eq 'F1') { Show-FluentShortcuts }
-        elseif ($ctrl -and $key -eq 'E') { if ($ui.ConfigureButton.IsEnabled) { & $configure } }
-        elseif ($ctrl -and $key -eq 'T') { if ($ui.TestButton.IsEnabled) { $ui.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
+        elseif ($ctrl -and $key -eq 'E') { if ($mainUi.ConfigureButton.IsEnabled) { & $configure } }
+        elseif ($ctrl -and $key -eq 'T') { if ($mainUi.TestButton.IsEnabled) { $mainUi.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
         elseif ($ctrl -and $key -eq 'L') { & $switchToCli }
+        elseif ($ctrl -and $key -eq 'H') { & $mainToggleHide }
+        elseif ($key -eq 'F2' -and -not $ctrl) { if ($mainState.Selected -and -not (Test-GuiBusy)) { & $mainRename } }
         elseif ($ctrl -and $key -eq 'OemComma') { & $showPreferences }
         else { $handled = $false }
         if ($handled) { $keyEvent.Handled = $true }
     })
 
     # ---- Watching for changes -----------------------------------------------------------
-    $watchTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $watchTimer.Interval = [TimeSpan]::FromSeconds(5)
-    $watchTimer.Add_Tick({ if (-not (Test-GuiBusy) -and $window.IsVisible) { & $refresh -Quiet } })
+    $mainWatchTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $mainWatchTimer.Interval = [TimeSpan]::FromSeconds(5)
+    $mainWatchTimer.Add_Tick({ if (-not (Test-GuiBusy) -and $mainWindow.IsVisible) { & $mainRefresh -Quiet } })
 
-    $window.Add_Closing({
+    $mainWindow.Add_Closing({
         $closingEvent = $args[1];
         # Closing during a change would stop it halfway; the backup restore needs it to finish.
         if (Test-GuiBusy) {
@@ -1160,20 +1373,73 @@ function Show-FluentGUI {
             Set-GuiStatus -Message 'Wait until the current task finishes, then close the window.' -DurationMs 6000
             return
         }
-        $watchTimer.Stop()
+        $mainWatchTimer.Stop()
     })
-    $window.Add_ContentRendered({
-        & $renderDetails $null
+    $mainWindow.Add_ContentRendered({
+        & $mainRenderDetails $null
+        Complete-StartupSplash
+        [void](Set-GuiForeground -Handle (New-Object System.Windows.Interop.WindowInteropHelper($mainWindow)).Handle)
         Set-GuiStatus -Message 'Reading adapters...' -DurationMs 0
-        & $refresh -ForceDetails
-        Set-GuiStatus -Message $state.StatusSummary -DurationMs 1
-        if ($preferences.AutoRefresh) { $watchTimer.Start() }
+        & $mainRefresh -ForceDetails
+        Set-GuiStatus -Message $mainState.StatusSummary -DurationMs 1
+        if ($mainPreferences.AutoRefresh) { $mainWatchTimer.Start() }
         Add-GuiActivity -Text "Network Configuration $script:ScriptVersion started. Logging is $(if ($script:LoggingConsent) { 'on' } else { 'off' })." -Kind 'Muted'
     })
-    $window.Add_Loaded({ Set-FluentWindowFit -Window $window })
+    # ---- Smaller screens --------------------------------------------------------------------
+    # Narrow: the command buttons show only their icon (the tooltip names them); narrower still,
+    # the details move below the list. Low: the Activity pane gets smaller.
+    $mainLayout = @{ Compact = $null; Stacked = $null; Short = $null }
+    $mainUpdateLayout = {
+        $width = $mainWindow.ActualWidth
+        $height = $mainWindow.ActualHeight
+        if ($width -le 0) { return }
+        $compact = $width -lt 980
+        if ($compact -ne $mainLayout.Compact) {
+            $mainLayout.Compact = $compact
+            foreach ($button in @($mainUi.ConfigureButton, $mainUi.DhcpButton, $mainUi.RenewButton, $mainUi.TestButton, $mainUi.RefreshButton, $mainUi.ToolsButton)) {
+                $parts = $button.Content.Children
+                $parts[0].Margin = $(if ($compact) { [System.Windows.Thickness]::new(0) } else { [System.Windows.Thickness]::new(0, 0, 8, 0) })
+                $parts[1].Visibility = $(if ($compact) { 'Collapsed' } else { 'Visible' })
+            }
+            $mainUi.TitleText.FontSize = $(if ($compact) { 22 } else { 28 })
+        }
+        $stacked = $width -lt 760
+        if ($stacked -ne $mainLayout.Stacked) {
+            $mainLayout.Stacked = $stacked
+            $columns = $mainUi.ContentGrid.ColumnDefinitions
+            $rows = $mainUi.ContentGrid.RowDefinitions
+            if ($stacked) {
+                $columns[0].Width = [System.Windows.GridLength]::new(1, 'Star'); $columns[0].MinWidth = 0
+                $columns[1].Width = [System.Windows.GridLength]::new(0); $columns[2].Width = [System.Windows.GridLength]::new(0); $columns[2].MinWidth = 0
+                $rows[0].Height = [System.Windows.GridLength]::new(1, 'Star'); $rows[0].MinHeight = 80
+                $rows[1].Height = [System.Windows.GridLength]::new(12)
+                $rows[2].Height = [System.Windows.GridLength]::new(1.4, 'Star'); $rows[2].MinHeight = 80
+            } else {
+                $columns[0].Width = [System.Windows.GridLength]::new(340); $columns[0].MinWidth = 240
+                $columns[1].Width = [System.Windows.GridLength]::new(12)
+                $columns[2].Width = [System.Windows.GridLength]::new(1, 'Star'); $columns[2].MinWidth = 300
+                $rows[0].Height = [System.Windows.GridLength]::new(1, 'Star'); $rows[0].MinHeight = 0
+                $rows[1].Height = [System.Windows.GridLength]::new(0); $rows[2].Height = [System.Windows.GridLength]::new(0); $rows[2].MinHeight = 0
+            }
+            [System.Windows.Controls.Grid]::SetRow($mainUi.ContentSplitter, $(if ($stacked) { 1 } else { 0 }))
+            [System.Windows.Controls.Grid]::SetColumn($mainUi.ContentSplitter, $(if ($stacked) { 0 } else { 1 }))
+            [System.Windows.Controls.Grid]::SetRow($mainUi.DetailsCard, $(if ($stacked) { 2 } else { 0 }))
+            [System.Windows.Controls.Grid]::SetColumn($mainUi.DetailsCard, $(if ($stacked) { 0 } else { 2 }))
+            $mainUi.ContentSplitter.ResizeDirection = $(if ($stacked) { 'Rows' } else { 'Columns' })
+            if ($stacked) { $mainUi.ContentSplitter.Width = [double]::NaN; $mainUi.ContentSplitter.Height = 12 }
+            else { $mainUi.ContentSplitter.Height = [double]::NaN; $mainUi.ContentSplitter.Width = 12 }
+        }
+        $short = $height -lt 640
+        if ($short -ne $mainLayout.Short) {
+            $mainLayout.Short = $short
+            $mainUi.ActivityRow.Height = [System.Windows.GridLength]::new($(if ($short) { 110 } else { 190 }))
+        }
+    }
+    $mainWindow.Add_SizeChanged({ & $mainUpdateLayout })
+    $mainWindow.Add_Loaded({ Set-FluentWindowFit -Window $mainWindow; & $mainUpdateLayout })
 
     Write-LogMessage -Message 'Entering window mode (Windows 11 style)' -Level "INFO"
-    [void]$window.ShowDialog()
+    [void]$mainWindow.ShowDialog()
     $script:FluentMainWindow = $null
     $script:GuiActivitySink = $null
     $script:GuiStatusSink = $null

@@ -277,30 +277,15 @@ function Select-NetworkInterface {
                         Write-Host "Current name: $($targetInterface.Name)" -ForegroundColor Yellow
                         $newName = (Read-Host "Enter new name for this interface").Trim()
                         
-                        if ([string]::IsNullOrWhiteSpace($newName)) {
-                            Write-Host "Error: Interface name cannot be empty." -ForegroundColor Red
+                        $problem = Test-AdapterNewName -NewName $newName -CurrentName $targetInterface.Name -ExistingNames @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+                        if ($problem) {
+                            Write-Host "Error: $problem" -ForegroundColor Red
                             continue
                         }
-                        
-                        # Check if name already exists
-                        $existingInterface = Get-NetAdapter | Where-Object { $_.Name -eq $newName }
-                        if ($existingInterface) {
-                            Write-Host "Error: An interface with the name '$newName' already exists." -ForegroundColor Red
-                            continue
-                        }
-                        
+
                         try {
-                            Rename-NetAdapter -Name $targetInterface.Name -NewName $newName -ErrorAction Stop
+                            Rename-NetworkAdapterSafe -Name $targetInterface.Name -NewName $newName
                             Write-Host "Successfully renamed interface to: $newName" -ForegroundColor Green
-                            Write-LogMessage -Message "Interface renamed from '$($targetInterface.Name)' to '$newName'" -Level "INFO"
-                            
-                            # Update saved interface if it was the renamed one
-                            $savedInterface = Get-SavedInterface
-                            if ($savedInterface -eq $targetInterface.Name) {
-                                Save-SelectedInterface -InterfaceName $newName
-                                Write-Host "Updated saved interface selection to new name." -ForegroundColor Green
-                            }
-                            
                             Start-Sleep -Seconds 1
                         } catch {
                             Write-Host "Error renaming interface: $_" -ForegroundColor Red
@@ -337,6 +322,43 @@ function Select-NetworkInterface {
 }
 
 # Function to get current interface status (lazy-loaded for performance)
+function Test-AdapterNewName {
+    <#
+    .SYNOPSIS
+        Checks a new adapter name. Returns what is wrong with it, or an empty string when it can be
+        used. Unchanged (the current name) is fine. Pure function.
+    #>
+    param ([string]$NewName, [string]$CurrentName, [string[]]$ExistingNames = @())
+    $name = ([string]$NewName).Trim()
+    if (-not $name) { return 'Enter a name.' }
+    if ($name.Length -gt 64) { return 'Use at most 64 characters.' }
+    if ($name -match '[\\/:*?"<>|]') { return 'A name cannot contain \ / : * ? " < > |' }
+    if ($name -match '[\x00-\x1F]') { return 'A name cannot contain control characters.' }
+    if ($name -eq $CurrentName) { return '' }
+    foreach ($existing in $ExistingNames) {
+        # Windows compares adapter names without case; renaming only the case of this one is fine.
+        if ($existing -eq $name -and $existing -ne $CurrentName) { return "Another adapter is already called '$existing'." }
+    }
+    return ''
+}
+
+function Rename-NetworkAdapterSafe {
+    <#
+    .SYNOPSIS
+        Renames an adapter after checking the name, and keeps the remembered adapter pointing at it.
+        Throws when the name cannot be used or Windows refuses.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$Name, [Parameter(Mandatory=$true)][string]$NewName)
+    $NewName = $NewName.Trim()
+    $existing = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    $problem = Test-AdapterNewName -NewName $NewName -CurrentName $Name -ExistingNames $existing
+    if ($problem) { throw $problem }
+    if ($NewName -ceq $Name) { return }
+    Rename-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($Name)) -NewName $NewName -ErrorAction Stop
+    Write-LogMessage -Message "Interface renamed from '$Name' to '$NewName'" -Level "INFO"
+    if ((Get-SavedInterface) -eq $Name) { Save-SelectedInterface -InterfaceName $NewName }
+}
+
 function Get-InterfaceStatus {
     param ([string]$InterfaceName)
     

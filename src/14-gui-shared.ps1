@@ -78,19 +78,26 @@ function Stop-GuiRunner {
 
 function Wait-GuiAsyncResult {
     <# .SYNOPSIS
-        Waits for background work while the window keeps handling input and painting.
+        Waits for background work while the window keeps handling input and painting. OnPoll runs
+        about every 30 ms while it waits.
     #>
-    param ([Parameter(Mandatory=$true)][System.IAsyncResult]$AsyncResult)
+    param ([Parameter(Mandatory=$true)][System.IAsyncResult]$AsyncResult, [scriptblock]$OnPoll)
     if ($AsyncResult.IsCompleted) { return }
     if ($script:GuiFlavor -eq 'Fluent') {
         $frame = New-Object System.Windows.Threading.DispatcherFrame
         $poll = New-Object System.Windows.Threading.DispatcherTimer
         $poll.Interval = [TimeSpan]::FromMilliseconds(30)
-        $poll.Add_Tick({ if ($AsyncResult.IsCompleted) { $poll.Stop(); $frame.Continue = $false } }.GetNewClosure())
+        $poll.Add_Tick({
+            if ($OnPoll) { try { & $OnPoll } catch { Write-LogMessage -Message "Progress update failed: $($_.Exception.Message)" -Level "DEBUG" } }
+            if ($AsyncResult.IsCompleted) { $poll.Stop(); $frame.Continue = $false }
+        }.GetNewClosure())
         $poll.Start()
         try { [System.Windows.Threading.Dispatcher]::PushFrame($frame) } finally { $poll.Stop() }
     } elseif ($script:GuiFlavor -eq 'WinForms') {
-        while (-not $AsyncResult.AsyncWaitHandle.WaitOne(25)) { [System.Windows.Forms.Application]::DoEvents() }
+        while (-not $AsyncResult.AsyncWaitHandle.WaitOne(25)) {
+            [System.Windows.Forms.Application]::DoEvents()
+            if ($OnPoll) { try { & $OnPoll } catch { Write-LogMessage -Message "Progress update failed: $($_.Exception.Message)" -Level "DEBUG" } }
+        }
     } else {
         [void]$AsyncResult.AsyncWaitHandle.WaitOne()
     }
@@ -114,20 +121,32 @@ function Invoke-GuiRunner {
         Terminating errors reach the caller.
     .PARAMETER CaptureHost
         Return Output and Lines (the console output as window lines) instead of the output alone.
+    .PARAMETER OnLines
+        Called with new window lines while the work runs, so results appear as they come. Implies
+        CaptureHost.
+    .PARAMETER Background
+        Quiet work, such as an automatic refresh: the window does not show itself as busy.
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidGlobalVars', '', Justification = 'The runner runspace reports state through its own globals.')]
     param (
         [Parameter(Mandatory=$true)][scriptblock]$ScriptBlock,
         [object[]]$ArgumentList = @(),
-        [switch]$CaptureHost
+        [switch]$CaptureHost,
+        [scriptblock]$OnLines,
+        [switch]$Background
     )
+    if ($OnLines) { $CaptureHost = [switch]$true }
     $runner = $script:GuiRunner
     if (-not $runner -or $script:GuiRunnerMode -eq 'Inline') {
-        return (Invoke-GuiInline -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -CaptureHost:$CaptureHost)
+        $inlineResult = Invoke-GuiInline -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -CaptureHost:$CaptureHost
+        if ($OnLines -and @($inlineResult.Lines).Count) { & $OnLines @($inlineResult.Lines) }
+        return $inlineResult
     }
 
-    $script:GuiRunnerDepth = [int]$script:GuiRunnerDepth + 1
-    Update-GuiBusyState
+    if (-not $Background) {
+        $script:GuiRunnerDepth = [int]$script:GuiRunnerDepth + 1
+        Update-GuiBusyState
+    }
     $worker = $null
     $claimed = $false
     try {
@@ -166,29 +185,60 @@ function Invoke-GuiRunner {
             catch { $global:NetworkRunnerError = $_ }
         }.ToString()).AddArgument($ScriptBlock.ToString()).AddArgument([object[]]$ArgumentList).AddArgument([bool]$script:LoggingConsent).AddArgument($script:MACVendorCache)
         $pending = $worker.BeginInvoke()
-        Wait-GuiAsyncResult -AsyncResult $pending
+        # Hand over finished lines while the work runs. A line ends at a record without -NoNewline,
+        # so a batch never splits one.
+        $runnerStream = @{ Taken = 0; Lines = New-Object System.Collections.Generic.List[object] }
+        $runnerFlush = {
+            param([bool]$Final)
+            $info = $worker.Streams.Information
+            $end = $info.Count
+            if (-not $Final) {
+                while ($end -gt $runnerStream.Taken) {
+                    $data = $info[$end - 1].MessageData
+                    if ($data -is [System.Management.Automation.HostInformationMessage] -and $data.NoNewLine) { $end-- } else { break }
+                }
+            }
+            if ($end -le $runnerStream.Taken) { return }
+            $batch = @(for ($i = $runnerStream.Taken; $i -lt $end; $i++) { $info[$i] })
+            $runnerStream.Taken = $end
+            $newLines = @(ConvertTo-GuiOutputLines -Records $batch)
+            if ($newLines.Count) {
+                $runnerStream.Lines.AddRange([object[]]$newLines)
+                if ($OnLines) { & $OnLines $newLines }
+            }
+        }
+        if ($OnLines) { Wait-GuiAsyncResult -AsyncResult $pending -OnPoll { & $runnerFlush $false } }
+        else { Wait-GuiAsyncResult -AsyncResult $pending }
         try { $output = $worker.EndInvoke($pending) }
         catch {
             $inner = $_.Exception
             while ($inner.InnerException -and $inner -is [System.Management.Automation.MethodInvocationException]) { $inner = $inner.InnerException }
             throw $inner
         }
-        $records = @($worker.Streams.Information)
+        if ($CaptureHost) { & $runnerFlush $true }
+        $errorRecords = @()
         foreach ($record in $worker.Streams.Error) {
             Write-LogMessage -Message "Background task: $record" -Level "DEBUG"
-            if ($CaptureHost) { $records += "[ERROR] $record" }
+            if ($CaptureHost) { $errorRecords += "[ERROR] $record" }
+        }
+        if ($errorRecords.Count) {
+            $errorLines = @(ConvertTo-GuiOutputLines -Records $errorRecords)
+            $runnerStream.Lines.AddRange([object[]]$errorLines)
+            if ($OnLines) { & $OnLines $errorLines }
         }
         $failure = $runner.Runspace.SessionStateProxy.GetVariable('NetworkRunnerError')
         if ($failure) { throw $failure.Exception }
         if ($CaptureHost) {
-            return [pscustomobject]@{ Output = @($output); Lines = @(ConvertTo-GuiOutputLines -Records $records) }
+            return [pscustomobject]@{ Output = @($output); Lines = $runnerStream.Lines.ToArray() }
         }
         foreach ($item in $output) { $item }
     } finally {
         if ($worker) { $worker.Dispose() }
         if ($claimed) { $runner.InUse = $false }
-        $script:GuiRunnerDepth = [Math]::Max(0, [int]$script:GuiRunnerDepth - 1)
-        Update-GuiBusyState
+        if (-not $Background) {
+            $script:GuiRunnerDepth = [Math]::Max(0, [int]$script:GuiRunnerDepth - 1)
+            Update-GuiBusyState
+        }
     }
 }
 
@@ -695,8 +745,9 @@ function Invoke-GuiTool {
             $arguments = @('-4', '-w', '1000', '-h', [string]$hops)
             if (-not [bool]$Values['Resolve']) { $arguments += '-d' }
             Write-Host "Tracing the route to $target (at most $hops hops)" -ForegroundColor Cyan
-            foreach ($line in @(& tracert.exe @arguments $target 2>&1)) {
-                $lineText = ([string]$line).TrimEnd()
+            # Through the pipeline, so each hop shows as soon as tracert prints it.
+            & tracert.exe @arguments $target 2>&1 | ForEach-Object {
+                $lineText = ([string]$_).TrimEnd()
                 if ($lineText -match '^\s*\d+\s') { Write-Host $lineText }
                 elseif ($lineText) { Write-Host $lineText -ForegroundColor Gray }
             }
@@ -907,9 +958,9 @@ function Add-GuiActivity {
     # @() around the if: an if statement unrolls a one-item array, and in Windows PowerShell 5.1 a
     # single PSCustomObject has no Count.
     $entries = @(if ($PSBoundParameters.ContainsKey('Lines')) {
-        $Lines | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Time = $time; Text = [string]$_.Text; Kind = [string]$_.Kind } }
+        $Lines | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Time = $time; Text = [string]$_.Text; Kind = [string]$_.Kind; Raw = [string]$_.Text } }
     } else {
-        [pscustomobject]@{ Time = $time; Text = $Text; Kind = $Kind }
+        [pscustomobject]@{ Time = $time; Text = $Text; Kind = $Kind; Raw = $Text }
     })
     if ($script:GuiActivitySink -and $entries.Count) {
         try { & $script:GuiActivitySink $entries }
@@ -988,8 +1039,8 @@ function Invoke-GuiEnableDhcp {
     }
     Set-GuiStatus -Message "Switching $name to DHCP..." -DurationMs 0
     Add-GuiActivity -Text "Switching $name to DHCP" -Kind 'Heading'
-    $result = Invoke-GuiRunner -CaptureHost -ArgumentList @($name) -ScriptBlock { param($Name) Set-DHCP -InterfaceName $Name -Confirm:$false }
-    Add-GuiActivity -Lines $result.Lines
+    $result = Invoke-GuiRunner -OnLines { param($Lines) Add-GuiActivity -Lines $Lines } -ArgumentList @($name) -ScriptBlock {
+        param($Name) Set-DHCP -InterfaceName $Name -Confirm:$false }
     if (Get-GuiLastResult -Output $result.Output) {
         Set-GuiStatus -Message "$name now uses DHCP."
         return $true
@@ -1027,11 +1078,11 @@ function Invoke-GuiApplyStatic {
     Add-GuiActivity -Text "Applying static IPv4 $summary to $name" -Kind 'Heading'
     $gateway = if ($values.Gateway) { $values.Gateway } else { $null }
     $secondary = if ($values.SecondaryDNS) { $values.SecondaryDNS } else { $null }
-    $result = Invoke-GuiRunner -CaptureHost -ArgumentList @($name, $values.IPAddress, $values.SubnetMask, $gateway, $values.PrimaryDNS, $secondary) -ScriptBlock {
+    $result = Invoke-GuiRunner -OnLines { param($Lines) Add-GuiActivity -Lines $Lines } `
+        -ArgumentList @($name, $values.IPAddress, $values.SubnetMask, $gateway, $values.PrimaryDNS, $secondary) -ScriptBlock {
         param($Name, $Address, $Mask, $Gateway, $Primary, $Secondary)
         Set-StaticIP -InterfaceName $Name -IPAddress $Address -SubnetMask $Mask -Gateway $Gateway -PrimaryDNS $Primary -SecondaryDNS $Secondary -AcceptWarnings -Confirm:$false
     }
-    Add-GuiActivity -Lines $result.Lines
     if (Get-GuiLastResult -Output $result.Output) {
         Set-GuiStatus -Message "$name now uses $summary."
         return 'Applied'
@@ -1115,10 +1166,10 @@ function Invoke-GuiConnectivityTest {
     $name = $Row.Name
     Set-GuiStatus -Message "Testing the connection of $name..." -DurationMs 0
     Add-GuiActivity -Text "Connection test for $name" -Kind 'Heading'
-    $result = Invoke-GuiRunner -CaptureHost -ArgumentList @($name, [bool]$Quick) -ScriptBlock {
-        param($Name, $QuickTest) Test-NetworkConnectivity -InterfaceName $Name -QuickTest $QuickTest }
     # The function prints a title line first; the activity list already has one.
-    Add-GuiActivity -Lines @($result.Lines | Where-Object { $_.Text -notlike 'Performing network connectivity test*' })
+    $result = Invoke-GuiRunner -ArgumentList @($name, [bool]$Quick) -ScriptBlock {
+        param($Name, $QuickTest) Test-NetworkConnectivity -InterfaceName $Name -QuickTest $QuickTest } -OnLines {
+        param($Lines) Add-GuiActivity -Lines @($Lines | Where-Object { $_.Text -notlike 'Performing network connectivity test*' }) }
     $passed = Get-GuiLastResult -Output $result.Output
     Set-GuiStatus -Message $(if ($passed) { "The connection of $name works." } else { "The test found problems on $name; see Activity." })
     return $passed
@@ -1215,13 +1266,119 @@ function Show-GuiAbout {
         "Data folder: $script:AppDataDir`nhttps://github.com/Dantdmnl/Network_Configuration_Script"))
 }
 
+#region Hidden addresses, renaming and copying
+
+function Hide-GuiAddressText {
+    <#
+    .SYNOPSIS
+        Hides the last part of IPv4 addresses (192.168.1.xxx, as in the log) and the device part of
+        MAC addresses (00-11-22-xx-xx-xx) in a text. Subnet masks stay readable. Pure function.
+    #>
+    param ([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $masked = [regex]::Replace($Text, '(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.)(\d{1,3})(?![\d.])', {
+        param($match)
+        if ($match.Value -match '^255\.' -or $match.Value -eq '0.0.0.0') { return $match.Value }
+        return $match.Groups[1].Value + 'xxx'
+    })
+    return [regex]::Replace($masked, '(?<![0-9A-Fa-f])([0-9A-Fa-f]{2}([-:])[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2})\2[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}\2[0-9A-Fa-f]{2}(?![0-9A-Fa-f])', {
+        param($match)
+        $separator = $match.Groups[2].Value
+        return $match.Groups[1].Value + ('{0}xx{0}xx{0}xx' -f $separator)
+    })
+}
+
+function Get-GuiDisplayText {
+    <# .SYNOPSIS
+        A text as the window shows it: with addresses hidden when Hide addresses is on.
+    #>
+    param ([string]$Text)
+    if ($script:GuiHideAddresses) { return (Hide-GuiAddressText -Text $Text) }
+    return $Text
+}
+
+function Set-GuiHideAddresses {
+    <# .SYNOPSIS
+        Turns Hide addresses on or off for the window and remembers it.
+    #>
+    param ([Parameter(Mandatory=$true)][bool]$Hidden)
+    $script:GuiHideAddresses = $Hidden
+    try { Set-NetworkPreference -Name HideAddresses -Value $Hidden }
+    catch { Write-LogMessage -Message "Could not remember Hide addresses: $($_.Exception.Message)" -Level "DEBUG" }
+    Set-GuiStatus -Message $(if ($Hidden) { 'Addresses are hidden. Copy still gives the full values.' } else { 'Addresses are shown.' }) -DurationMs 4000
+}
+
+function Get-GuiAdapterCopyText {
+    <# .SYNOPSIS
+        What Copy puts on the clipboard for an adapter: its IPv4 addresses, MAC address or name.
+        Pure function.
+    #>
+    param ([Parameter(Mandatory=$true)]$Row, [ValidateSet('IPv4', 'MAC', 'Name')][string]$What)
+    switch ($What) {
+        'IPv4' { return (@($Row.Addresses | ForEach-Object { ($_ -split '/')[0] }) -join [Environment]::NewLine) }
+        'MAC' { return [string]$Row.MacAddress }
+        default { return [string]$Row.Name }
+    }
+}
+
+function Open-GuiNetworkConnections {
+    <# .SYNOPSIS
+        Opens the Windows Network Connections folder (ncpa.cpl).
+    #>
+    try { Start-Process -FilePath 'control.exe' -ArgumentList 'ncpa.cpl' -ErrorAction Stop }
+    catch { [void](Show-GuiMessage -Icon Warning -Title 'Network Connections' -Message "Network Connections could not be opened: $($_.Exception.Message)") }
+}
+
+function Show-GuiInputDialog {
+    <#
+    .SYNOPSIS
+        Asks for one line of text. Validate gets the text and returns an error message, or nothing
+        when the text is fine. Returns the text, or $null when cancelled.
+    #>
+    param ([string]$Title, [string]$Prompt, [string]$Text = '', [string]$OkText = 'OK', [scriptblock]$Validate)
+    if ($script:GuiFlavor -eq 'Fluent') { return (Show-FluentInputDialog -Title $Title -Prompt $Prompt -Text $Text -OkText $OkText -Validate $Validate) }
+    return (Show-WinFormsInputDialog -Title $Title -Prompt $Prompt -Text $Text -OkText $OkText -Validate $Validate)
+}
+
+function Invoke-GuiRenameAdapter {
+    <#
+    .SYNOPSIS
+        Asks for a new name and renames the adapter. Returns $true when it was renamed.
+    #>
+    param ([Parameter(Mandatory=$true)]$Row)
+    $oldName = [string]$Row.Name
+    $taken = @(Invoke-GuiRunner -ScriptBlock { @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) })
+    # A closure: the dialog runs this with its own variables on the stack.
+    $check = { param($Value) Test-AdapterNewName -NewName $Value -CurrentName $oldName -ExistingNames $taken }.GetNewClosure()
+    $newName = Show-GuiInputDialog -Title 'Rename adapter' -Prompt "New name for '$oldName':" -Text $oldName -OkText 'Rename' -Validate $check
+    if ($null -eq $newName) { return $false }
+    $newName = $newName.Trim()
+    if ($newName -ceq $oldName) { return $false }
+    Set-GuiStatus -Message "Renaming $oldName..." -DurationMs 0
+    try {
+        Invoke-GuiRunner -ArgumentList @($oldName, $newName) -ScriptBlock { param($Name, $NewName) Rename-NetworkAdapterSafe -Name $Name -NewName $NewName }
+        Add-GuiActivity -Text "[OK] Adapter renamed: $oldName -> $newName" -Kind 'Success'
+        Set-GuiStatus -Message "$oldName is now called $newName."
+        return $true
+    } catch {
+        Add-GuiActivity -Text "[FAIL] $oldName was not renamed: $($_.Exception.Message)" -Kind 'Error'
+        Set-GuiStatus -Message "$oldName was not renamed."
+        [void](Show-GuiMessage -Icon Warning -Title 'Adapter not renamed' -Message "'$oldName' could not be renamed: $($_.Exception.Message)")
+        return $false
+    }
+}
+
+#endregion
+
 function Get-GuiShortcutList {
     <# .SYNOPSIS
         Keyboard shortcuts of the window, as groups of key and action. Pure function.
     #>
     return [ordered]@{
-        'Adapter' = @(@('Ctrl+E', 'Configure IP settings'), @('Ctrl+T', 'Test the connection'), @('F5', 'Refresh'))
-        'Window' = @(@('Ctrl+,', 'Preferences'), @('Ctrl+L', 'Switch to the console menu'), @('F1', 'Keyboard shortcuts'))
+        'Adapter' = @(@('Ctrl+E', 'Configure IP settings'), @('Ctrl+T', 'Test the connection'), @('F2', 'Rename the adapter'), @('F5', 'Refresh'))
+        'Window' = @(@('Ctrl+C', 'Copy the selected Activity lines'), @('Ctrl+H', 'Hide or show addresses'), @('Ctrl+,', 'Preferences'),
+            @('Ctrl+L', 'Switch to the console menu'), @('F1', 'Keyboard shortcuts'))
+        'Right-click' = @(@('Adapter', 'Commands and copy for that adapter'), @('Details', 'Copy one value or all'), @('Activity', 'Copy lines or clear'))
     }
 }
 

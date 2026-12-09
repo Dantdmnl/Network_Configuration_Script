@@ -12,6 +12,7 @@ function Get-NetworkPreferenceDefaults {
         Theme = 'Modern'           # Modern or Classic
         FluentStyle = $true        # Windows 11 style for Modern, when PowerShell 7.5+ is available
         AutoRefresh = $true        # The window watches adapters for changes
+        HideAddresses = $false     # The window hides the last part of IP and MAC addresses
     }
 }
 
@@ -26,6 +27,7 @@ function Test-NetworkPreferenceValue {
         'Theme' { return ($Value -is [string] -and $Value -in @('Modern', 'Classic')) }
         'FluentStyle' { return ($Value -is [bool]) }
         'AutoRefresh' { return ($Value -is [bool]) }
+        'HideAddresses' { return ($Value -is [bool]) }
         default { return $false }
     }
 }
@@ -224,12 +226,14 @@ function Get-NetworkScriptLaunchArguments {
     param (
         [ValidateSet('GUI', 'CLI')][string]$Mode = 'GUI',
         [Parameter(Mandatory=$true)][string]$ScriptPath,
-        [switch]$NoHostSwitch
+        [switch]$NoHostSwitch,
+        [string]$StartupSignal
     )
     $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass')
     if ($Mode -eq 'GUI') { $arguments += '-STA' }
     $arguments += @('-File', ('"{0}"' -f $ScriptPath), '-StartupMode', $Mode)
     if ($NoHostSwitch) { $arguments += '-NoHostSwitch' }
+    if ($StartupSignal -match '^[A-Za-z0-9\\._-]+$') { $arguments += @('-StartupSignal', $StartupSignal) }
     return ($arguments -join ' ')
 }
 
@@ -242,9 +246,10 @@ function Start-NetworkScriptProcess {
     param (
         [ValidateSet('GUI', 'CLI')][string]$Mode = 'GUI',
         [string]$HostPath = (Get-PowerShellHostPath),
-        [switch]$NoHostSwitch
+        [switch]$NoHostSwitch,
+        [string]$StartupSignal
     )
-    $argumentLine = Get-NetworkScriptLaunchArguments -Mode $Mode -ScriptPath $script:ApplicationPath -NoHostSwitch:$NoHostSwitch
+    $argumentLine = Get-NetworkScriptLaunchArguments -Mode $Mode -ScriptPath $script:ApplicationPath -NoHostSwitch:$NoHostSwitch -StartupSignal $StartupSignal
     Write-LogMessage -Message "Starting the $Mode in $(Split-Path -Leaf $HostPath)" -Level "INFO"
     $windowStyle = if ($Mode -eq 'GUI') { 'Hidden' } else { 'Normal' }
     # PowerShell 7 passes its module folders to child processes; Windows PowerShell must use its own.
@@ -272,6 +277,12 @@ public static class NetworkConfigNative {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int processId);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 }
 "@
         return $true
@@ -393,6 +404,7 @@ function Initialize-GuiSession {
         and housekeeping.
     #>
     if (-not (Import-GDPRConsent)) {
+        Complete-StartupSplash
         $answer = Show-GuiMessage -Title 'Privacy and logging' -Icon Question -Buttons YesNo -DefaultButton Second `
             -YesText 'Turn on logging' -NoText 'No logging' -Message (Get-GuiPrivacySummary)
         Set-LoggingConsent -Enabled ($answer -eq 'Yes')
@@ -417,25 +429,27 @@ function Get-GuiPrivacySummary {
 function Read-StartupMode {
     <#
     .SYNOPSIS
-        Asks in the console whether to open the window or the console menu, and whether to
-        remember it. Returns GUI or CLI.
+        Asks in the console: GUI or CLI. Then, except on the first launch (whose setup asks it),
+        whether to remember the choice. Returns GUI or CLI.
     #>
+    param ([switch]$FirstRun)
     $availability = Test-GuiAvailability
     if (-not $availability.Available) { return 'CLI' }
     Write-Host ""
     Write-Host "  Network Configuration $script:ScriptVersion" -ForegroundColor Cyan
     Write-Host ""
-    Write-Host "  [1] Open the window" -ForegroundColor White
-    Write-Host "  [2] Use the console menu" -ForegroundColor White
-    Write-Host "  [3] Always open the window" -ForegroundColor Gray
-    Write-Host "  [4] Always use the console menu" -ForegroundColor Gray
+    Write-Host "  [1] GUI   a window with your adapters" -ForegroundColor White
+    Write-Host "  [2] CLI   the menu in this console" -ForegroundColor White
     Write-Host ""
-    Write-Host "  You can change this later under Preferences in the window." -ForegroundColor DarkGray
-    $choice = (Read-Host "  Choice (default 1)").Trim()
-    $mode = if ($choice -in @('2', '4')) { 'CLI' } else { 'GUI' }
-    if ($choice -in @('3', '4')) {
-        try { Set-NetworkPreference -Name PreferredMode -Value $mode }
-        catch { Write-Host "  The choice could not be saved: $($_.Exception.Message)" -ForegroundColor Yellow }
+    $choice = (Read-Host "  Choose 1 or 2 (Enter = 1)").Trim()
+    $mode = if ($choice -eq '2' -or $choice -eq 'CLI') { 'CLI' } else { 'GUI' }
+    if (-not $FirstRun) {
+        if (Read-YesNo -Prompt "  Always start the $($mode)?" -Default $false) {
+            try {
+                Set-NetworkPreference -Name PreferredMode -Value $mode
+                Write-Host "  Saved. Change it later under Preferences." -ForegroundColor DarkGray
+            } catch { Write-Host "  The choice could not be saved: $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
     }
     return $mode
 }
@@ -454,6 +468,18 @@ function Start-GuiMode {
         return 'Unavailable'
     }
 
+    if (Test-NetworkFirstRun) {
+        # The setup chooses the look, so it runs before the choice of PowerShell, in this one.
+        Set-GuiVisualStyle -Theme 'Modern'
+        $script:GuiFlavor = 'WinForms'
+        if (-not (Show-WinFormsFirstRunDialog)) {
+            Write-LogMessage -Message 'First launch setup cancelled' -Level "INFO"
+            return 'Closed'
+        }
+    }
+    # A process started by another one shows that one's startup window until its window is ready.
+    if (-not $script:StartupSignalName) { Start-StartupSplash }
+
     $preferences = Get-NetworkPreferences
     $windowsPowerShell = Get-WindowsPowerShellPath
     $pwsh = if ($preferences.Theme -eq 'Modern' -and $preferences.FluentStyle) { Get-PowerShell7Installation } else { $null }
@@ -464,7 +490,19 @@ function Start-GuiMode {
     if ($plan -eq 'RelaunchFluent' -or $plan -eq 'RelaunchStandard') {
         $hostPath = if ($plan -eq 'RelaunchFluent') { $pwsh.Path } else { $windowsPowerShell }
         Write-Host "  Opening the window..." -ForegroundColor Cyan
-        $null = Start-NetworkScriptProcess -Mode GUI -HostPath $hostPath -NoHostSwitch
+        Set-StartupSplashStatus -Status 'Opening the window...'
+        # The startup window stays until the new process shows its window (or 30 seconds pass).
+        $signal = $null
+        $signalName = 'Local\NetworkConfiguration-' + [guid]::NewGuid().ToString('N')
+        try { $signal = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $signalName) }
+        catch { Write-LogMessage -Message "Startup signal unavailable: $($_.Exception.Message)" -Level "DEBUG" }
+        $process = Start-NetworkScriptProcess -Mode GUI -HostPath $hostPath -NoHostSwitch -StartupSignal $(if ($signal) { $signalName } else { '' })
+        if ($signal) {
+            $deadline = (Get-Date).AddSeconds(30)
+            while ($process -and -not $process.HasExited -and (Get-Date) -lt $deadline -and -not $signal.WaitOne(250)) { }
+            $signal.Dispose()
+        }
+        Stop-StartupSplash
         return 'Relaunched'
     }
 
@@ -472,6 +510,7 @@ function Start-GuiMode {
     # tab when asked to hide, so open the window in a new hidden process instead.
     $ownConsole = Test-OwnConsole
     if ($ownConsole -and $env:WT_SESSION) {
+        Stop-StartupSplash
         $null = Start-NetworkScriptProcess -Mode GUI -NoHostSwitch
         return 'Relaunched'
     }
@@ -487,6 +526,7 @@ function Start-GuiMode {
         }
         Initialize-GuiSession
         Start-GuiRunner
+        Set-StartupSplashStatus -Status 'Reading network adapters...'
         $result = $null
         if ($fluent) { $result = Show-FluentGUI }
         if ($null -eq $result) {
@@ -498,12 +538,15 @@ function Start-GuiMode {
         }
     } catch {
         Write-LogMessage -Message "The window failed: $($_.Exception.Message)" -Level "ERROR"
+        Complete-StartupSplash
         try {
             [void](Show-GuiMessage -Icon Error -Title 'Network Configuration' -Message ("The window could not open:`n`n$($_.Exception.Message)`n`n" +
                 "You can still use the console menu: start the script with -StartupMode CLI."))
         } catch { Write-Host "The window could not open: $($_.Exception.Message)" -ForegroundColor Red }
         $result = 'Closed'
     } finally {
+        # The main window closes it when shown; this covers errors and early exits.
+        Complete-StartupSplash
         Stop-GuiRunner
     }
 
@@ -535,6 +578,468 @@ function Open-NetworkDocumentation {
         Write-LogMessage -Message "Could not open the documentation: $($_.Exception.Message)" -Level "WARN"
         return $false
     }
+}
+
+#endregion
+
+#region Startup window, desktop shortcut and first launch
+
+function Set-GuiForeground {
+    <# .SYNOPSIS
+        Brings a window to the front, so the user does not have to find it on the taskbar. When
+        Windows refuses (another app has the focus), joins that app's input queue for a moment,
+        which Windows accepts.
+    #>
+    param ([Parameter(Mandatory=$true)][IntPtr]$Handle)
+    if ($Handle -eq [IntPtr]::Zero -or -not (Initialize-ConsoleApi)) { return $false }
+    try {
+        if ([NetworkConfigNative]::IsIconic($Handle)) { [void][NetworkConfigNative]::ShowWindow($Handle, 9) }
+        if ([NetworkConfigNative]::SetForegroundWindow($Handle) -and [NetworkConfigNative]::GetForegroundWindow() -eq $Handle) { return $true }
+        $foreground = [NetworkConfigNative]::GetForegroundWindow()
+        $foregroundThread = [NetworkConfigNative]::GetWindowThreadProcessId($foreground, [IntPtr]::Zero)
+        $thisThread = [NetworkConfigNative]::GetCurrentThreadId()
+        $attached = $false
+        if ($foregroundThread -ne 0 -and $foregroundThread -ne $thisThread) {
+            $attached = [NetworkConfigNative]::AttachThreadInput($thisThread, $foregroundThread, $true)
+        }
+        try {
+            [void][NetworkConfigNative]::BringWindowToTop($Handle)
+            [void][NetworkConfigNative]::SetForegroundWindow($Handle)
+        } finally {
+            if ($attached) { [void][NetworkConfigNative]::AttachThreadInput($thisThread, $foregroundThread, $false) }
+        }
+        return ([NetworkConfigNative]::GetForegroundWindow() -eq $Handle)
+    } catch {
+        Write-LogMessage -Message "Could not bring the window to the front: $($_.Exception.Message)" -Level "DEBUG"
+        return $false
+    }
+}
+
+function Get-StartupSplashSource {
+    <# .SYNOPSIS
+        C# for the startup window. It draws and animates on its own thread without running
+        PowerShell, so it keeps moving while PowerShell loads the window, and ends with the process.
+    #>
+    return @'
+using System;
+using System.Collections;
+using System.Drawing;
+using System.Threading;
+using System.Windows.Forms;
+
+public sealed class NetworkConfigSplash
+{
+    private readonly IDictionary sync;
+    private readonly bool dark;
+    private readonly Color accent;
+    private readonly ManualResetEvent closed = new ManualResetEvent(false);
+
+    // sync is shared with PowerShell: Status is the text to show; Close set to true closes the window.
+    public NetworkConfigSplash(IDictionary sync, bool dark, int accentRgb)
+    {
+        this.sync = sync;
+        this.dark = dark;
+        this.accent = Color.FromArgb(255, (accentRgb >> 16) & 255, (accentRgb >> 8) & 255, accentRgb & 255);
+    }
+
+    public void Start()
+    {
+        Thread thread = new Thread(Run);
+        thread.IsBackground = true;
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
+    public bool WaitClosed(int timeoutMilliseconds) { return closed.WaitOne(timeoutMilliseconds); }
+
+    internal bool CloseRequested { get { object value = sync["Close"]; return value is bool && (bool)value; } }
+
+    internal string Status { get { return Convert.ToString(sync["Status"]); } }
+
+    private void Run()
+    {
+        try
+        {
+            if (!CloseRequested)
+            {
+                using (SplashForm form = new SplashForm(this, dark, accent)) { Application.Run(form); }
+            }
+        }
+        catch (Exception exception)
+        {
+            // The startup window is a courtesy: it never stops the script. The reason goes to the log.
+            sync["Error"] = exception.Message;
+        }
+        finally
+        {
+            closed.Set();
+        }
+    }
+
+    private sealed class SplashForm : Form
+    {
+        private readonly NetworkConfigSplash owner;
+        private readonly Color textColor;
+        private readonly Color mutedColor;
+        private readonly Color trackColor;
+        private readonly Color borderColor;
+        private readonly Color accentColor;
+        private readonly Font titleFont = new Font("Segoe UI Semibold", 15F);
+        private readonly Font textFont = new Font("Segoe UI", 9.5F);
+        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        private int position;
+
+        public SplashForm(NetworkConfigSplash owner, bool dark, Color accent)
+        {
+            this.owner = owner;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+            Text = "Network Configuration";
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ClientSize = new Size(380, 132);
+            ShowInTaskbar = true;
+            Icon = SystemIcons.Application;
+            BackColor = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
+            textColor = dark ? Color.White : Color.FromArgb(27, 27, 27);
+            mutedColor = dark ? Color.FromArgb(200, 200, 200) : Color.FromArgb(96, 96, 96);
+            trackColor = dark ? Color.FromArgb(64, 64, 64) : Color.FromArgb(218, 218, 218);
+            borderColor = dark ? Color.FromArgb(60, 60, 60) : Color.FromArgb(205, 205, 205);
+            accentColor = accent;
+            timer.Interval = 16;
+            timer.Tick += OnTick;
+            Shown += delegate { timer.Start(); };
+        }
+
+        private void OnTick(object sender, EventArgs e)
+        {
+            if (owner.CloseRequested)
+            {
+                timer.Stop();
+                Close();
+                return;
+            }
+            position += Math.Max(3, ClientSize.Width / 90);
+            Invalidate();
+        }
+
+        private float GetScale(Graphics graphics)
+        {
+            // DeviceDpi needs .NET Framework 4.7; older Windows PowerShell 5.1 setups use the drawing DPI.
+            System.Reflection.PropertyInfo property = typeof(Control).GetProperty("DeviceDpi");
+            if (property != null)
+            {
+                object value = property.GetValue(this, null);
+                if (value is int && (int)value > 0) { return (int)value / 96F; }
+            }
+            return graphics.DpiX / 96F;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            float scale = GetScale(g);
+            int width = ClientSize.Width;
+            int height = ClientSize.Height;
+            using (Pen border = new Pen(borderColor)) { g.DrawRectangle(border, 0, 0, width - 1, height - 1); }
+            TextRenderer.DrawText(g, "Network Configuration", titleFont, new Point((int)(24 * scale), (int)(22 * scale)), textColor, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, owner.Status, textFont, new Point((int)(25 * scale), (int)(60 * scale)), mutedColor, TextFormatFlags.NoPadding);
+            // An indeterminate bar: a segment that slides along a thin track.
+            int barX = (int)(24 * scale);
+            int barY = height - (int)(30 * scale);
+            int barWidth = width - 2 * barX;
+            int barHeight = Math.Max(2, (int)(3 * scale));
+            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, barX, barY, barWidth, barHeight); }
+            int segment = (int)(barWidth * 0.3);
+            int x = barX - segment + (position % (barWidth + segment));
+            g.SetClip(new Rectangle(barX, barY, barWidth, barHeight));
+            using (SolidBrush fill = new SolidBrush(accentColor)) { g.FillRectangle(fill, x, barY, segment, barHeight); }
+            g.ResetClip();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                timer.Dispose();
+                titleFont.Dispose();
+                textFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+}
+'@
+}
+
+function Start-StartupSplash {
+    <# .SYNOPSIS
+        Shows a small "Network Configuration - Starting" window while the window loads, so slower PCs
+        show something at once. Complete-StartupSplash closes it. Where Add-Type is not allowed there
+        is no startup window; the script works the same.
+    #>
+    param ([string]$Status = 'Starting...')
+    if ($script:StartupSplash) { return }
+    # Compiling the window takes a moment; another thread does it, so this one keeps loading.
+    $starter = {
+        param($sync, $source)
+        if (-not ('NetworkConfigSplash' -as [type])) {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $references = if ($PSVersionTable.PSEdition -eq 'Core') {
+                # The Windows Forms of PowerShell 7 spans several files; take them from its own folder.
+                @(Get-ChildItem -Path $PSHOME -Filter '*.dll' | Where-Object { $_.Name -match '^System\.(Windows\.Forms|Drawing|Private\.Windows|ComponentModel)' } | ForEach-Object { $_.FullName }) +
+                    @('System.Threading', 'System.Threading.Thread', 'System.Collections.NonGeneric')
+            } else {
+                @('System.Windows.Forms', 'System.Drawing')
+            }
+            Add-Type -TypeDefinition $source -ReferencedAssemblies $references -ErrorAction Stop
+        }
+        # Follow the Windows app mode and accent color, as the Windows 11 style does.
+        $dark = $false
+        try { $dark = (Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name 'AppsUseLightTheme') -eq 0 } catch { $dark = $false }
+        $accent = 0x0067C0
+        try {
+            $abgr = [int64](Get-ItemPropertyValue -Path 'HKCU:\Software\Microsoft\Windows\DWM' -Name 'AccentColor')
+            $accent = [int]((($abgr -band 255) -shl 16) -bor ((($abgr -shr 8) -band 255) -shl 8) -bor (($abgr -shr 16) -band 255))
+        } catch { $accent = 0x0067C0 }
+        $splash = New-Object NetworkConfigSplash -ArgumentList $sync, $dark, $accent
+        if (-not $sync.Close) {
+            $splash.Start()
+            $sync.Window = $splash
+        }
+    }
+    try {
+        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false; Window = $null })
+        $runspace = [runspacefactory]::CreateRunspace()
+        $runspace.Open()
+        $shell = [powershell]::Create()
+        $shell.Runspace = $runspace
+        [void]$shell.AddScript($starter.ToString()).AddArgument($sync).AddArgument((Get-StartupSplashSource))
+        $script:StartupSplash = @{ Sync = $sync; Shell = $shell; Runspace = $runspace; Async = $shell.BeginInvoke() }
+    } catch {
+        Write-LogMessage -Message "Startup window unavailable: $($_.Exception.Message)" -Level "DEBUG"
+        $script:StartupSplash = $null
+    }
+}
+
+function Set-StartupSplashStatus {
+    param ([string]$Status)
+    if ($script:StartupSplash) { $script:StartupSplash.Sync.Status = $Status }
+}
+
+function Stop-StartupSplash {
+    if (-not $script:StartupSplash) { return }
+    $splash = $script:StartupSplash
+    $script:StartupSplash = $null
+    $splash.Sync.Close = $true
+    try {
+        # The starter finishes once the window runs (or could not be made); then the window closes itself.
+        if ($splash.Async.AsyncWaitHandle.WaitOne(5000)) {
+            if ($splash.Shell.HadErrors -and $splash.Shell.Streams.Error.Count) {
+                Write-LogMessage -Message "Startup window unavailable: $($splash.Shell.Streams.Error[0])" -Level "DEBUG"
+            }
+            $splash.Shell.Dispose()
+            $splash.Runspace.Dispose()
+        }
+        if ($splash.Sync.Window -and -not $splash.Sync.Window.WaitClosed(3000)) {
+            Write-LogMessage -Message 'Startup window did not close in time' -Level "DEBUG"
+        }
+        if ($splash.Sync.Error) { Write-LogMessage -Message "Startup window failed: $($splash.Sync.Error)" -Level "DEBUG" }
+    } catch {
+        Write-LogMessage -Message "Startup window cleanup failed: $($_.Exception.Message)" -Level "DEBUG"
+    }
+}
+
+function Complete-StartupSplash {
+    <# .SYNOPSIS
+        The window is ready: closes this process's startup window, and tells the process that started
+        this one (when it moved to another PowerShell) to close its startup window too.
+    #>
+    Stop-StartupSplash
+    if ($script:StartupSignalName) {
+        $name = $script:StartupSignalName
+        $script:StartupSignalName = $null
+        try {
+            $signal = [System.Threading.EventWaitHandle]::OpenExisting($name)
+            [void]$signal.Set()
+            $signal.Dispose()
+        } catch {
+            Write-LogMessage -Message "Startup signal unavailable: $($_.Exception.Message)" -Level "DEBUG"
+        }
+    }
+}
+
+function Get-DesktopShortcutPath {
+    return (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Network Configuration.lnk')
+}
+
+function Get-DesktopShortcutStatus {
+    <# .SYNOPSIS
+        Missing, Current (opens this copy), Other (opens another copy that exists), Broken (its script
+        is gone) or Unreadable.
+    #>
+    param ([string]$ShortcutPath = (Get-DesktopShortcutPath), [string]$ScriptPath = $script:ApplicationPath)
+    if (-not (Test-Path -LiteralPath $ShortcutPath)) { return 'Missing' }
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($ShortcutPath)
+        $arguments = [string]$link.Arguments
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        $target = if ($arguments -match '-File\s+"([^"]+)"') { $Matches[1] } elseif ($arguments -match '-File\s+(\S+)') { $Matches[1] } else { $null }
+        if (-not $target -or -not (Test-Path -LiteralPath $target)) { return 'Broken' }
+        if ($ScriptPath -and [string]::Equals([IO.Path]::GetFullPath($target), [IO.Path]::GetFullPath($ScriptPath), [StringComparison]::OrdinalIgnoreCase)) { return 'Current' }
+        return 'Other'
+    } catch {
+        Write-LogMessage -Message "Could not read the desktop shortcut: $($_.Exception.Message)" -Level "DEBUG"
+        return 'Unreadable'
+    }
+}
+
+function Set-DesktopShortcut {
+    <# .SYNOPSIS
+        Creates or replaces the desktop shortcut so it opens this copy in Windows PowerShell, which
+        every supported system has. The script asks for administrator rights itself. Returns $true
+        on success.
+    #>
+    param ([string]$ShortcutPath = (Get-DesktopShortcutPath), [string]$ScriptPath = $script:ApplicationPath)
+    try {
+        $hostPath = Get-WindowsPowerShellPath
+        if (-not $hostPath) { $hostPath = Get-PowerShellHostPath }
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($ShortcutPath)
+        $link.TargetPath = $hostPath
+        # No startup mode: the shortcut follows the Preferences setting.
+        $link.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $ScriptPath
+        $link.WorkingDirectory = Split-Path -Parent $ScriptPath
+        $link.IconLocation = (Join-Path $env:SystemRoot 'System32\shell32.dll') + ',17'
+        $link.Description = 'Network Configuration - view and change network adapter settings'
+        $link.Save()
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+        Write-LogMessage -Message 'Desktop shortcut saved' -Level "INFO"
+        return $true
+    } catch {
+        Write-LogMessage -Message "Could not save the desktop shortcut: $($_.Exception.Message)" -Level "WARN"
+        return $false
+    }
+}
+
+function Remove-DesktopShortcut {
+    param ([string]$ShortcutPath = (Get-DesktopShortcutPath))
+    try {
+        if (Test-Path -LiteralPath $ShortcutPath) { Remove-Item -LiteralPath $ShortcutPath -Force -ErrorAction Stop }
+        Write-LogMessage -Message 'Desktop shortcut removed' -Level "INFO"
+        return $true
+    } catch {
+        Write-LogMessage -Message "Could not remove the desktop shortcut: $($_.Exception.Message)" -Level "WARN"
+        return $false
+    }
+}
+
+function Get-DesktopShortcutAction {
+    <# .SYNOPSIS
+        What the shortcut command offers for a shortcut state: Label (menu text), Action (Create,
+        Update or Remove) and Done (the message afterwards). Pure function.
+    #>
+    param ([string]$State)
+    switch ($State) {
+        'Current' { return [pscustomobject]@{ Label = 'Remove desktop shortcut'; Action = 'Remove'; Done = 'Desktop shortcut removed.' } }
+        'Missing' { return [pscustomobject]@{ Label = 'Add desktop shortcut'; Action = 'Create'; Done = 'Desktop shortcut added.' } }
+        default { return [pscustomobject]@{ Label = 'Update desktop shortcut'; Action = 'Update'; Done = 'Desktop shortcut updated. It opens this copy now.' } }
+    }
+}
+
+function Invoke-DesktopShortcutAction {
+    <# .SYNOPSIS
+        Runs the shortcut command for the current state. Returns the message for the user.
+    #>
+    $action = Get-DesktopShortcutAction -State (Get-DesktopShortcutStatus)
+    $ok = if ($action.Action -eq 'Remove') { Remove-DesktopShortcut } else { Set-DesktopShortcut }
+    if ($ok) { return $action.Done }
+    return 'The desktop shortcut could not be changed. The log has the details.'
+}
+
+function Test-NetworkFirstRun {
+    <# .SYNOPSIS
+        A first launch: no logging choice and no preferences saved yet. Users of earlier versions
+        have a logging choice, so they do not see the first launch setup.
+    #>
+    return (-not (Test-Path -LiteralPath $script:ConsentPath) -and -not (Test-Path -LiteralPath $script:PreferencesPath))
+}
+
+function Get-FirstRunAdapterChoices {
+    <# .SYNOPSIS
+        Adapters for the first launch setup, connected ones first. Name and Text for each.
+    #>
+    $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -ne 'Disabled' } |
+        Sort-Object @{ Expression = { $_.Status -ne 'Up' } }, Name)
+    foreach ($adapter in $adapters) {
+        $state = if ($adapter.Status -eq 'Up') { 'connected' } else { 'not connected' }
+        [pscustomobject]@{ Name = $adapter.Name; Text = "$($adapter.Name)  ($state, $($adapter.InterfaceDescription))" }
+    }
+}
+
+function Save-FirstRunChoices {
+    <# .SYNOPSIS
+        Saves the first launch choices. Returns notes for anything that could not be saved.
+    #>
+    param (
+        [Parameter(Mandatory=$true)][bool]$Logging,
+        [ValidateSet('Prompt', 'GUI', 'CLI')][string]$PreferredMode = 'Prompt',
+        [ValidateSet('Modern', 'Classic')][string]$Theme = 'Modern',
+        [bool]$FluentStyle = $true,
+        [string]$InterfaceName,
+        [bool]$DesktopShortcut = $false
+    )
+    $notes = @()
+    Set-LoggingConsent -Enabled $Logging
+    try {
+        Set-NetworkPreference -Name PreferredMode -Value $PreferredMode
+        Set-NetworkPreference -Name Theme -Value $Theme
+        Set-NetworkPreference -Name FluentStyle -Value $FluentStyle
+    } catch { $notes += "The preferences could not be saved: $($_.Exception.Message)" }
+    if ($InterfaceName) { Save-SelectedInterface -InterfaceName $InterfaceName }
+    if ($DesktopShortcut -and -not (Set-DesktopShortcut)) { $notes += 'The desktop shortcut could not be added.' }
+    Write-LogMessage -Message "First launch setup finished (start: $PreferredMode, look: $Theme)" -Level "INFO"
+    return $notes
+}
+
+function Invoke-FirstRunConsole {
+    <# .SYNOPSIS
+        The first launch setup in the console.
+    #>
+    Write-Host ""
+    Write-Host "  Welcome to Network Configuration $script:ScriptVersion" -ForegroundColor Cyan
+    Write-Host "  First a few choices. You can change all of them later." -ForegroundColor Gray
+    Write-Host ""
+    Write-Host "  1/4  Logging" -ForegroundColor White
+    foreach ($paragraph in ((Get-GuiPrivacySummary) -split "`n`n")) { Write-Host "       $paragraph" -ForegroundColor Gray }
+    $logging = Read-YesNo -Prompt "       Keep a log on this PC?" -Default $false
+    Write-Host ""
+    Write-Host "  2/4  When the script starts" -ForegroundColor White
+    Write-Host "       [1] Ask: GUI or CLI   [2] Always the GUI   [3] Always the CLI" -ForegroundColor Gray
+    $answer = (Read-Host "       Choose 1, 2 or 3 (Enter = 1)").Trim()
+    $mode = switch ($answer) { '2' { 'GUI' } '3' { 'CLI' } default { 'Prompt' } }
+    Write-Host ""
+    Write-Host "  3/4  Adapter to start with" -ForegroundColor White
+    $choices = @(Get-FirstRunAdapterChoices)
+    $interfaceName = $null
+    if ($choices.Count) {
+        for ($i = 0; $i -lt $choices.Count; $i++) { Write-Host ("       [{0}] {1}" -f ($i + 1), $choices[$i].Text) -ForegroundColor Gray }
+        $answer = (Read-Host "       Number (Enter = 1)").Trim()
+        $number = 1
+        if ($answer -and (-not [int]::TryParse($answer, [ref]$number) -or $number -lt 1 -or $number -gt $choices.Count)) { $number = 1 }
+        $interfaceName = $choices[$number - 1].Name
+    } else {
+        Write-Host "       No adapters found. Choose one later with option 6." -ForegroundColor Yellow
+    }
+    Write-Host ""
+    Write-Host "  4/4  Desktop shortcut" -ForegroundColor White
+    $shortcut = Read-YesNo -Prompt "       Add a shortcut to the desktop?" -Default $false
+    $notes = @(Save-FirstRunChoices -Logging $logging -PreferredMode $mode -InterfaceName $interfaceName -DesktopShortcut $shortcut)
+    foreach ($note in $notes) { Write-Host "  [WARN] $note" -ForegroundColor Yellow }
+    Write-Host ""
+    Write-Host "  [OK] All set." -ForegroundColor Green
 }
 
 #endregion

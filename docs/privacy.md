@@ -24,7 +24,8 @@ Everything is in `%APPDATA%\Network_Configuration_Script`:
 | Profiles | `Profiles\*.json` | Full IP settings, because they are needed to apply them |
 | Backups | `Backups\*.json` | Full IP settings of an adapter before a change, and earlier versions of the script |
 | Selected adapter | `selected_interface.txt` | The adapter name |
-| Preferences | `preferences.json` | Startup mode, look, watching |
+| Preferences | `preferences.json` | Startup mode, look, watching, hidden addresses |
+| Desktop shortcut | `Network Configuration.lnk` on your desktop | The path to the script. Only when you create it |
 
 ## The log
 

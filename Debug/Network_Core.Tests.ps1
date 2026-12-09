@@ -636,5 +636,105 @@ Er is 1 interface op het systeem:
             $ipProfile.Name = 'Lab?'
             (Save-IPProfile @ipProfile).Status | Should Be 'NameConflict'
         }
+        It 'passes the startup signal to the new process only when it is a plain name' {
+            (Get-NetworkScriptLaunchArguments -Mode GUI -ScriptPath 'C:\s.ps1' -StartupSignal 'Local\NetworkConfiguration-0123abcd') |
+                Should Be '-NoProfile -ExecutionPolicy Bypass -STA -File "C:\s.ps1" -StartupMode GUI -StartupSignal Local\NetworkConfiguration-0123abcd'
+            (Get-NetworkScriptLaunchArguments -Mode GUI -ScriptPath 'C:\s.ps1' -StartupSignal 'x" -Evil') | Should Not Match 'Evil'
+        }
+        It 'offers the desktop shortcut command that fits its state' {
+            (Get-DesktopShortcutAction -State 'Missing').Action | Should Be 'Create'
+            (Get-DesktopShortcutAction -State 'Current').Action | Should Be 'Remove'
+            (Get-DesktopShortcutAction -State 'Broken').Action | Should Be 'Update'
+            (Get-DesktopShortcutAction -State 'Other').Label | Should Be 'Update desktop shortcut'
+        }
+        It 'creates, recognizes and removes a desktop shortcut' {
+            $link = Join-Path $script:caseRoot 'Network Configuration.lnk'
+            $scriptFile = Join-Path $script:caseRoot 'Network_Configuration.ps1'
+            Set-Content -LiteralPath $scriptFile -Value '# Version: 1.0'
+            (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath $scriptFile) | Should Be 'Missing'
+            (Set-DesktopShortcut -ShortcutPath $link -ScriptPath $scriptFile) | Should Be $true
+            (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath $scriptFile) | Should Be 'Current'
+            (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath (Join-Path $script:caseRoot 'other.ps1')) | Should Be 'Other'
+            Remove-Item -LiteralPath $scriptFile
+            (Get-DesktopShortcutStatus -ShortcutPath $link -ScriptPath $scriptFile) | Should Be 'Broken'
+            (Remove-DesktopShortcut -ShortcutPath $link) | Should Be $true
+            Test-Path -LiteralPath $link | Should Be $false
+        }
+        It 'treats a launch without a logging choice and preferences as the first one' {
+            $script:ConsentPath = Join-Path $script:caseRoot 'consent.json'
+            $script:PreferencesPath = Join-Path $script:caseRoot 'preferences.json'
+            Test-NetworkFirstRun | Should Be $true
+            Set-Content -LiteralPath $script:ConsentPath -Value '{"LoggingConsent": false}'
+            Test-NetworkFirstRun | Should Be $false
+        }
+        It 'saves the first launch choices' {
+            $script:ConsentPath = Join-Path $script:caseRoot 'consent.json'
+            $script:PreferencesPath = Join-Path $script:caseRoot 'preferences.json'
+            $script:savedInterface = $null
+            Mock Save-SelectedInterface { $script:savedInterface = $InterfaceName }
+            Mock Set-DesktopShortcut { $true }
+            $notes = @(Save-FirstRunChoices -Logging $true -PreferredMode GUI -Theme Classic -FluentStyle $false -InterfaceName 'Lab' -DesktopShortcut $true)
+            $notes.Count | Should Be 0
+            $script:LoggingConsent | Should Be $true
+            $saved = Get-NetworkPreferences
+            $saved.PreferredMode | Should Be 'GUI'
+            $saved.Theme | Should Be 'Classic'
+            $saved.FluentStyle | Should Be $false
+            $script:savedInterface | Should Be 'Lab'
+            Assert-MockCalled Set-DesktopShortcut -Times 1 -Exactly -Scope It
+            Test-NetworkFirstRun | Should Be $false
+        }
+        It 'hides the last part of IP and MAC addresses but keeps subnet masks' {
+            (Hide-GuiAddressText -Text 'Ethernet: IPv4 192.168.1.42/24 -> 10.0.0.7') | Should Be 'Ethernet: IPv4 192.168.1.xxx/24 -> 10.0.0.xxx'
+            (Hide-GuiAddressText -Text 'Mask 255.255.255.0, route 0.0.0.0') | Should Be 'Mask 255.255.255.0, route 0.0.0.0'
+            (Hide-GuiAddressText -Text 'MAC 00-11-22-33-44-55 or aa:bb:cc:dd:ee:ff') | Should Be 'MAC 00-11-22-xx-xx-xx or aa:bb:cc:xx:xx:xx'
+            (Hide-GuiAddressText -Text 'Version 1.2.3.4.5 and build 10.0.26100') | Should Be 'Version 1.2.3.4.5 and build 10.0.26100'
+            (Hide-GuiAddressText -Text '') | Should Be ''
+        }
+        It 'shows hidden addresses only when Hide addresses is on' {
+            $script:GuiHideAddresses = $false
+            (Get-GuiDisplayText -Text '10.1.2.3') | Should Be '10.1.2.3'
+            $script:GuiHideAddresses = $true
+            try { (Get-GuiDisplayText -Text '10.1.2.3') | Should Be '10.1.2.xxx' } finally { $script:GuiHideAddresses = $false }
+        }
+        It 'copies the full addresses of an adapter' {
+            $row = [pscustomobject]@{ Name = 'Lab'; Addresses = @('10.0.0.5/24', '10.0.0.6/24'); MacAddress = '00-11-22-33-44-55' }
+            (Get-GuiAdapterCopyText -Row $row -What IPv4) | Should Be ('10.0.0.5' + [Environment]::NewLine + '10.0.0.6')
+            (Get-GuiAdapterCopyText -Row $row -What MAC) | Should Be '00-11-22-33-44-55'
+            (Get-GuiAdapterCopyText -Row $row -What Name) | Should Be 'Lab'
+        }
+        It 'checks new adapter names' {
+            (Test-AdapterNewName -NewName 'Lab' -CurrentName 'Ethernet' -ExistingNames @('Ethernet', 'Wi-Fi')) | Should Be ''
+            (Test-AdapterNewName -NewName '  ' -CurrentName 'Ethernet') | Should Be 'Enter a name.'
+            (Test-AdapterNewName -NewName 'a/b' -CurrentName 'Ethernet') | Should Match 'cannot contain'
+            (Test-AdapterNewName -NewName ('x' * 65) -CurrentName 'Ethernet') | Should Match '64'
+            (Test-AdapterNewName -NewName 'wi-fi' -CurrentName 'Ethernet' -ExistingNames @('Ethernet', 'Wi-Fi')) | Should Match 'already called'
+            (Test-AdapterNewName -NewName 'ETHERNET' -CurrentName 'Ethernet' -ExistingNames @('Ethernet')) | Should Be ''
+        }
+        It 'renames an adapter and keeps the remembered adapter pointing at it' {
+            Mock Get-NetAdapter { @([pscustomobject]@{ Name = 'Ethernet' }, [pscustomobject]@{ Name = 'Wi-Fi' }) }
+            Mock Rename-NetAdapter { }
+            Mock Get-SavedInterface { 'Ethernet' }
+            Mock Save-SelectedInterface { }
+            Rename-NetworkAdapterSafe -Name 'Ethernet' -NewName ' Lab '
+            Assert-MockCalled Rename-NetAdapter -Times 1 -Exactly -Scope It -ParameterFilter { $Name -eq 'Ethernet' -and $NewName -eq 'Lab' }
+            Assert-MockCalled Save-SelectedInterface -Times 1 -Exactly -Scope It -ParameterFilter { $InterfaceName -eq 'Lab' }
+            { Rename-NetworkAdapterSafe -Name 'Ethernet' -NewName 'Wi-Fi' } | Should Throw 'already called'
+            Assert-MockCalled Rename-NetAdapter -Times 1 -Exactly -Scope It
+        }
+        It 'hands lines to OnLines and still returns them when the work runs inline' {
+            $script:GuiRunnerMode = 'Inline'
+            $script:streamed = @()
+            try {
+                $result = Invoke-GuiRunner -ScriptBlock {
+                    # Write-Host is mocked in this suite; write the host records it would write.
+                    Write-Information -InformationAction Continue -MessageData (New-Object System.Management.Automation.HostInformationMessage -Property @{ Message = '[OK] one'; ForegroundColor = 'Green' })
+                    Write-Information -InformationAction Continue -MessageData 'two'; 42 } -OnLines { param($Lines) $script:streamed += @($Lines) }
+            } finally { $script:GuiRunnerMode = $null }
+            @($script:streamed).Count | Should Be 2
+            $script:streamed[0].Kind | Should Be 'Success'
+            @($result.Lines).Count | Should Be 2
+            @($result.Output)[0] | Should Be 42
+        }
     }
 }

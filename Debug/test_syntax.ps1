@@ -44,7 +44,7 @@ $results = @()
 $ast = $null
 
 # Test 1: PowerShell Legacy Parser
-Write-Host "[1/10] PowerShell Legacy Parser Check..." -ForegroundColor Yellow
+Write-Host "[1/11] PowerShell Legacy Parser Check..." -ForegroundColor Yellow
 $errors = $null
 try {
     [System.Management.Automation.PSParser]::Tokenize(
@@ -72,7 +72,7 @@ try {
 }
 
 # Test 2: AST (Abstract Syntax Tree) Parser
-Write-Host "`n[2/10] AST (Abstract Syntax Tree) Parser..." -ForegroundColor Yellow
+Write-Host "`n[2/11] AST (Abstract Syntax Tree) Parser..." -ForegroundColor Yellow
 $parseErrors = $null
 try {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile(
@@ -101,7 +101,7 @@ try {
 }
 
 # Test 3: Function Definition Analysis
-Write-Host "`n[3/10] Function Definition Analysis..." -ForegroundColor Yellow
+Write-Host "`n[3/11] Function Definition Analysis..." -ForegroundColor Yellow
 try {
     if ($ast) {
         $functions = $ast.FindAll({
@@ -141,7 +141,7 @@ try {
 }
 
 # Test 4: Script Complexity & Metrics
-Write-Host "`n[4/10] Script Complexity & Metrics..." -ForegroundColor Yellow
+Write-Host "`n[4/11] Script Complexity & Metrics..." -ForegroundColor Yellow
 try {
     if ($ast) {
         $scriptContent = Get-Content $ScriptPath -Raw
@@ -172,7 +172,7 @@ try {
 }
 
 # Test 5: Security Check - Hardcoded Secrets
-Write-Host "`n[5/10] Security Check - Hardcoded Secrets..." -ForegroundColor Yellow
+Write-Host "`n[5/11] Security Check - Hardcoded Secrets..." -ForegroundColor Yellow
 try {
     $content = Get-Content $ScriptPath -Raw
     $lines = $content -split "`n"
@@ -220,7 +220,7 @@ try {
 }
 
 # Test 6: PSScriptAnalyzer (Code Quality)
-Write-Host "`n[6/10] PSScriptAnalyzer (Code Quality)..." -ForegroundColor Yellow
+Write-Host "`n[6/11] PSScriptAnalyzer (Code Quality)..." -ForegroundColor Yellow
 try {
     # Check if PSScriptAnalyzer is available
     if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
@@ -257,7 +257,7 @@ try {
 }
 
 # Test 7: Documentation Quality
-Write-Host "`n[7/10] Documentation Quality Check..." -ForegroundColor Yellow
+Write-Host "`n[7/11] Documentation Quality Check..." -ForegroundColor Yellow
 try {
     if ($ast) {
         $functions = $ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
@@ -300,7 +300,7 @@ try {
 }
 
 # Test 8: File Encoding & Size Check
-Write-Host "`n[8/10] File Encoding & Size Check..." -ForegroundColor Yellow
+Write-Host "`n[8/11] File Encoding & Size Check..." -ForegroundColor Yellow
 try {
     $bytes = [System.IO.File]::ReadAllBytes($ScriptPath)
     $encoding = "Unknown"
@@ -336,7 +336,7 @@ try {
 
 
 # Test 9: Unicode Character Check
-Write-Host "`n[9/10] Unicode Character Check (ASCII Compliance)..." -ForegroundColor Yellow
+Write-Host "`n[9/11] Unicode Character Check (ASCII Compliance)..." -ForegroundColor Yellow
 try {
     $content = Get-Content $ScriptPath -Raw
     $unicodeMatches = [regex]::Matches($content, '[^\x00-\x7F]')
@@ -386,7 +386,7 @@ try {
 
 
 # Test 10: Function Call Existence Check
-Write-Host "`n[10/10] Function Call Existence Check..." -ForegroundColor Yellow
+Write-Host "`n[10/11] Function Call Existence Check..." -ForegroundColor Yellow
 try {
     if ($ast) {
         # Get all function definitions
@@ -426,6 +426,68 @@ try {
 } catch {
     Write-Host "      [X] ERROR - $_" -ForegroundColor Red
     $results += @{ Test = "Function Call Existence"; Status = "ERROR"; Details = $_.Exception.Message; Critical = $false }
+}
+
+# Test 11: Window handler variables
+# Event handlers and timers in a window run while other functions are on the call stack
+# (a dialog, the background-runner wait). PowerShell resolves a handler's variables through
+# that stack, so a variable the handler reads from its window function must not be assigned
+# by any other function, or it is silently replaced (the "ItemsSource cannot be found" bug).
+Write-Host "`n[11/11] Window Handler Variable Check..." -ForegroundColor Yellow
+try {
+    if ($ast) {
+        $L = 'System.Management.Automation.Language'
+        $getAssigned = {
+            param($Node, [bool]$TopOnly)
+            $names = @{}
+            foreach ($n in $Node.FindAll({ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -or $args[0] -is [System.Management.Automation.Language.ForEachStatementAst] -or $args[0] -is [System.Management.Automation.Language.ParameterAst] }, $true)) {
+                if ($TopOnly) {
+                    $p = $n.Parent; $nested = $false
+                    while ($p -and $p -ne $Node) { if ($p -is "$L.ScriptBlockExpressionAst") { $nested = $true; break }; $p = $p.Parent }
+                    if ($nested) { continue }
+                }
+                $t = if ($n -is "$L.AssignmentStatementAst") { $n.Left } elseif ($n -is "$L.ForEachStatementAst") { $n.Variable } else { $n.Name }
+                while ($t -is "$L.ConvertExpressionAst" -or $t -is "$L.AttributedExpressionAst") { $t = $t.Child }
+                if ($t -is "$L.VariableExpressionAst" -and $t.VariablePath.IsUnqualified) { $names[$t.VariablePath.UserPath] = $true }
+            }
+            $names
+        }
+        $allFunctions = @($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true))
+        $assignedBy = @{}
+        foreach ($fn in $allFunctions) { $assignedBy[$fn.Name] = & $getAssigned $fn.Body $false }
+        $clashes = @()
+        foreach ($fn in @($allFunctions | Where-Object { $_.Name -match '^Show-(Fluent|WinForms)' })) {
+            $top = & $getAssigned $fn.Body $true
+            # The Windows 11 and classic versions of a window never run at the same time.
+            $twin = if ($fn.Name -match 'Fluent') { $fn.Name -replace 'Fluent', 'WinForms' } else { $fn.Name -replace 'WinForms', 'Fluent' }
+            $free = @{}
+            foreach ($block in $fn.Body.FindAll({ $args[0] -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)) {
+                $local = & $getAssigned $block.ScriptBlock $false
+                foreach ($v in $block.ScriptBlock.FindAll({ $args[0] -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)) {
+                    $name = $v.VariablePath.UserPath
+                    if ($v.VariablePath.IsUnqualified -and $top.ContainsKey($name) -and -not $local.ContainsKey($name)) { $free[$name] = $true }
+                }
+            }
+            foreach ($name in $free.Keys) {
+                foreach ($other in $allFunctions) {
+                    if ($other.Name -ne $fn.Name -and $other.Name -ne $twin -and $assignedBy[$other.Name].ContainsKey($name)) { $clashes += "$($fn.Name): `$$name (also in $($other.Name))" }
+                }
+            }
+        }
+        if ($clashes.Count) {
+            Write-Host "      [X] FAILED - Handler variables that other functions can shadow:" -ForegroundColor Red
+            $clashes | Sort-Object -Unique | ForEach-Object { Write-Host "         - $_" -ForegroundColor Red }
+            $results += @{ Test = "Window Handler Variables"; Status = "FAILED"; Details = "$($clashes.Count) shadowed variables"; Critical = $true }
+        } else {
+            Write-Host "      [OK] Window handler variables are unique" -ForegroundColor Green
+            $results += @{ Test = "Window Handler Variables"; Status = "PASSED"; Details = "No shadowed handler variables"; Critical = $true }
+        }
+    } else {
+        $results += @{ Test = "Window Handler Variables"; Status = "SKIPPED"; Details = "AST parse failed"; Critical = $false }
+    }
+} catch {
+    Write-Host "      [X] ERROR - $_" -ForegroundColor Red
+    $results += @{ Test = "Window Handler Variables"; Status = "ERROR"; Details = $_.Exception.Message; Critical = $true }
 }
 
 # Summary

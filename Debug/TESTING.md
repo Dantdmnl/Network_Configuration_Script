@@ -38,7 +38,7 @@ The suite includes existing privacy, updater, network math, export, profiles, an
 - Durable route creation with the documented dual-store default, active-route collisions, asymmetric route stores, differing recovery metrics, and visible gateway provider errors. The route mock rejects explicit PersistentStore creation.
 - Input validation, subnet arithmetic, narrow subnets, prompt cancellation, corrupt profiles, file retention, unique backups, consent types, MAC cache, DNS and traceroute boundaries, TCP resource cleanup, release metadata rejection (draft, prerelease, tag, asset, digest, size, URL), update rejection, and console guards.
 - Runner crash, missing-suite, empty-suite, timeout, and successful-suite reporting.
-- The window's view model: console output conversion, adapter rows (DHCP, static, APIPA, disconnected, virtual), change events, static input checks, dialog defaults, the choice of PowerShell host for each look, relaunch arguments, preferences with damaged values, and profile saving without prompts.
+- The window's view model: console output conversion, adapter rows (DHCP, static, APIPA, disconnected, virtual), change events, static input checks, dialog defaults, the choice of PowerShell host for each look, relaunch arguments, preferences with damaged values, profile saving without prompts, startup signal arguments, the desktop shortcut, first launch detection and choices, hidden addresses, copy text, adapter renaming, and streamed output.
 
 Networking and external-service boundaries are mocked. Tests do not change real adapter settings. Filesystem cases use isolated fixtures beneath the ignored `Debug/test-results` directory.
 
@@ -85,16 +85,23 @@ Run after changing the window parts, in each look: *Modern* with PowerShell 7.5+
 
 | Check | What to look for |
 | --- | --- |
-| Startup choice | Options 1 to 4 work; 3 and 4 are remembered; `-StartupMode GUI` and `CLI` skip the question; the console window hides while the window is open and returns with Switch to console |
+| First launch | With no consent or preferences file: the console offers [1] GUI / [2] CLI; GUI opens the setup window (logging, startup, look, adapter, desktop shortcut), CLI walks the same four steps; Cancel saves nothing and the next start asks again |
+| Startup choice | Later starts offer [1] GUI / [2] CLI and ask "Always start the GUI/CLI?"; a yes is remembered; `-StartupMode GUI` and `CLI` skip the question; the console window hides while the window is open and returns with Switch to console |
+| Startup window | The small startup window shows while adapters load, stays up across the relaunch into another PowerShell, closes when the main window appears, and the main window comes to the front |
 | Host switching | Windows 11 style relaunches in PowerShell 7.5+; Classic started from PowerShell 7 relaunches in Windows PowerShell 5.1; `-NoHostSwitch` stays in the current host |
+| Desktop shortcut | The menu item creates `Network Configuration.lnk`, then offers to remove it; the shortcut starts the script elevated; after moving the script the item offers to update it |
 | Adapter list | All adapters listed, Connected only filters them, the selection stays on the current adapter, details match `ipconfig /all` |
-| Configure IP | Field errors appear next to the field; the warning for an address ending in .1 asks before applying; the change applies and the list refreshes |
-| Use DHCP and Renew lease | Both ask first, report the result in Activity and refresh the details |
+| Configure IP | Field errors appear next to the field; the warning for an address ending in .1 asks before applying; the change applies and the list refreshes; the button does not flicker while the window watches for changes |
+| Use DHCP and Renew lease | Both ask first, report the result in Activity line by line while they run, and refresh the details |
 | Busy state | Buttons disable and the progress bar shows while a change runs; the window refuses to close until it finishes |
 | Watching | Unplugging a cable or changing an address in Windows appears in Activity within ten seconds |
-| Tools | Each tool runs, can't run twice at once, and its result can be copied |
+| Tools | Each tool runs, shows its output while it runs, can't run twice at once, and single lines or all output can be copied |
+| Right-click menus | Adapter menu runs each action for the clicked adapter; Copy IPv4, MAC and name copy full values; details, Activity and tool output copy a single line or everything |
+| Rename | `F2` or the menu renames an adapter; empty, invalid and duplicate names are refused in the dialog; the new name shows in the list, in Network Connections, and as the saved adapter |
+| Hide addresses | `Ctrl+H` masks IPv4 and MAC addresses in the list, details and Activity; copying still gives the full values; the setting is remembered |
+| Smaller screens | At 1366x768 and 150% scale the window fits the work area; narrowing it switches to icon buttons and then stacks the details under the list; nothing is cut off |
 | Profiles | Save from Configure IP, replace after confirmation, apply, delete |
 | Privacy and preferences | Logging toggle takes effect; export, delete logs and delete all data work; a look change offers a restart |
-| Keyboard | `Ctrl+E`, `Ctrl+T`, `F5`, `Ctrl+,`, `Ctrl+L`, `F1` and Esc in dialogs |
+| Keyboard | `Ctrl+E`, `Ctrl+T`, `F5`, `F2`, `Ctrl+C`, `Ctrl+H`, `Ctrl+,`, `Ctrl+L`, `F1` and Esc in dialogs |
 
 Record before/after address, route, DHCP, and DNS state, including ActiveStore and PersistentStore. Version 3.0 is published with the pending checks above documented as limits of live validation; complete them to broaden hardware and recovery coverage.

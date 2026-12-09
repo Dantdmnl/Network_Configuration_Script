@@ -209,6 +209,7 @@ function Get-ExampleDetailSections {
 function Get-SavedInterface { return 'Ethernet' }
 function Save-SelectedInterface { param($InterfaceName) }
 function Set-ConsoleWindowVisible { param($Visible) return $true }
+function Set-GuiForeground { param($Handle) return $true }
 function Show-GuiMessage { param($Message) [Console]::WriteLine("MESSAGE: $Message"); return 'OK' }
 function Show-FluentMessage { param($Message) [Console]::WriteLine("MESSAGE: $Message"); return 'OK' }
 
@@ -302,8 +303,10 @@ try {
             Set-GuiVisualStyle -Theme $Theme
             $script:GuiFlavor = 'WinForms'
             Set-PatchedFunction 'Show-WinFormsGUI' @{
-                "`$form.StartPosition = 'CenterScreen'" = "`$form.StartPosition = 'Manual'; `$form.Location = New-Object System.Drawing.Point($offScreenLeft, 40); `$form.ShowInTaskbar = `$false"
-                '$form.Activate()' = ''
+                "`$mainForm.StartPosition = 'CenterScreen'" = "`$mainForm.StartPosition = 'Manual'; `$mainForm.Location = New-Object System.Drawing.Point($offScreenLeft, 40); `$mainForm.ShowInTaskbar = `$false"
+                'if (-not (Set-GuiForeground -Handle $mainForm.Handle)) { $mainForm.Activate() }' = ''
+                # Fitting to the work area would move the window onto the screen.
+                '$mainForm.Add_Load({' = '$null = ({'
             }
             $script:Ticks = 0
             $timer = New-Object System.Windows.Forms.Timer

@@ -30,11 +30,15 @@ param (
     [string]$StartupMode = '',
 
     # Set when the script moved itself to another PowerShell for the window; it does not move again.
-    [switch]$NoHostSwitch
+    [switch]$NoHostSwitch,
+    # Set when another process started this one for the window: it is told once the window shows.
+    [string]$StartupSignal = ''
 )
 
 # The GUI's background runner loads this file for its functions only ($NetworkConfigLibraryMode).
 $script:LibraryMode = [bool](Get-Variable -Name NetworkConfigLibraryMode -ValueOnly -ErrorAction SilentlyContinue)
+$script:StartupSignalName = if ($StartupSignal -match '^Local\\NetworkConfiguration-[0-9a-f]{32}$') { $StartupSignal } else { $null }
+$script:StartupSplash = $null
 
 # Set console colors for better visibility
 if (-not $script:LibraryMode -and ($Host.UI.SupportsVirtualTerminal -or $Host.Name -eq 'ConsoleHost')) {
@@ -129,6 +133,7 @@ if (-not $script:LibraryMode -and -not ([Security.Principal.WindowsPrincipal] [S
         $launchArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
         if ($StartupMode) { $launchArgs += " -StartupMode $StartupMode" }
         if ($NoHostSwitch) { $launchArgs += ' -NoHostSwitch' }
+        if ($script:StartupSignalName) { $launchArgs += " -StartupSignal $($script:StartupSignalName)" }
         # Elevate the same PowerShell that runs now. The window starts without a console window.
         $elevatedHost = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
         if ($StartupMode -eq 'GUI') { $launchArgs = "-STA $launchArgs" }

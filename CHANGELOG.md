@@ -10,8 +10,16 @@ This project follows a practical changelog format for a single-file Windows Powe
 
 - A window, next to the console menu. It lists the adapters with their status, IPv4 address and mode, shows the details of the selected one, and offers Configure IP, Use DHCP, Renew lease, Test connection, the network tools, IP profiles, privacy controls and preferences. Changes go through the same validation, backup and recovery as the console menu. An Activity pane reports adapter changes while the window is open.
 - Three looks: *Modern* in the Windows 11 style (WPF, light and dark mode) when PowerShell 7.5 or later is installed, *Modern* as a standard Windows window otherwise, and *Classic*. The script starts the window in the PowerShell that can show the chosen look.
-- At startup the script asks whether to open the window or the console menu and can remember the choice. `-StartupMode GUI` or `-StartupMode CLI` skips the question; `G` in the console menu opens the window.
-- Preferences (startup mode, look, adapter watching) in `preferences.json`, included in the data export and removed with all local data.
+- At startup the script asks: `[1] GUI` or `[2] CLI`, and then whether to always start that way. `-StartupMode GUI` or `-StartupMode CLI` skips the question; `G` in the console menu opens the window.
+- A first launch setup, in the window or the console: logging, what to open at startup, the look, the adapter to start with and a desktop shortcut. It replaces the separate logging question for new users.
+- A startup window with a moving bar while the window loads. When the script moves to PowerShell 7 for the Windows 11 style, it stays until the new window shows.
+- A desktop shortcut command (and the option in the first launch setup) that adds, updates or removes a **Network Configuration** shortcut.
+- Right-click menus: on an adapter (the commands, rename, copy IPv4 address, MAC address or name, open Network Connections), on the details (copy one value or all) and on Activity and tool results (copy the selected lines or all, clear). Select a line and press `Ctrl+C` to copy one result.
+- Rename an adapter from the window (`F2`). The new name is checked while you type; the console uses the same check.
+- **Hide addresses** (`Ctrl+H`) hides the last part of IP and MAC addresses in the window, for screen sharing and screenshots. Copy still gives the full values.
+- Tool results and the connection test appear line by line while they run.
+- The window fits smaller screens: it opens within the work area, the command buttons show only icons when narrow, the details move below the list when narrower, and Activity gets smaller on low screens.
+- Preferences (startup mode, look, adapter watching, hidden addresses) in `preferences.json`, included in the data export and removed with all local data.
 - A documentation site, published from `docs/` to GitHub Pages.
 
 ### Security

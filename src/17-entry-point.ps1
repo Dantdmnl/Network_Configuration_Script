@@ -7,13 +7,14 @@ if ($script:LibraryMode) { return }
 
 # Open the window or the console menu: -StartupMode, then the saved preference, then ask.
 $startMode = if ($StartupMode) { $StartupMode } else { (Get-NetworkPreferences).PreferredMode }
-if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode }
+if ($startMode -eq 'Prompt') { $startMode = Read-StartupMode -FirstRun:(Test-NetworkFirstRun) }
 if ($startMode -eq 'GUI') {
     $guiResult = Start-GuiMode -NoHostSwitch:$NoHostSwitch
     if ($guiResult -in @('Closed', 'Relaunched')) { return }
 }
 
-# Check GDPR consent on script start
+# The first launch setup (the window has its own), then the logging choice for earlier users.
+if (Test-NetworkFirstRun) { Invoke-FirstRunConsole }
 Get-GDPRConsent
 
 if (-not $script:HousekeepingDone) {
