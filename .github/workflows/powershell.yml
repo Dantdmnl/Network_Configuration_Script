@@ -20,12 +20,29 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   regression-tests:
     name: Windows PowerShell 5.1 regression tests
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check that Network_Configuration.ps1 matches src/
+        shell: powershell
+        run: |
+          .\scripts\build.ps1 -Check
+          exit $LASTEXITCODE
+      - name: Check that the version is the same everywhere
+        shell: powershell
+        run: |
+          .\scripts\set-version.ps1 -Check
+          exit $LASTEXITCODE
       - name: Install pinned test dependencies
         shell: powershell
         run: |
@@ -54,8 +71,11 @@ jobs:
       actions: read # only required for a private repository by github/codeql-action/upload-sarif to get the Action run status
     name: PSScriptAnalyzer
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Run PSScriptAnalyzer
         uses: microsoft/psscriptanalyzer-action@6b2948b1944407914a58661c49941824d149734f

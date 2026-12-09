@@ -112,9 +112,11 @@ On configuration failure, check the displayed error and recovery result. Recover
 3. **First Run**: Choose whether to enable optional logging
 4. **Configure**: Follow interactive prompts
 
-## Testing
+## Development and testing
 
-Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Debug\test_regression.ps1` for the complete isolated regression suite and static checks. See [Debug/TESTING.md](Debug/TESTING.md) for dependencies, coverage, reports, and live release validation.
+The downloadable script is built from the parts in `src/`; see [CONTRIBUTING.md](CONTRIBUTING.md) for the layout, the build and the version script.
+
+Run `.\scripts\check.ps1` for the same checks as CI: the build and version checks, and the complete isolated regression suite with static analysis. See [Debug/TESTING.md](Debug/TESTING.md) for dependencies, coverage, reports, and live release validation.
 
 The latest local Windows PowerShell 5.1 run passed all 11 suites, including 130 named Pester tests. Automated network tests use mocks and do not modify real adapters.
 

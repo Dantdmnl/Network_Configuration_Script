@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 This project follows a practical changelog format for a single-file Windows PowerShell admin utility.
 
+## [Unreleased]
+
+### Changed
+
+- Split the source into numbered parts in `src/`. `scripts/build.ps1` joins them into the single `Network_Configuration.ps1` that users download; CI fails when the two differ. Functions are unchanged; startup code that ran between function definitions now runs, in the same order, from one entry point at the end of the script.
+- Added `scripts/check.ps1` (runs the same checks as CI) and `scripts/set-version.ps1` (keeps the version in the script header, README and changelog in step).
+- Added contributor guidance (`CONTRIBUTING.md`, `AGENTS.md`) and `.gitattributes` to keep PowerShell files in CRLF.
+
 ## [3.0] - 2026-10-06
 
 ### Fixed

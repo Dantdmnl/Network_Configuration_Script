@@ -1,7 +1,7 @@
 # Version: 3.0
 #Requires -Version 5.1
 # Network Configuration Script
-# 
+#
 # Features:
 # - Static IP and DHCP configuration
 # - Live Interface Monitoring with real-time event tracking
@@ -16,6 +16,8 @@
 # Credits:
 # - Subnet Calculator: Inspired by various PowerShell community implementations
 #   including work from robert-gaines, Jzubia, and other contributors
+#
+# This file is built from the parts in src/ by scripts/build.ps1. Edit src/, then build.
 
 # Set console colors for better visibility
 if ($Host.UI.SupportsVirtualTerminal -or $Host.Name -eq 'ConsoleHost') {
@@ -28,7 +30,7 @@ if ($Host.UI.SupportsVirtualTerminal -or $Host.Name -eq 'ConsoleHost') {
     }
 }
 
-#region File Path Migration (deduplicated)
+# Data paths
 $script:AppDataDir = Join-Path $env:APPDATA 'Network_Configuration_Script'
 if (-not (Test-Path $script:AppDataDir)) {
     New-Item -Path $script:AppDataDir -ItemType Directory | Out-Null
@@ -52,6 +54,8 @@ foreach ($directory in @($script:ProfilesPath, $script:BackupsPath)) {
         New-Item -Path $directory -ItemType Directory | Out-Null
     }
 }
+
+# Move data files from older locations (script folder or user profile)
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 foreach ($file in @($script:ConfigFile, $script:LogFileName, $script:VersionFile, $script:InterfaceFile, $script:ConsentFile)) {
     $oldScriptPath = Join-Path $scriptDir $file
@@ -70,7 +74,7 @@ foreach ($file in @($script:ConfigFile, $script:LogFileName, $script:VersionFile
 $scriptContent = Get-Content $MyInvocation.MyCommand.Path -TotalCount 1
 if ($scriptContent -match '^# Version:\s*(\d+(?:\.\d+){1,3})\s*$') {
     $currentScriptVersion = $matches[1]
-    
+
     if (Test-Path $script:VersionPath) {
         $savedVersion = (Get-Content $script:VersionPath -ErrorAction SilentlyContinue).Trim()
         if ($savedVersion -ne $currentScriptVersion) {
@@ -80,7 +84,6 @@ if ($scriptContent -match '^# Version:\s*(\d+(?:\.\d+){1,3})\s*$') {
         Set-Content -Path $script:VersionPath -Value $currentScriptVersion -Force
     }
 }
-#endregion
 
 # Extract version dynamically from the script header before any consent or logging metadata is written
 $script:ScriptVersion = "Unknown"
@@ -116,8 +119,7 @@ if (-not ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdent
     }
 }
 
-
-#region Logging Settings
+# Logging settings
 $script:MaxLogSizeMB = 5      # Max log file size (MB) before rotation
 $script:MaxLogArchives = 5    # Number of rotated log files to keep
 $script:MaxLogAgeDays = 30    # Remove rotated logs older than this many days
@@ -132,7 +134,12 @@ $script:LogLevels = @{
     "ERROR"    = 4
     "CRITICAL" = 5
 }
-#endregion
+
+# Privacy defaults; Get-GDPRConsent loads the saved choice at startup
+$script:LoggingConsent = $false
+$script:PseudonymizeData = $true  # Always pseudonymize IP addresses by default
+
+#region Console helpers
 
 function Read-YesNo {
     param (
@@ -157,6 +164,133 @@ function Read-YesNo {
             default {
                 Write-Host "Please answer y or n." -ForegroundColor Yellow
             }
+        }
+    }
+}
+
+function Get-ValidatedInput {
+    param (
+        [string]$Prompt,
+        [scriptblock]$ValidationFunction,
+        [string]$ErrorMessage = "Invalid input. Please try again.",
+        [int]$MaxAttempts = 3,
+        [string]$DefaultValue = $null
+    )
+    
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        if ($DefaultValue) {
+            $userInput = (Read-Host "$Prompt (default: $DefaultValue)").Trim()
+            if ([string]::IsNullOrWhiteSpace($userInput)) { 
+                $userInput = $DefaultValue 
+            }
+        } else {
+            $userInput = (Read-Host $Prompt).Trim()
+        }
+        
+        if (& $ValidationFunction $userInput) {
+            return $userInput
+        } else {
+            Write-Host $ErrorMessage -ForegroundColor Red
+            if ($attempt -eq $MaxAttempts) {
+                throw "Maximum validation attempts exceeded for input: $Prompt"
+            }
+        }
+    }
+}
+
+# Menu input function with ESC support
+function Read-MenuChoice {
+    <#
+    .SYNOPSIS
+        Reads menu input with ESC support and handles multi-digit options
+    #>
+    param(
+        [switch]$AllowEscape
+    )
+    
+    # Check if we're in a true console that supports ReadKey
+    $supportsReadKey = $false
+    try {
+        if ($null -ne [Console]::KeyAvailable) {
+            $supportsReadKey = $true
+        }
+    } catch {
+        Write-Verbose "Console ReadKey support could not be detected: $_"
+    }
+    
+    if ($supportsReadKey) {
+        # Build input character by character
+        $userInput = ""
+        while ($true) {
+            try {
+                $key = [Console]::ReadKey($true)
+                
+                # Handle ESC
+                if ($AllowEscape -and $key.Key -eq [ConsoleKey]::Escape) {
+                    Write-Host ""
+                    return [char]27
+                }
+                
+                # Handle Enter - submit input
+                if ($key.Key -eq [ConsoleKey]::Enter) {
+                    Write-Host ""
+                    return $userInput.Trim()
+                }
+                
+                # Handle Backspace
+                if ($key.Key -eq [ConsoleKey]::Backspace) {
+                    if ($userInput.Length -gt 0) {
+                        $userInput = $userInput.Substring(0, $userInput.Length - 1)
+                        Write-Host "`b `b" -NoNewline
+                    }
+                    continue
+                }
+                
+                # Handle regular characters
+                if ($key.KeyChar -match '[0-9a-zA-Z]') {
+                    $userInput += $key.KeyChar
+                    Write-Host $key.KeyChar -NoNewline -ForegroundColor Cyan
+                }
+            } catch {
+                break
+            }
+        }
+        return $userInput.Trim()
+    } else {
+        # Fallback to Read-Host for ISE/VS Code
+        $userInput = Read-Host
+        return $userInput.Trim()
+    }
+}
+
+# Loading animation function with progress steps
+function Show-LoadingAnimation {
+    param (
+        [string]$Message = "Initializing",
+        [string[]]$Steps = @(),
+        [int]$StepDelayMs = 300
+    )
+    
+    if ($Steps.Count -eq 0) {
+        # Simple loading with progress dots
+        Write-Host -NoNewline "$Message"
+        for ($i = 0; $i -lt 3; $i++) {
+            Write-Host -NoNewline "."
+            Start-Sleep -Milliseconds 200
+        }
+        Write-Host " [OK]" -ForegroundColor Green
+    } else {
+        # Multi-step loading with checkmarks
+        Write-Host $Message -ForegroundColor Cyan
+        foreach ($step in $Steps) {
+            Write-Host -NoNewline "  [" -ForegroundColor Gray
+            Write-Host -NoNewline "..." -ForegroundColor Yellow
+            Write-Host -NoNewline "]" -ForegroundColor Gray
+            Write-Host -NoNewline " $step"
+            Start-Sleep -Milliseconds $StepDelayMs
+            Write-Host "`r  " -NoNewline
+            Write-Host "[OK]" -ForegroundColor Green -NoNewline
+            Write-Host " $step"
         }
     }
 }
@@ -235,10 +369,9 @@ function Remove-LocalItemSafe {
         return $false
     }
 }
+#endregion
 
-#region Privacy Controls
-$script:LoggingConsent = $false
-$script:PseudonymizeData = $true  # Always pseudonymize IP addresses by default
+#region Privacy controls
 
 # Function to check and request GDPR consent
 function Get-GDPRConsent {
@@ -747,14 +880,11 @@ https://github.com/Dantdmnl/Network_Configuration_Script
         }
     }
 }
-
-# Check GDPR consent on script start
-Get-GDPRConsent
 #endregion
 
-# Function to rotate logs
+#region Logging, backups and log viewer
 
-#region Logging Functions
+# Function to rotate logs
 function Invoke-LogRotation {
     if (Test-Path -Path $script:LogFile) {
         $fileSizeMB = (Get-Item $script:LogFile).Length / 1MB
@@ -781,7 +911,6 @@ function Invoke-LogRotation {
 }
 
 # Function to log messages
-
 function Write-LogMessage {
     param (
         [string]$Message,
@@ -830,7 +959,6 @@ function Write-LogMessage {
         }
     }
 }
-#endregion
 
 function Invoke-BackupRetention {
     [CmdletBinding()]
@@ -882,41 +1010,6 @@ function Invoke-StartupHousekeeping {
                              -Filter "*" `
                              -KeepNewest ($script:MaxBackupArchives * 4) `
                              -MaxAgeDays $script:MaxBackupAgeDays
-}
-
-Invoke-StartupHousekeeping
-Write-LogMessage -Message "Script initialized." -Level "INFO"
-
-# Loading animation function with progress steps
-function Show-LoadingAnimation {
-    param (
-        [string]$Message = "Initializing",
-        [string[]]$Steps = @(),
-        [int]$StepDelayMs = 300
-    )
-    
-    if ($Steps.Count -eq 0) {
-        # Simple loading with progress dots
-        Write-Host -NoNewline "$Message"
-        for ($i = 0; $i -lt 3; $i++) {
-            Write-Host -NoNewline "."
-            Start-Sleep -Milliseconds 200
-        }
-        Write-Host " [OK]" -ForegroundColor Green
-    } else {
-        # Multi-step loading with checkmarks
-        Write-Host $Message -ForegroundColor Cyan
-        foreach ($step in $Steps) {
-            Write-Host -NoNewline "  [" -ForegroundColor Gray
-            Write-Host -NoNewline "..." -ForegroundColor Yellow
-            Write-Host -NoNewline "]" -ForegroundColor Gray
-            Write-Host -NoNewline " $step"
-            Start-Sleep -Milliseconds $StepDelayMs
-            Write-Host "`r  " -NoNewline
-            Write-Host "[OK]" -ForegroundColor Green -NoNewline
-            Write-Host " $step"
-        }
-    }
 }
 
 # Function to open the log file
@@ -1095,6 +1188,9 @@ function Show-LogViewer {
         }
     }
 }
+#endregion
+
+#region Script updates
 
 function Install-ValidatedScriptUpdate {
     param (
@@ -1254,71 +1350,9 @@ function Update-NetworkScript {
         Write-LogMessage -Message "An error occurred while checking for updates: $_" -Level "CRITICAL"
     }
 }
+#endregion
 
-# Menu input function with ESC support
-function Read-MenuChoice {
-    <#
-    .SYNOPSIS
-        Reads menu input with ESC support and handles multi-digit options
-    #>
-    param(
-        [switch]$AllowEscape
-    )
-    
-    # Check if we're in a true console that supports ReadKey
-    $supportsReadKey = $false
-    try {
-        if ($null -ne [Console]::KeyAvailable) {
-            $supportsReadKey = $true
-        }
-    } catch {
-        Write-Verbose "Console ReadKey support could not be detected: $_"
-    }
-    
-    if ($supportsReadKey) {
-        # Build input character by character
-        $userInput = ""
-        while ($true) {
-            try {
-                $key = [Console]::ReadKey($true)
-                
-                # Handle ESC
-                if ($AllowEscape -and $key.Key -eq [ConsoleKey]::Escape) {
-                    Write-Host ""
-                    return [char]27
-                }
-                
-                # Handle Enter - submit input
-                if ($key.Key -eq [ConsoleKey]::Enter) {
-                    Write-Host ""
-                    return $userInput.Trim()
-                }
-                
-                # Handle Backspace
-                if ($key.Key -eq [ConsoleKey]::Backspace) {
-                    if ($userInput.Length -gt 0) {
-                        $userInput = $userInput.Substring(0, $userInput.Length - 1)
-                        Write-Host "`b `b" -NoNewline
-                    }
-                    continue
-                }
-                
-                # Handle regular characters
-                if ($key.KeyChar -match '[0-9a-zA-Z]') {
-                    $userInput += $key.KeyChar
-                    Write-Host $key.KeyChar -NoNewline -ForegroundColor Cyan
-                }
-            } catch {
-                break
-            }
-        }
-        return $userInput.Trim()
-    } else {
-        # Fallback to Read-Host for ISE/VS Code
-        $userInput = Read-Host
-        return $userInput.Trim()
-    }
-}
+#region Input validation and IPv4 math
 
 # Input validation functions for enhanced robustness
 function Test-ValidIPAddress {
@@ -1479,126 +1513,426 @@ function Test-ValidDNSServer {
     return (Test-ValidIPAddress -IPAddress $DNSServer)
 }
 
-function Test-DNSConnectivity {
+# Function to calculate prefix length from subnet mask
+function Get-PrefixLength {
     <#
     .SYNOPSIS
-        Tests if a DNS server is reachable and can resolve names.
+        Converts a subnet mask to CIDR prefix length.
     
-    .PARAMETER DNSServer
-        The DNS server IP address to test.
-    
-    .PARAMETER TestDomains
-        Domains to try for resolution tests.
-    #>
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param (
-        [Parameter(Mandatory=$true)]
-        [string]$DNSServer,
-        
-        [string[]]$TestDomains = @("dns.msftncsi.com", "www.msftconnecttest.com", "one.one.one.one"),
-
-        [ValidateRange(1,3)]
-        [int]$Attempts = 2
-    )
-
-    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
-        foreach ($domain in $TestDomains) {
-            try {
-                $result = Resolve-DnsName -Name $domain -Server $DNSServer -Type A -QuickTimeout -ErrorAction Stop
-                if ($result) { return $true }
-            } catch {
-                Write-LogMessage -Message "DNS connectivity test failed for $DNSServer resolving ${domain} (attempt $attempt/$Attempts): $($_.Exception.Message)" -Level "DEBUG"
-            }
-        }
-
-        if ($attempt -lt $Attempts) {
-            Start-Sleep -Milliseconds 500
-        }
-    }
-
-    return $false
-}
-
-function Test-SystemDNSResolution {
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param (
-        [string[]]$TestDomains = @("dns.msftncsi.com", "www.msftconnecttest.com", "one.one.one.one")
-    )
-
-    foreach ($domain in $TestDomains) {
-        try {
-            $result = Resolve-DnsName -Name $domain -Type A -QuickTimeout -ErrorAction Stop
-            if ($result) { return $true }
-        } catch {
-            Write-LogMessage -Message "System DNS resolution test failed for ${domain}: $($_.Exception.Message)" -Level "DEBUG"
-        }
-    }
-
-    return $false
-}
-
-function Test-MTUSize {
-    <#
-    .SYNOPSIS
-        Detects optimal MTU size for a network connection.
-    
-    .PARAMETER Target
-        Target host to test against (default: 8.8.8.8).
-    
-    .PARAMETER InterfaceAlias
-        Network interface to test (optional).
+    .PARAMETER SubnetInput
+        Subnet mask in dotted decimal (e.g., 255.255.255.0), CIDR (24), or /CIDR (/24) notation.
     #>
     [CmdletBinding()]
     [OutputType([int])]
     param (
-        [string]$Target = "8.8.8.8",
-        [string]$InterfaceAlias = $null
+        [Parameter(Mandatory=$true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$SubnetInput
+    )
+
+    if (-not (Test-ValidSubnetMask -SubnetInput $SubnetInput)) {
+        throw "Invalid subnet mask or prefix length: $SubnetInput"
+    }
+
+    if ($SubnetInput -match "^\d+(\.\d+){3}$") {
+        # It's a subnet mask like 255.255.255.0
+        $binarySubnetMask = [Convert]::ToString([IPAddress]::Parse($SubnetInput).Address, 2).PadLeft(32, '0')
+        return ($binarySubnetMask -split '').Where({ $_ -eq '1' }).Count
+    } elseif ($SubnetInput -match "^\d+$") {
+        # It's a prefix length like 24
+        return [int]$SubnetInput
+    } elseif ($SubnetInput -match "^/\d+$") {
+        # It's a prefix length like /24
+        return [int]($SubnetInput -replace "/")
+    } else {
+        throw "Invalid subnet format. Please enter a valid subnet mask (e.g., 255.255.255.0) or prefix length (e.g., 24 or /24)."
+    }
+}
+
+function ConvertTo-IPv4UInt32 {
+    param (
+        [Parameter(Mandatory=$true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$IPAddress
+    )
+
+    $bytes = [System.Net.IPAddress]::Parse($IPAddress).GetAddressBytes()
+    return ([uint64]$bytes[0] * 16777216) + ([uint64]$bytes[1] * 65536) + ([uint64]$bytes[2] * 256) + [uint64]$bytes[3]
+}
+
+function ConvertFrom-IPv4UInt32 {
+    param (
+        [Parameter(Mandatory=$true)]
+        [uint64]$Address
+    )
+
+    $octet1 = [int]([math]::Floor($Address / 16777216) % 256)
+    $octet2 = [int]([math]::Floor($Address / 65536) % 256)
+    $octet3 = [int]([math]::Floor($Address / 256) % 256)
+    $octet4 = [int]($Address % 256)
+
+    return "$octet1.$octet2.$octet3.$octet4"
+}
+
+function Get-IPv4NetworkDetails {
+    param (
+        [Parameter(Mandatory=$true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$IPAddress,
+
+        [Parameter(Mandatory=$true)]
+        [ValidateRange(0,32)]
+        [int]$PrefixLength
+    )
+
+    $ipValue = ConvertTo-IPv4UInt32 -IPAddress $IPAddress
+    $hostBits = 32 - $PrefixLength
+    $blockSize = [uint64][math]::Pow(2, $hostBits)
+    $networkValue = if ($PrefixLength -eq 0) { [uint64]0 } else { [uint64]([math]::Floor($ipValue / $blockSize) * $blockSize) }
+    $broadcastValue = if ($PrefixLength -eq 32) { $networkValue } else { $networkValue + $blockSize - 1 }
+
+    return @{
+        NetworkAddress = ConvertFrom-IPv4UInt32 -Address $networkValue
+        BroadcastAddress = ConvertFrom-IPv4UInt32 -Address $broadcastValue
+        NetworkValue = $networkValue
+        BroadcastValue = $broadcastValue
+        IPValue = $ipValue
+    }
+}
+
+# Function to suggest a default gateway based on IP address and subnet
+function Get-SuggestedGateway {
+    param (
+        [string]$IPAddress,
+        [int]$PrefixLength = 24  # Default to /24 if not specified
+    )
+
+    if (-not (Test-ValidIPAddress -IPAddress $IPAddress) -or $PrefixLength -lt 8 -or $PrefixLength -gt 32) {
+        throw "Invalid IPv4 address or prefix length for gateway suggestions."
+    }
+
+    $details = Get-IPv4NetworkDetails -IPAddress $IPAddress -PrefixLength $PrefixLength
+    if ($PrefixLength -eq 32) { return @() }
+    if ($PrefixLength -eq 31) {
+        $peer = if ($details.IPValue -eq $details.NetworkValue) {
+            $details.BroadcastValue
+        } else {
+            $details.NetworkValue
+        }
+        return @(ConvertFrom-IPv4UInt32 -Address $peer)
+    }
+
+    $candidates = @(($details.NetworkValue + 1), ($details.BroadcastValue - 1))
+    return @($candidates | Where-Object { $_ -ne $details.IPValue } |
+        Select-Object -Unique | ForEach-Object { ConvertFrom-IPv4UInt32 -Address $_ })
+}
+
+# Subnet Calculator Function
+# Inspired by various PowerShell subnet calculator implementations from the community
+# This function provides comprehensive subnet calculations for network planning
+function Invoke-SubnetCalculator {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory=$false)]
+        [string]$IPAddress,
+        
+        [Parameter(Mandatory=$false)]
+        [string]$SubnetMask,
+        
+        [Parameter(Mandatory=$false)]
+        [int]$CIDR
     )
     
-    $maxMTU = 1500
-    $minMTU = 576
+    Write-Host ""
+    Write-Host ("="*70) -ForegroundColor Cyan
+    Write-Host "Subnet Calculator" -ForegroundColor Cyan
+    Write-Host ("="*70) -ForegroundColor Cyan
+    Write-Host ""
     
-    Write-LogMessage -Message "Testing MTU size to $Target" -Level "DEBUG"
-    
-    $sourceAddress = $null
-    if ($InterfaceAlias) {
-        try {
-            $sourceAddress = (Get-NetIPAddress -InterfaceAlias $InterfaceAlias -AddressFamily IPv4 -ErrorAction Stop |
-                Where-Object { $_.IPAddress -notlike "169.254.*" } |
-                Select-Object -First 1).IPAddress
-        } catch {
-            Write-LogMessage -Message "Could not determine source address for MTU test on ${InterfaceAlias}: $($_.Exception.Message)" -Level "DEBUG"
-        }
-    }
-
-    # Windows PowerShell 5.1 Test-Connection does not support -DontFragment/-TargetName.
-    # Use ping.exe so MTU detection remains compatible with the built-in Windows PowerShell.
-    for ($mtu = $maxMTU; $mtu -ge $minMTU; $mtu -= 8) {
-        try {
-            $payloadSize = $mtu - 28  # Account for IPv4 + ICMP headers
-            $pingArgs = @("-n", "1", "-f", "-l", $payloadSize)
-
-            if ($sourceAddress) {
-                $pingArgs += @("-S", $sourceAddress)
-            }
-
-            $pingArgs += $Target
-            $null = & ping.exe @pingArgs 2>&1
-
-            if ($LASTEXITCODE -eq 0) {
-                Write-LogMessage -Message "Optimal MTU detected: $mtu bytes" -Level "INFO"
-                return $mtu
-            }
-        } catch {
-            continue
-        }
+    # Helper function to convert IP to binary
+    function ConvertTo-Binary {
+        param ([string]$IPAddress)
+        $octets = $IPAddress -split '\.'
+        $binary = ($octets | ForEach-Object {
+            [Convert]::ToString([int]$_, 2).PadLeft(8, '0')
+        }) -join ''
+        return $binary
     }
     
-    Write-LogMessage -Message "Using minimum MTU: $minMTU bytes" -Level "WARN"
-    return $minMTU
+    # Helper function to convert binary to IP
+    function ConvertFrom-Binary {
+        param ([string]$Binary)
+        $ip = @()
+        for ($i = 0; $i -lt 32; $i += 8) {
+            $ip += [Convert]::ToInt32($Binary.Substring($i, 8), 2)
+        }
+        return $ip -join '.'
+    }
+    
+    # Helper function to convert CIDR to subnet mask
+    function ConvertTo-SubnetMask {
+        param ([int]$CIDR)
+        if ($CIDR -lt 0 -or $CIDR -gt 32) {
+            throw "CIDR must be between 0 and 32"
+        }
+        $binary = ('1' * $CIDR).PadRight(32, '0')
+        return ConvertFrom-Binary -Binary $binary
+    }
+    
+    # Helper function to convert subnet mask to CIDR
+    function ConvertTo-CIDR {
+        param ([string]$SubnetMask)
+        $binary = ConvertTo-Binary -IPAddress $SubnetMask
+        return ($binary -replace '0', '').Length
+    }
+    
+    # Interactive mode if parameters not provided
+    if (-not $IPAddress) {
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $IPAddress = (Read-Host "Enter IP Address (blank to cancel, e.g., 192.168.1.10)").Trim()
+            if ([string]::IsNullOrWhiteSpace($IPAddress)) {
+                Write-Host "Subnet calculation cancelled." -ForegroundColor Yellow
+                return
+            }
+
+            if (Test-ValidIPAddress -IPAddress $IPAddress) {
+                break
+            }
+
+            Write-Host "Invalid IP address. Please enter a valid IPv4 address." -ForegroundColor Red
+            if ($attempt -eq 3) {
+                Write-Host "Maximum attempts reached. Returning to main menu." -ForegroundColor Yellow
+                return
+            }
+        }
+    } elseif (-not (Test-ValidIPAddress -IPAddress $IPAddress)) {
+        Write-Host "Invalid IP address. Please enter a valid IPv4 address." -ForegroundColor Red
+        return
+    }
+
+    if ($CIDR -ne 0) {
+        if ($CIDR -lt 8 -or $CIDR -gt 32) {
+            Write-Host "Invalid CIDR value. CIDR must be between 8 and 32." -ForegroundColor Red
+            return
+        }
+    }
+    
+    if (-not $SubnetMask -and -not $CIDR) {
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $maskInput = (Read-Host "Enter Subnet Mask or CIDR (blank to cancel, e.g., 255.255.255.0 or 24 or /24)").Trim()
+            if ([string]::IsNullOrWhiteSpace($maskInput)) {
+                Write-Host "Subnet calculation cancelled." -ForegroundColor Yellow
+                return
+            }
+
+            # Parse and validate input
+            if ($maskInput -match "^/?([8-9]|[12][0-9]|3[0-2])$") {
+                # CIDR notation with or without /
+                $CIDR = [int]($maskInput -replace "/", "")
+                break
+            } elseif ($maskInput -match "^\d+\.\d+\.\d+\.\d+$") {
+                # Dotted decimal subnet mask
+                if (Test-ValidSubnetMask -SubnetInput $maskInput) {
+                    $SubnetMask = $maskInput
+                    break
+                } else {
+                    Write-Host "Invalid subnet mask. Please enter a valid subnet mask (e.g., 255.255.255.0)." -ForegroundColor Red
+                }
+            } else {
+                Write-Host "Invalid format. Please enter a subnet mask (255.255.255.0) or CIDR notation (24 or /24)." -ForegroundColor Red
+            }
+
+            if ($attempt -eq 3) {
+                Write-Host "Maximum attempts reached. Returning to main menu." -ForegroundColor Yellow
+                return
+            }
+        }
+    }
+    
+    # Validate CIDR if provided
+    if ($CIDR) {
+        if ($CIDR -lt 8 -or $CIDR -gt 32) {
+            Write-Host "Invalid CIDR value. CIDR must be between 8 and 32." -ForegroundColor Red
+            return
+        }
+    }
+    
+    # Convert between CIDR and subnet mask if needed
+    if ($CIDR -and -not $SubnetMask) {
+        try {
+            if ($CIDR -lt 8 -or $CIDR -gt 32) {
+                Write-Host "Invalid CIDR value. CIDR must be between 8 and 32." -ForegroundColor Red
+                return
+            }
+            $SubnetMask = ConvertTo-SubnetMask -CIDR $CIDR
+        } catch {
+            Write-Host "Error converting CIDR to subnet mask: $_" -ForegroundColor Red
+            return
+        }
+    } elseif ($SubnetMask -and -not $CIDR) {
+        try {
+            if (-not (Test-ValidSubnetMask -SubnetInput $SubnetMask)) {
+                Write-Host "Invalid subnet mask format. Please enter a valid subnet mask." -ForegroundColor Red
+                return
+            }
+            $CIDR = ConvertTo-CIDR -SubnetMask $SubnetMask
+        } catch {
+            Write-Host "Error converting subnet mask to CIDR: $_" -ForegroundColor Red
+            return
+        }
+    }
+    
+    # Calculate network information
+    try {
+        $ipBinary = ConvertTo-Binary -IPAddress $IPAddress
+        $maskBinary = ConvertTo-Binary -IPAddress $SubnetMask
+        
+        # Calculate network address (IP AND Mask)
+        $networkBinary = ""
+        for ($i = 0; $i -lt 32; $i++) {
+            if ($ipBinary[$i] -eq '1' -and $maskBinary[$i] -eq '1') {
+                $networkBinary += '1'
+            } else {
+                $networkBinary += '0'
+            }
+        }
+        $networkAddress = ConvertFrom-Binary -Binary $networkBinary
+        
+        # Calculate broadcast address (Network OR NOT Mask)
+        $broadcastBinary = ""
+        for ($i = 0; $i -lt 32; $i++) {
+            if ($maskBinary[$i] -eq '0') {
+                $broadcastBinary += '1'
+            } else {
+                $broadcastBinary += $networkBinary[$i]
+            }
+        }
+        $broadcastAddress = ConvertFrom-Binary -Binary $broadcastBinary
+        
+        # Calculate wildcard mask (bitwise NOT of subnet mask)
+        $wildcardBinary = $maskBinary -replace '1', 'X' -replace '0', '1' -replace 'X', '0'
+        $wildcardMask = ConvertFrom-Binary -Binary $wildcardBinary
+        
+        # Calculate total hosts
+        $hostBits = 32 - $CIDR
+        $totalHosts = [Math]::Pow(2, $hostBits)
+        $usableHosts = if ($CIDR -eq 32) { 1 } elseif ($CIDR -eq 31) { 2 } else { $totalHosts - 2 }
+
+        # Calculate first and last usable IP
+        if ($CIDR -eq 32) {
+            $firstUsableIP = $IPAddress
+            $lastUsableIP = $IPAddress
+        } elseif ($CIDR -eq 31) {
+            $firstUsableIP = $networkAddress
+            $lastUsableIP = $broadcastAddress
+        } else {
+            $firstIPOctets = $networkAddress -split '\.'
+            $firstIPOctets[3] = [string]([int]$firstIPOctets[3] + 1)
+            $firstUsableIP = $firstIPOctets -join '.'
+
+            $lastIPOctets = $broadcastAddress -split '\.'
+            $lastIPOctets[3] = [string]([int]$lastIPOctets[3] - 1)
+            $lastUsableIP = $lastIPOctets -join '.'
+        }
+        
+        # Determine network class
+        $firstOctet = [int]($IPAddress -split '\.')[0]
+        $networkClass = if ($firstOctet -ge 1 -and $firstOctet -le 126) { "A" }
+                       elseif ($firstOctet -ge 128 -and $firstOctet -le 191) { "B" }
+                       elseif ($firstOctet -ge 192 -and $firstOctet -le 223) { "C" }
+                       elseif ($firstOctet -ge 224 -and $firstOctet -le 239) { "D (Multicast)" }
+                       elseif ($firstOctet -ge 240 -and $firstOctet -le 255) { "E (Reserved)" }
+                       else { "Invalid" }
+        
+        # Check if private IP
+        $isPrivate = ($IPAddress -match '^10\.') -or 
+                     ($IPAddress -match '^172\.(1[6-9]|2[0-9]|3[0-1])\.') -or 
+                     ($IPAddress -match '^192\.168\.')
+        
+        # Display results
+        Write-Host "Network Information:" -ForegroundColor Green
+        Write-Host ("-"*70) -ForegroundColor Gray
+        Write-Host ("IP Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$IPAddress" -ForegroundColor White
+        Write-Host ("Subnet Mask:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$SubnetMask" -ForegroundColor White
+        Write-Host ("CIDR Notation:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "/$CIDR" -ForegroundColor White
+        Write-Host ("Wildcard Mask:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$wildcardMask" -ForegroundColor White
+        Write-Host ""
+        
+        Write-Host ("Network Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$networkAddress" -ForegroundColor Cyan
+        Write-Host ("Broadcast Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$broadcastAddress" -ForegroundColor Cyan
+        Write-Host ("First Usable IP:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$firstUsableIP" -ForegroundColor White
+        Write-Host ("Last Usable IP:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$lastUsableIP" -ForegroundColor White
+        Write-Host ""
+        
+        Write-Host ("Total Hosts:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$totalHosts" -ForegroundColor White
+        Write-Host ("Usable Hosts:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$usableHosts" -ForegroundColor White
+        Write-Host ""
+        
+        Write-Host ("Network Class:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$networkClass" -ForegroundColor White
+        Write-Host ("IP Type:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        if ($isPrivate) {
+            Write-Host "Private" -ForegroundColor Green
+        } else {
+            Write-Host "Public" -ForegroundColor Cyan
+        }
+        Write-Host ""
+        
+        # Binary representation section
+        Write-Host "Binary Representation:" -ForegroundColor Green
+        Write-Host ("-"*70) -ForegroundColor Gray
+        Write-Host ("IP Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$($ipBinary.Substring(0,8)).$($ipBinary.Substring(8,8)).$($ipBinary.Substring(16,8)).$($ipBinary.Substring(24,8))" -ForegroundColor Gray
+        Write-Host ("Subnet Mask:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$($maskBinary.Substring(0,8)).$($maskBinary.Substring(8,8)).$($maskBinary.Substring(16,8)).$($maskBinary.Substring(24,8))" -ForegroundColor Gray
+        Write-Host ("Network Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
+        Write-Host "$($networkBinary.Substring(0,8)).$($networkBinary.Substring(8,8)).$($networkBinary.Substring(16,8)).$($networkBinary.Substring(24,8))" -ForegroundColor Gray
+        Write-Host ""
+        
+        # Subnetting guide
+        if ($CIDR -lt 30) {
+            Write-Host "Quick Subnetting Reference:" -ForegroundColor Green
+            Write-Host ("-"*70) -ForegroundColor Gray
+            Write-Host "To create smaller subnets, increase CIDR (fewer hosts per subnet)" -ForegroundColor White
+            Write-Host "Examples for this network:" -ForegroundColor Yellow
+            
+            $suggestions = @(
+                @{ CIDR = $CIDR + 1; Desc = "Split into 2 subnets" },
+                @{ CIDR = $CIDR + 2; Desc = "Split into 4 subnets" },
+                @{ CIDR = $CIDR + 3; Desc = "Split into 8 subnets" }
+            )
+            
+            foreach ($suggestion in $suggestions) {
+                if ($suggestion.CIDR -le 30) {
+                    $newHosts = [Math]::Pow(2, (32 - $suggestion.CIDR)) - 2
+                    Write-Host "  /$($suggestion.CIDR) - $($suggestion.Desc) with $newHosts usable hosts each" -ForegroundColor White
+                }
+            }
+        }
+        
+        Write-Host ""
+        Write-Host ("="*70) -ForegroundColor Cyan
+        
+        Write-LogMessage -Message "Subnet calculation performed: $IPAddress/$CIDR" -Level "INFO"
+        
+    } catch {
+        Write-Host "Error during subnet calculation: $_" -ForegroundColor Red
+        Write-LogMessage -Message "Error during subnet calculation: $_" -Level "ERROR"
+    }
 }
+#endregion
+
+#region IPv4 store operations, backup and recovery
 
 function Test-IPConflict {
     <#
@@ -1640,6 +1974,7 @@ function Test-IPConflict {
         return $false
     }
 }
+
 function Get-IPv4StoreState {
     [CmdletBinding()]
     param ([string]$InterfaceName, [ValidateSet('Address', 'Route')][string]$Kind, [string]$PolicyStore = 'ActiveStore')
@@ -2065,618 +2400,9 @@ function Restore-NetworkConfiguration {
         return $false
     }
 }
-
-function Get-NetworkProfile {
-    <#
-    .SYNOPSIS
-        Gets the network profile/category for an interface.
-    
-    .PARAMETER InterfaceAlias
-        The network interface name.
-    #>
-    [CmdletBinding()]
-    [OutputType([string])]
-    param (
-        [Parameter(Mandatory=$true)]
-        [string]$InterfaceAlias
-    )
-    
-    try {
-        $adapter = Get-NetAdapter -Name $InterfaceAlias -ErrorAction Stop
-        $netProfile = Get-NetConnectionProfile -InterfaceIndex $adapter.ifIndex -ErrorAction Stop
-        return $netProfile.NetworkCategory
-    } catch {
-        Write-LogMessage -Message "Failed to get network profile for $InterfaceAlias - $($_.Exception.Message)" -Level "DEBUG"
-        return "Unknown"
-    }
-}
-
-function Get-NetworkPerformance {
-    <#
-    .SYNOPSIS
-        Gets network performance statistics for an interface.
-    
-    .PARAMETER InterfaceName
-        The network interface name.
-    #>
-    [CmdletBinding()]
-    [OutputType([hashtable])]
-    param (
-        [Parameter(Mandatory=$true)]
-        [string]$InterfaceName
-    )
-    
-    try {
-        $adapter = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceName)) -ErrorAction Stop
-        $stats = Get-NetAdapterStatistics -Name $InterfaceName -ErrorAction Stop
-        
-        return @{
-            BytesSent = $stats.SentBytes
-            BytesReceived = $stats.ReceivedBytes
-            PacketsSent = $stats.SentUnicastPackets
-            PacketsReceived = $stats.ReceivedUnicastPackets
-            Errors = $stats.OutboundErrors + $stats.InboundErrors
-            Discards = $stats.OutboundDiscardedPackets + $stats.InboundDiscardedPackets
-            LinkSpeed = $adapter.LinkSpeed
-            Timestamp = Get-Date
-        }
-    } catch {
-        Write-LogMessage -Message "Failed to get network performance for $InterfaceName - $($_.Exception.Message)" -Level "DEBUG"
-        return $null
-    }
-}
-
-function Get-MACVendor {
-    <#
-    .SYNOPSIS
-        Looks up the manufacturer/vendor of a network device by MAC address.
-    
-    .PARAMETER MACAddress
-        The MAC address to lookup (any format: XX:XX:XX:XX:XX:XX, XX-XX-XX-XX-XX-XX, or XXXXXXXXXXXX).
-    
-    .PARAMETER UseCache
-        Use cached results to avoid repeated API calls (default: true).
-    
-    .EXAMPLE
-        Get-MACVendor -MACAddress "00:1A:2B:3C:4D:5E"
-        Returns vendor information for the specified MAC address.
-    #>
-    [CmdletBinding()]
-    [OutputType([string])]
-    param (
-        [Parameter(Mandatory=$true)]
-        [string]$MACAddress,
-        
-        [Parameter(Mandatory=$false)]
-        [bool]$UseCache = $true
-    )
-    
-    # Initialize cache at script level if not exists
-    if (-not $script:MACVendorCache) {
-        $script:MACVendorCache = @{}
-    }
-    
-    try {
-        # Validate and normalize MAC address
-        if ([string]::IsNullOrWhiteSpace($MACAddress)) {
-            Write-LogMessage -Message "Empty MAC address provided" -Level "DEBUG"
-            return "Invalid MAC"
-        }
-        
-        # Normalize MAC address (remove separators, uppercase)
-        $normalizedMAC = ($MACAddress -replace '[:\-\.\s]', '').ToUpper()
-        
-        # Validate length (should be 12 hex characters)
-        if ($normalizedMAC.Length -ne 12) {
-            Write-LogMessage -Message "Invalid MAC address length: $MACAddress (expected 12 hex digits)" -Level "DEBUG"
-            return "Invalid MAC"
-        }
-        
-        # Validate hex characters only
-        if ($normalizedMAC -notmatch '^[0-9A-F]{12}$') {
-            Write-LogMessage -Message "Invalid MAC address format: $MACAddress (must contain only hex digits)" -Level "DEBUG"
-            return "Invalid MAC"
-        }
-        
-        # Extract OUI (first 6 characters)
-        $oui = $normalizedMAC.Substring(0, 6)
-        
-        # Check cache first
-        if ($UseCache -and $script:MACVendorCache.ContainsKey($oui)) {
-            return $script:MACVendorCache[$oui]
-        }
-        
-        # Query API with timeout
-        $apiUrl = "https://api.macvendors.com/$oui"
-        $vendor = $null
-        
-        try {
-            # Create web request with timeout
-            $request = [System.Net.WebRequest]::Create($apiUrl)
-            $request.Timeout = 2000  # 2 second timeout
-            $response = $request.GetResponse()
-            $stream = $response.GetResponseStream()
-            $reader = New-Object System.IO.StreamReader($stream)
-            $vendor = $reader.ReadToEnd()
-            $reader.Close()
-            $response.Close()
-            
-            # Cache the result
-            if ($vendor -and $vendor -notmatch "error|not found") {
-                $script:MACVendorCache[$oui] = $vendor
-                Write-LogMessage -Message "MAC vendor lookup: $oui -> $vendor" -Level "DEBUG"
-                return $vendor
-            } else {
-                # Don't cache - might be a temporary API issue
-                return "Unknown Vendor"
-            }
-        } catch {
-            # API failed or timeout - don't cache failures so we can retry when online
-            if ($_.Exception.Message -match "404") {
-                return "Unknown Vendor"
-            } else {
-                return "Lookup Failed"
-            }
-        }
-        
-    } catch {
-        Write-LogMessage -Message "MAC vendor lookup error for $MACAddress - $($_.Exception.Message)" -Level "DEBUG"
-        return "Unknown"
-    }
-}
-
-function Get-ValidatedInput {
-    param (
-        [string]$Prompt,
-        [scriptblock]$ValidationFunction,
-        [string]$ErrorMessage = "Invalid input. Please try again.",
-        [int]$MaxAttempts = 3,
-        [string]$DefaultValue = $null
-    )
-    
-    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        if ($DefaultValue) {
-            $userInput = (Read-Host "$Prompt (default: $DefaultValue)").Trim()
-            if ([string]::IsNullOrWhiteSpace($userInput)) { 
-                $userInput = $DefaultValue 
-            }
-        } else {
-            $userInput = (Read-Host $Prompt).Trim()
-        }
-        
-        if (& $ValidationFunction $userInput) {
-            return $userInput
-        } else {
-            Write-Host $ErrorMessage -ForegroundColor Red
-            if ($attempt -eq $MaxAttempts) {
-                throw "Maximum validation attempts exceeded for input: $Prompt"
-            }
-        }
-    }
-}
-
-# Function to calculate prefix length from subnet mask
-function Get-PrefixLength {
-    <#
-    .SYNOPSIS
-        Converts a subnet mask to CIDR prefix length.
-    
-    .PARAMETER SubnetInput
-        Subnet mask in dotted decimal (e.g., 255.255.255.0), CIDR (24), or /CIDR (/24) notation.
-    #>
-    [CmdletBinding()]
-    [OutputType([int])]
-    param (
-        [Parameter(Mandatory=$true)]
-        [ValidateNotNullOrEmpty()]
-        [string]$SubnetInput
-    )
-
-    if (-not (Test-ValidSubnetMask -SubnetInput $SubnetInput)) {
-        throw "Invalid subnet mask or prefix length: $SubnetInput"
-    }
-
-    if ($SubnetInput -match "^\d+(\.\d+){3}$") {
-        # It's a subnet mask like 255.255.255.0
-        $binarySubnetMask = [Convert]::ToString([IPAddress]::Parse($SubnetInput).Address, 2).PadLeft(32, '0')
-        return ($binarySubnetMask -split '').Where({ $_ -eq '1' }).Count
-    } elseif ($SubnetInput -match "^\d+$") {
-        # It's a prefix length like 24
-        return [int]$SubnetInput
-    } elseif ($SubnetInput -match "^/\d+$") {
-        # It's a prefix length like /24
-        return [int]($SubnetInput -replace "/")
-    } else {
-        throw "Invalid subnet format. Please enter a valid subnet mask (e.g., 255.255.255.0) or prefix length (e.g., 24 or /24)."
-    }
-}
-
-function ConvertTo-IPv4UInt32 {
-    param (
-        [Parameter(Mandatory=$true)]
-        [ValidateNotNullOrEmpty()]
-        [string]$IPAddress
-    )
-
-    $bytes = [System.Net.IPAddress]::Parse($IPAddress).GetAddressBytes()
-    return ([uint64]$bytes[0] * 16777216) + ([uint64]$bytes[1] * 65536) + ([uint64]$bytes[2] * 256) + [uint64]$bytes[3]
-}
-
-function ConvertFrom-IPv4UInt32 {
-    param (
-        [Parameter(Mandatory=$true)]
-        [uint64]$Address
-    )
-
-    $octet1 = [int]([math]::Floor($Address / 16777216) % 256)
-    $octet2 = [int]([math]::Floor($Address / 65536) % 256)
-    $octet3 = [int]([math]::Floor($Address / 256) % 256)
-    $octet4 = [int]($Address % 256)
-
-    return "$octet1.$octet2.$octet3.$octet4"
-}
-
-function Get-IPv4NetworkDetails {
-    param (
-        [Parameter(Mandatory=$true)]
-        [ValidateNotNullOrEmpty()]
-        [string]$IPAddress,
-
-        [Parameter(Mandatory=$true)]
-        [ValidateRange(0,32)]
-        [int]$PrefixLength
-    )
-
-    $ipValue = ConvertTo-IPv4UInt32 -IPAddress $IPAddress
-    $hostBits = 32 - $PrefixLength
-    $blockSize = [uint64][math]::Pow(2, $hostBits)
-    $networkValue = if ($PrefixLength -eq 0) { [uint64]0 } else { [uint64]([math]::Floor($ipValue / $blockSize) * $blockSize) }
-    $broadcastValue = if ($PrefixLength -eq 32) { $networkValue } else { $networkValue + $blockSize - 1 }
-
-    return @{
-        NetworkAddress = ConvertFrom-IPv4UInt32 -Address $networkValue
-        BroadcastAddress = ConvertFrom-IPv4UInt32 -Address $broadcastValue
-        NetworkValue = $networkValue
-        BroadcastValue = $broadcastValue
-        IPValue = $ipValue
-    }
-}
-
-# Function to suggest a default gateway based on IP address and subnet
-function Get-SuggestedGateway {
-    param (
-        [string]$IPAddress,
-        [int]$PrefixLength = 24  # Default to /24 if not specified
-    )
-
-    if (-not (Test-ValidIPAddress -IPAddress $IPAddress) -or $PrefixLength -lt 8 -or $PrefixLength -gt 32) {
-        throw "Invalid IPv4 address or prefix length for gateway suggestions."
-    }
-
-    $details = Get-IPv4NetworkDetails -IPAddress $IPAddress -PrefixLength $PrefixLength
-    if ($PrefixLength -eq 32) { return @() }
-    if ($PrefixLength -eq 31) {
-        $peer = if ($details.IPValue -eq $details.NetworkValue) {
-            $details.BroadcastValue
-        } else {
-            $details.NetworkValue
-        }
-        return @(ConvertFrom-IPv4UInt32 -Address $peer)
-    }
-
-    $candidates = @(($details.NetworkValue + 1), ($details.BroadcastValue - 1))
-    return @($candidates | Where-Object { $_ -ne $details.IPValue } |
-        Select-Object -Unique | ForEach-Object { ConvertFrom-IPv4UInt32 -Address $_ })
-}
-
-# Subnet Calculator Function
-# Inspired by various PowerShell subnet calculator implementations from the community
-# This function provides comprehensive subnet calculations for network planning
-function Invoke-SubnetCalculator {
-    [CmdletBinding()]
-    param (
-        [Parameter(Mandatory=$false)]
-        [string]$IPAddress,
-        
-        [Parameter(Mandatory=$false)]
-        [string]$SubnetMask,
-        
-        [Parameter(Mandatory=$false)]
-        [int]$CIDR
-    )
-    
-    Write-Host ""
-    Write-Host ("="*70) -ForegroundColor Cyan
-    Write-Host "Subnet Calculator" -ForegroundColor Cyan
-    Write-Host ("="*70) -ForegroundColor Cyan
-    Write-Host ""
-    
-    # Helper function to convert IP to binary
-    function ConvertTo-Binary {
-        param ([string]$IPAddress)
-        $octets = $IPAddress -split '\.'
-        $binary = ($octets | ForEach-Object {
-            [Convert]::ToString([int]$_, 2).PadLeft(8, '0')
-        }) -join ''
-        return $binary
-    }
-    
-    # Helper function to convert binary to IP
-    function ConvertFrom-Binary {
-        param ([string]$Binary)
-        $ip = @()
-        for ($i = 0; $i -lt 32; $i += 8) {
-            $ip += [Convert]::ToInt32($Binary.Substring($i, 8), 2)
-        }
-        return $ip -join '.'
-    }
-    
-    # Helper function to convert CIDR to subnet mask
-    function ConvertTo-SubnetMask {
-        param ([int]$CIDR)
-        if ($CIDR -lt 0 -or $CIDR -gt 32) {
-            throw "CIDR must be between 0 and 32"
-        }
-        $binary = ('1' * $CIDR).PadRight(32, '0')
-        return ConvertFrom-Binary -Binary $binary
-    }
-    
-    # Helper function to convert subnet mask to CIDR
-    function ConvertTo-CIDR {
-        param ([string]$SubnetMask)
-        $binary = ConvertTo-Binary -IPAddress $SubnetMask
-        return ($binary -replace '0', '').Length
-    }
-    
-    # Interactive mode if parameters not provided
-    if (-not $IPAddress) {
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-            $IPAddress = (Read-Host "Enter IP Address (blank to cancel, e.g., 192.168.1.10)").Trim()
-            if ([string]::IsNullOrWhiteSpace($IPAddress)) {
-                Write-Host "Subnet calculation cancelled." -ForegroundColor Yellow
-                return
-            }
-
-            if (Test-ValidIPAddress -IPAddress $IPAddress) {
-                break
-            }
-
-            Write-Host "Invalid IP address. Please enter a valid IPv4 address." -ForegroundColor Red
-            if ($attempt -eq 3) {
-                Write-Host "Maximum attempts reached. Returning to main menu." -ForegroundColor Yellow
-                return
-            }
-        }
-    } elseif (-not (Test-ValidIPAddress -IPAddress $IPAddress)) {
-        Write-Host "Invalid IP address. Please enter a valid IPv4 address." -ForegroundColor Red
-        return
-    }
-
-    if ($CIDR -ne 0) {
-        if ($CIDR -lt 8 -or $CIDR -gt 32) {
-            Write-Host "Invalid CIDR value. CIDR must be between 8 and 32." -ForegroundColor Red
-            return
-        }
-    }
-    
-    if (-not $SubnetMask -and -not $CIDR) {
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-            $maskInput = (Read-Host "Enter Subnet Mask or CIDR (blank to cancel, e.g., 255.255.255.0 or 24 or /24)").Trim()
-            if ([string]::IsNullOrWhiteSpace($maskInput)) {
-                Write-Host "Subnet calculation cancelled." -ForegroundColor Yellow
-                return
-            }
-
-            # Parse and validate input
-            if ($maskInput -match "^/?([8-9]|[12][0-9]|3[0-2])$") {
-                # CIDR notation with or without /
-                $CIDR = [int]($maskInput -replace "/", "")
-                break
-            } elseif ($maskInput -match "^\d+\.\d+\.\d+\.\d+$") {
-                # Dotted decimal subnet mask
-                if (Test-ValidSubnetMask -SubnetInput $maskInput) {
-                    $SubnetMask = $maskInput
-                    break
-                } else {
-                    Write-Host "Invalid subnet mask. Please enter a valid subnet mask (e.g., 255.255.255.0)." -ForegroundColor Red
-                }
-            } else {
-                Write-Host "Invalid format. Please enter a subnet mask (255.255.255.0) or CIDR notation (24 or /24)." -ForegroundColor Red
-            }
-
-            if ($attempt -eq 3) {
-                Write-Host "Maximum attempts reached. Returning to main menu." -ForegroundColor Yellow
-                return
-            }
-        }
-    }
-    
-    # Validate CIDR if provided
-    if ($CIDR) {
-        if ($CIDR -lt 8 -or $CIDR -gt 32) {
-            Write-Host "Invalid CIDR value. CIDR must be between 8 and 32." -ForegroundColor Red
-            return
-        }
-    }
-    
-    # Convert between CIDR and subnet mask if needed
-    if ($CIDR -and -not $SubnetMask) {
-        try {
-            if ($CIDR -lt 8 -or $CIDR -gt 32) {
-                Write-Host "Invalid CIDR value. CIDR must be between 8 and 32." -ForegroundColor Red
-                return
-            }
-            $SubnetMask = ConvertTo-SubnetMask -CIDR $CIDR
-        } catch {
-            Write-Host "Error converting CIDR to subnet mask: $_" -ForegroundColor Red
-            return
-        }
-    } elseif ($SubnetMask -and -not $CIDR) {
-        try {
-            if (-not (Test-ValidSubnetMask -SubnetInput $SubnetMask)) {
-                Write-Host "Invalid subnet mask format. Please enter a valid subnet mask." -ForegroundColor Red
-                return
-            }
-            $CIDR = ConvertTo-CIDR -SubnetMask $SubnetMask
-        } catch {
-            Write-Host "Error converting subnet mask to CIDR: $_" -ForegroundColor Red
-            return
-        }
-    }
-    
-    # Calculate network information
-    try {
-        $ipBinary = ConvertTo-Binary -IPAddress $IPAddress
-        $maskBinary = ConvertTo-Binary -IPAddress $SubnetMask
-        
-        # Calculate network address (IP AND Mask)
-        $networkBinary = ""
-        for ($i = 0; $i -lt 32; $i++) {
-            if ($ipBinary[$i] -eq '1' -and $maskBinary[$i] -eq '1') {
-                $networkBinary += '1'
-            } else {
-                $networkBinary += '0'
-            }
-        }
-        $networkAddress = ConvertFrom-Binary -Binary $networkBinary
-        
-        # Calculate broadcast address (Network OR NOT Mask)
-        $broadcastBinary = ""
-        for ($i = 0; $i -lt 32; $i++) {
-            if ($maskBinary[$i] -eq '0') {
-                $broadcastBinary += '1'
-            } else {
-                $broadcastBinary += $networkBinary[$i]
-            }
-        }
-        $broadcastAddress = ConvertFrom-Binary -Binary $broadcastBinary
-        
-        # Calculate wildcard mask (bitwise NOT of subnet mask)
-        $wildcardBinary = $maskBinary -replace '1', 'X' -replace '0', '1' -replace 'X', '0'
-        $wildcardMask = ConvertFrom-Binary -Binary $wildcardBinary
-        
-        # Calculate total hosts
-        $hostBits = 32 - $CIDR
-        $totalHosts = [Math]::Pow(2, $hostBits)
-        $usableHosts = if ($CIDR -eq 32) { 1 } elseif ($CIDR -eq 31) { 2 } else { $totalHosts - 2 }
-
-        # Calculate first and last usable IP
-        if ($CIDR -eq 32) {
-            $firstUsableIP = $IPAddress
-            $lastUsableIP = $IPAddress
-        } elseif ($CIDR -eq 31) {
-            $firstUsableIP = $networkAddress
-            $lastUsableIP = $broadcastAddress
-        } else {
-            $firstIPOctets = $networkAddress -split '\.'
-            $firstIPOctets[3] = [string]([int]$firstIPOctets[3] + 1)
-            $firstUsableIP = $firstIPOctets -join '.'
-
-            $lastIPOctets = $broadcastAddress -split '\.'
-            $lastIPOctets[3] = [string]([int]$lastIPOctets[3] - 1)
-            $lastUsableIP = $lastIPOctets -join '.'
-        }
-        
-        # Determine network class
-        $firstOctet = [int]($IPAddress -split '\.')[0]
-        $networkClass = if ($firstOctet -ge 1 -and $firstOctet -le 126) { "A" }
-                       elseif ($firstOctet -ge 128 -and $firstOctet -le 191) { "B" }
-                       elseif ($firstOctet -ge 192 -and $firstOctet -le 223) { "C" }
-                       elseif ($firstOctet -ge 224 -and $firstOctet -le 239) { "D (Multicast)" }
-                       elseif ($firstOctet -ge 240 -and $firstOctet -le 255) { "E (Reserved)" }
-                       else { "Invalid" }
-        
-        # Check if private IP
-        $isPrivate = ($IPAddress -match '^10\.') -or 
-                     ($IPAddress -match '^172\.(1[6-9]|2[0-9]|3[0-1])\.') -or 
-                     ($IPAddress -match '^192\.168\.')
-        
-        # Display results
-        Write-Host "Network Information:" -ForegroundColor Green
-        Write-Host ("-"*70) -ForegroundColor Gray
-        Write-Host ("IP Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$IPAddress" -ForegroundColor White
-        Write-Host ("Subnet Mask:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$SubnetMask" -ForegroundColor White
-        Write-Host ("CIDR Notation:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "/$CIDR" -ForegroundColor White
-        Write-Host ("Wildcard Mask:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$wildcardMask" -ForegroundColor White
-        Write-Host ""
-        
-        Write-Host ("Network Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$networkAddress" -ForegroundColor Cyan
-        Write-Host ("Broadcast Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$broadcastAddress" -ForegroundColor Cyan
-        Write-Host ("First Usable IP:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$firstUsableIP" -ForegroundColor White
-        Write-Host ("Last Usable IP:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$lastUsableIP" -ForegroundColor White
-        Write-Host ""
-        
-        Write-Host ("Total Hosts:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$totalHosts" -ForegroundColor White
-        Write-Host ("Usable Hosts:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$usableHosts" -ForegroundColor White
-        Write-Host ""
-        
-        Write-Host ("Network Class:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$networkClass" -ForegroundColor White
-        Write-Host ("IP Type:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        if ($isPrivate) {
-            Write-Host "Private" -ForegroundColor Green
-        } else {
-            Write-Host "Public" -ForegroundColor Cyan
-        }
-        Write-Host ""
-        
-        # Binary representation section
-        Write-Host "Binary Representation:" -ForegroundColor Green
-        Write-Host ("-"*70) -ForegroundColor Gray
-        Write-Host ("IP Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$($ipBinary.Substring(0,8)).$($ipBinary.Substring(8,8)).$($ipBinary.Substring(16,8)).$($ipBinary.Substring(24,8))" -ForegroundColor Gray
-        Write-Host ("Subnet Mask:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$($maskBinary.Substring(0,8)).$($maskBinary.Substring(8,8)).$($maskBinary.Substring(16,8)).$($maskBinary.Substring(24,8))" -ForegroundColor Gray
-        Write-Host ("Network Address:".PadRight(25)) -NoNewline -ForegroundColor Yellow
-        Write-Host "$($networkBinary.Substring(0,8)).$($networkBinary.Substring(8,8)).$($networkBinary.Substring(16,8)).$($networkBinary.Substring(24,8))" -ForegroundColor Gray
-        Write-Host ""
-        
-        # Subnetting guide
-        if ($CIDR -lt 30) {
-            Write-Host "Quick Subnetting Reference:" -ForegroundColor Green
-            Write-Host ("-"*70) -ForegroundColor Gray
-            Write-Host "To create smaller subnets, increase CIDR (fewer hosts per subnet)" -ForegroundColor White
-            Write-Host "Examples for this network:" -ForegroundColor Yellow
-            
-            $suggestions = @(
-                @{ CIDR = $CIDR + 1; Desc = "Split into 2 subnets" },
-                @{ CIDR = $CIDR + 2; Desc = "Split into 4 subnets" },
-                @{ CIDR = $CIDR + 3; Desc = "Split into 8 subnets" }
-            )
-            
-            foreach ($suggestion in $suggestions) {
-                if ($suggestion.CIDR -le 30) {
-                    $newHosts = [Math]::Pow(2, (32 - $suggestion.CIDR)) - 2
-                    Write-Host "  /$($suggestion.CIDR) - $($suggestion.Desc) with $newHosts usable hosts each" -ForegroundColor White
-                }
-            }
-        }
-        
-        Write-Host ""
-        Write-Host ("="*70) -ForegroundColor Cyan
-        
-        Write-LogMessage -Message "Subnet calculation performed: $IPAddress/$CIDR" -Level "INFO"
-        
-    } catch {
-        Write-Host "Error during subnet calculation: $_" -ForegroundColor Red
-        Write-LogMessage -Message "Error during subnet calculation: $_" -Level "ERROR"
-    }
-}
-
-$configPath = $script:ConfigPath
-$interfacePath = $script:InterfacePath
-$profilesPath = $script:ProfilesPath
 #endregion
+
+#region Saved interface, IP profiles and settings input
 
 # Function to save selected interface
 function Save-SelectedInterface {
@@ -3153,6 +2879,9 @@ function Read-IPConfigurationSettings {
         return $null
     }
 }
+#endregion
+
+#region Static IP and DHCP configuration
 
 # Function to set static IP
 function Set-StaticIP {
@@ -3807,6 +3536,289 @@ function Set-DHCP {
     }
     return $false
 }
+#endregion
+
+#region Diagnostics
+
+function Test-DNSConnectivity {
+    <#
+    .SYNOPSIS
+        Tests if a DNS server is reachable and can resolve names.
+    
+    .PARAMETER DNSServer
+        The DNS server IP address to test.
+    
+    .PARAMETER TestDomains
+        Domains to try for resolution tests.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$DNSServer,
+        
+        [string[]]$TestDomains = @("dns.msftncsi.com", "www.msftconnecttest.com", "one.one.one.one"),
+
+        [ValidateRange(1,3)]
+        [int]$Attempts = 2
+    )
+
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        foreach ($domain in $TestDomains) {
+            try {
+                $result = Resolve-DnsName -Name $domain -Server $DNSServer -Type A -QuickTimeout -ErrorAction Stop
+                if ($result) { return $true }
+            } catch {
+                Write-LogMessage -Message "DNS connectivity test failed for $DNSServer resolving ${domain} (attempt $attempt/$Attempts): $($_.Exception.Message)" -Level "DEBUG"
+            }
+        }
+
+        if ($attempt -lt $Attempts) {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+
+    return $false
+}
+
+function Test-SystemDNSResolution {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [string[]]$TestDomains = @("dns.msftncsi.com", "www.msftconnecttest.com", "one.one.one.one")
+    )
+
+    foreach ($domain in $TestDomains) {
+        try {
+            $result = Resolve-DnsName -Name $domain -Type A -QuickTimeout -ErrorAction Stop
+            if ($result) { return $true }
+        } catch {
+            Write-LogMessage -Message "System DNS resolution test failed for ${domain}: $($_.Exception.Message)" -Level "DEBUG"
+        }
+    }
+
+    return $false
+}
+
+function Test-MTUSize {
+    <#
+    .SYNOPSIS
+        Detects optimal MTU size for a network connection.
+    
+    .PARAMETER Target
+        Target host to test against (default: 8.8.8.8).
+    
+    .PARAMETER InterfaceAlias
+        Network interface to test (optional).
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param (
+        [string]$Target = "8.8.8.8",
+        [string]$InterfaceAlias = $null
+    )
+    
+    $maxMTU = 1500
+    $minMTU = 576
+    
+    Write-LogMessage -Message "Testing MTU size to $Target" -Level "DEBUG"
+    
+    $sourceAddress = $null
+    if ($InterfaceAlias) {
+        try {
+            $sourceAddress = (Get-NetIPAddress -InterfaceAlias $InterfaceAlias -AddressFamily IPv4 -ErrorAction Stop |
+                Where-Object { $_.IPAddress -notlike "169.254.*" } |
+                Select-Object -First 1).IPAddress
+        } catch {
+            Write-LogMessage -Message "Could not determine source address for MTU test on ${InterfaceAlias}: $($_.Exception.Message)" -Level "DEBUG"
+        }
+    }
+
+    # Windows PowerShell 5.1 Test-Connection does not support -DontFragment/-TargetName.
+    # Use ping.exe so MTU detection remains compatible with the built-in Windows PowerShell.
+    for ($mtu = $maxMTU; $mtu -ge $minMTU; $mtu -= 8) {
+        try {
+            $payloadSize = $mtu - 28  # Account for IPv4 + ICMP headers
+            $pingArgs = @("-n", "1", "-f", "-l", $payloadSize)
+
+            if ($sourceAddress) {
+                $pingArgs += @("-S", $sourceAddress)
+            }
+
+            $pingArgs += $Target
+            $null = & ping.exe @pingArgs 2>&1
+
+            if ($LASTEXITCODE -eq 0) {
+                Write-LogMessage -Message "Optimal MTU detected: $mtu bytes" -Level "INFO"
+                return $mtu
+            }
+        } catch {
+            continue
+        }
+    }
+    
+    Write-LogMessage -Message "Using minimum MTU: $minMTU bytes" -Level "WARN"
+    return $minMTU
+}
+
+function Get-NetworkProfile {
+    <#
+    .SYNOPSIS
+        Gets the network profile/category for an interface.
+    
+    .PARAMETER InterfaceAlias
+        The network interface name.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$InterfaceAlias
+    )
+    
+    try {
+        $adapter = Get-NetAdapter -Name $InterfaceAlias -ErrorAction Stop
+        $netProfile = Get-NetConnectionProfile -InterfaceIndex $adapter.ifIndex -ErrorAction Stop
+        return $netProfile.NetworkCategory
+    } catch {
+        Write-LogMessage -Message "Failed to get network profile for $InterfaceAlias - $($_.Exception.Message)" -Level "DEBUG"
+        return "Unknown"
+    }
+}
+
+function Get-NetworkPerformance {
+    <#
+    .SYNOPSIS
+        Gets network performance statistics for an interface.
+    
+    .PARAMETER InterfaceName
+        The network interface name.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$InterfaceName
+    )
+    
+    try {
+        $adapter = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceName)) -ErrorAction Stop
+        $stats = Get-NetAdapterStatistics -Name $InterfaceName -ErrorAction Stop
+        
+        return @{
+            BytesSent = $stats.SentBytes
+            BytesReceived = $stats.ReceivedBytes
+            PacketsSent = $stats.SentUnicastPackets
+            PacketsReceived = $stats.ReceivedUnicastPackets
+            Errors = $stats.OutboundErrors + $stats.InboundErrors
+            Discards = $stats.OutboundDiscardedPackets + $stats.InboundDiscardedPackets
+            LinkSpeed = $adapter.LinkSpeed
+            Timestamp = Get-Date
+        }
+    } catch {
+        Write-LogMessage -Message "Failed to get network performance for $InterfaceName - $($_.Exception.Message)" -Level "DEBUG"
+        return $null
+    }
+}
+
+function Get-MACVendor {
+    <#
+    .SYNOPSIS
+        Looks up the manufacturer/vendor of a network device by MAC address.
+    
+    .PARAMETER MACAddress
+        The MAC address to lookup (any format: XX:XX:XX:XX:XX:XX, XX-XX-XX-XX-XX-XX, or XXXXXXXXXXXX).
+    
+    .PARAMETER UseCache
+        Use cached results to avoid repeated API calls (default: true).
+    
+    .EXAMPLE
+        Get-MACVendor -MACAddress "00:1A:2B:3C:4D:5E"
+        Returns vendor information for the specified MAC address.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory=$true)]
+        [string]$MACAddress,
+        
+        [Parameter(Mandatory=$false)]
+        [bool]$UseCache = $true
+    )
+    
+    # Initialize cache at script level if not exists
+    if (-not $script:MACVendorCache) {
+        $script:MACVendorCache = @{}
+    }
+    
+    try {
+        # Validate and normalize MAC address
+        if ([string]::IsNullOrWhiteSpace($MACAddress)) {
+            Write-LogMessage -Message "Empty MAC address provided" -Level "DEBUG"
+            return "Invalid MAC"
+        }
+        
+        # Normalize MAC address (remove separators, uppercase)
+        $normalizedMAC = ($MACAddress -replace '[:\-\.\s]', '').ToUpper()
+        
+        # Validate length (should be 12 hex characters)
+        if ($normalizedMAC.Length -ne 12) {
+            Write-LogMessage -Message "Invalid MAC address length: $MACAddress (expected 12 hex digits)" -Level "DEBUG"
+            return "Invalid MAC"
+        }
+        
+        # Validate hex characters only
+        if ($normalizedMAC -notmatch '^[0-9A-F]{12}$') {
+            Write-LogMessage -Message "Invalid MAC address format: $MACAddress (must contain only hex digits)" -Level "DEBUG"
+            return "Invalid MAC"
+        }
+        
+        # Extract OUI (first 6 characters)
+        $oui = $normalizedMAC.Substring(0, 6)
+        
+        # Check cache first
+        if ($UseCache -and $script:MACVendorCache.ContainsKey($oui)) {
+            return $script:MACVendorCache[$oui]
+        }
+        
+        # Query API with timeout
+        $apiUrl = "https://api.macvendors.com/$oui"
+        $vendor = $null
+        
+        try {
+            # Create web request with timeout
+            $request = [System.Net.WebRequest]::Create($apiUrl)
+            $request.Timeout = 2000  # 2 second timeout
+            $response = $request.GetResponse()
+            $stream = $response.GetResponseStream()
+            $reader = New-Object System.IO.StreamReader($stream)
+            $vendor = $reader.ReadToEnd()
+            $reader.Close()
+            $response.Close()
+            
+            # Cache the result
+            if ($vendor -and $vendor -notmatch "error|not found") {
+                $script:MACVendorCache[$oui] = $vendor
+                Write-LogMessage -Message "MAC vendor lookup: $oui -> $vendor" -Level "DEBUG"
+                return $vendor
+            } else {
+                # Don't cache - might be a temporary API issue
+                return "Unknown Vendor"
+            }
+        } catch {
+            # API failed or timeout - don't cache failures so we can retry when online
+            if ($_.Exception.Message -match "404") {
+                return "Unknown Vendor"
+            } else {
+                return "Lookup Failed"
+            }
+        }
+        
+    } catch {
+        Write-LogMessage -Message "MAC vendor lookup error for $MACAddress - $($_.Exception.Message)" -Level "DEBUG"
+        return "Unknown"
+    }
+}
 
 # Function to test network connectivity using a specific interface (optimized)
 function Test-NetworkConnectivity {
@@ -4418,6 +4430,9 @@ function Invoke-MACVendorLookup {
     Write-Host "  Returning to main menu" -ForegroundColor Yellow
     Write-LogMessage -Message "MAC vendor lookup failed: max attempts exceeded" -Level "WARN"
 }
+#endregion
+
+#region Interface information and selection
 
 # Function to show IP configuration
 function Show-IPInfo {
@@ -4703,65 +4718,6 @@ function Select-NetworkInterface {
     }
 }
 
-
-#region Main Logic
-$interfaceName = Get-SavedInterface
-if ($interfaceName) {
-    $host.UI.RawUI.WindowTitle = "Network Configuration - $interfaceName"
-    
-    # Show what's actually happening during initialization
-    Write-Host "Initializing Network Configuration..." -ForegroundColor Cyan
-    
-    # Step 1: Verify saved interface
-    Write-Host -NoNewline "  [...] Verifying saved interface '$interfaceName'" -ForegroundColor Gray
-    Start-Sleep -Milliseconds 150
-    try {
-        $null = Get-NetAdapter -Name $interfaceName -ErrorAction Stop
-        Write-Host "`r  [OK] Verifying saved interface '$interfaceName'                    " -ForegroundColor Green
-        Write-LogMessage -Message "Interface '$interfaceName' verified successfully" -Level "INFO"
-        
-        # Step 2: Check interface status
-        Write-Host -NoNewline "  [...] Checking interface status" -ForegroundColor Gray
-        Start-Sleep -Milliseconds 150
-        $adapterStatus = (Get-NetAdapter -Name $interfaceName).Status
-        Write-Host "`r  [OK] Checking interface status ($adapterStatus)                    " -ForegroundColor Green
-        
-        # Step 3: Load IP configuration
-        Write-Host -NoNewline "  [...] Loading IP configuration" -ForegroundColor Gray
-        Start-Sleep -Milliseconds 150
-        $null = Get-NetIPAddress -InterfaceAlias $interfaceName -AddressFamily IPv4 -ErrorAction SilentlyContinue
-        Write-Host "`r  [OK] Loading IP configuration                    " -ForegroundColor Green
-        
-    } catch {
-        Write-Host "`r  [FAIL] Verifying saved interface '$interfaceName'                    " -ForegroundColor Red
-        Write-Host "         Previously selected interface no longer exists." -ForegroundColor Yellow
-        Write-Host "         Please select a new interface using option 6." -ForegroundColor Yellow
-        Write-LogMessage -Message "Previously selected interface '$interfaceName' no longer exists: $_" -Level "ERROR"
-        $interfaceName = $null
-    }
-} else {
-    # Show what's actually happening during first-time setup
-    Write-Host "Initializing Network Configuration..." -ForegroundColor Cyan
-    
-    Write-Host -NoNewline "  [...] Detecting network adapters" -ForegroundColor Gray
-    Start-Sleep -Milliseconds 150
-    $adapters = Get-NetAdapter | Where-Object { $_.Status -ne 'Disabled' }
-    Write-Host "`r  [OK] Detecting network adapters (Found: $($adapters.Count))                    " -ForegroundColor Green
-    
-    Write-Host -NoNewline "  [...] Loading configuration environment" -ForegroundColor Gray
-    Start-Sleep -Milliseconds 150
-    Write-Host "`r  [OK] Loading configuration environment                    " -ForegroundColor Green
-    
-    Write-Host ""
-    Write-Host "No interface configured. Select one using option 6 to get started." -ForegroundColor Yellow
-    Write-LogMessage -Message "First time setup detected - no interface configured" -Level "INFO"
-}
-
-if (-not $interfaceName) {
-    $host.UI.RawUI.WindowTitle = "Network Configuration - No Interface"
-}
-#endregion
-
 # Function to get current interface status (lazy-loaded for performance)
 function Get-InterfaceStatus {
     param ([string]$InterfaceName)
@@ -4796,6 +4752,9 @@ function Get-InterfaceStatus {
         return "Status: Unknown"
     }
 }
+#endregion
+
+#region Live interface monitor
 
 # Live Interface Monitoring
 function Start-LiveInterfaceMonitor {
@@ -5429,6 +5388,9 @@ function Start-LiveInterfaceMonitor {
         Read-Host "`nPress Enter to return to main menu"
     }
 }
+#endregion
+
+#region Main menu
 
 function Write-MenuOption {
     param (
@@ -5550,7 +5512,76 @@ function Show-MainMenu {
     Write-Host ""
     Write-Host "  Choice (Esc refresh): " -NoNewline -ForegroundColor Cyan
 }
+#endregion
 
+#region Entry point
+
+# Everything above only defines functions; startup runs from here.
+
+# Check GDPR consent on script start
+Get-GDPRConsent
+
+Invoke-StartupHousekeeping
+Write-LogMessage -Message "Script initialized." -Level "INFO"
+
+# Load and verify the saved adapter
+$interfaceName = Get-SavedInterface
+if ($interfaceName) {
+    $host.UI.RawUI.WindowTitle = "Network Configuration - $interfaceName"
+    
+    # Show what's actually happening during initialization
+    Write-Host "Initializing Network Configuration..." -ForegroundColor Cyan
+    
+    # Step 1: Verify saved interface
+    Write-Host -NoNewline "  [...] Verifying saved interface '$interfaceName'" -ForegroundColor Gray
+    Start-Sleep -Milliseconds 150
+    try {
+        $null = Get-NetAdapter -Name $interfaceName -ErrorAction Stop
+        Write-Host "`r  [OK] Verifying saved interface '$interfaceName'                    " -ForegroundColor Green
+        Write-LogMessage -Message "Interface '$interfaceName' verified successfully" -Level "INFO"
+        
+        # Step 2: Check interface status
+        Write-Host -NoNewline "  [...] Checking interface status" -ForegroundColor Gray
+        Start-Sleep -Milliseconds 150
+        $adapterStatus = (Get-NetAdapter -Name $interfaceName).Status
+        Write-Host "`r  [OK] Checking interface status ($adapterStatus)                    " -ForegroundColor Green
+        
+        # Step 3: Load IP configuration
+        Write-Host -NoNewline "  [...] Loading IP configuration" -ForegroundColor Gray
+        Start-Sleep -Milliseconds 150
+        $null = Get-NetIPAddress -InterfaceAlias $interfaceName -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        Write-Host "`r  [OK] Loading IP configuration                    " -ForegroundColor Green
+        
+    } catch {
+        Write-Host "`r  [FAIL] Verifying saved interface '$interfaceName'                    " -ForegroundColor Red
+        Write-Host "         Previously selected interface no longer exists." -ForegroundColor Yellow
+        Write-Host "         Please select a new interface using option 6." -ForegroundColor Yellow
+        Write-LogMessage -Message "Previously selected interface '$interfaceName' no longer exists: $_" -Level "ERROR"
+        $interfaceName = $null
+    }
+} else {
+    # Show what's actually happening during first-time setup
+    Write-Host "Initializing Network Configuration..." -ForegroundColor Cyan
+    
+    Write-Host -NoNewline "  [...] Detecting network adapters" -ForegroundColor Gray
+    Start-Sleep -Milliseconds 150
+    $adapters = Get-NetAdapter | Where-Object { $_.Status -ne 'Disabled' }
+    Write-Host "`r  [OK] Detecting network adapters (Found: $($adapters.Count))                    " -ForegroundColor Green
+    
+    Write-Host -NoNewline "  [...] Loading configuration environment" -ForegroundColor Gray
+    Start-Sleep -Milliseconds 150
+    Write-Host "`r  [OK] Loading configuration environment                    " -ForegroundColor Green
+    
+    Write-Host ""
+    Write-Host "No interface configured. Select one using option 6 to get started." -ForegroundColor Yellow
+    Write-LogMessage -Message "First time setup detected - no interface configured" -Level "INFO"
+}
+
+if (-not $interfaceName) {
+    $host.UI.RawUI.WindowTitle = "Network Configuration - No Interface"
+}
+
+# Main menu loop
 while ($true) {
     Clear-Host
 
@@ -5878,3 +5909,4 @@ while ($true) {
         }
     }
 }
+#endregion

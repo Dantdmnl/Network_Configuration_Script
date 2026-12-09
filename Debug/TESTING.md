@@ -24,6 +24,8 @@ Run from the repository root:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Debug\test_regression.ps1
 ```
 
+`.\scripts\check.ps1` runs this suite together with the build and version checks, like CI. The tests read the built `Network_Configuration.ps1`, so run `.\scripts\build.ps1` after changing `src/`.
+
 The runner uses Windows PowerShell 5.1, Pester 3.4 or 4.x, and PSScriptAnalyzer. CI installs pinned Pester 4.10.1 and PSScriptAnalyzer 1.25.0. Each suite runs in a separate process, with a five-minute timeout and a nonzero exit status on failure. Missing dependencies, missing suites, empty Pester suites, skipped or pending tests, crashes, and timeouts fail the run. The runner continues collecting results after individual failures.
 
 ## Coverage
