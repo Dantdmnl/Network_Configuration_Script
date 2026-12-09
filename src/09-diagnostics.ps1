@@ -60,27 +60,54 @@ function Test-SystemDNSResolution {
     return $false
 }
 
+function Invoke-DontFragmentPing {
+    <#
+    .SYNOPSIS
+        Sends one IPv4 ping with the Don't Fragment flag; returns $true only for an echo reply.
+    .DESCRIPTION
+        Windows PowerShell 5.1 Test-Connection has no Don't Fragment option, so this uses ping.exe.
+        Its text is translated, but every echo reply line contains 'TTL='; errors such as
+        "needs to be fragmented" or "unreachable" do not.
+    #>
+    param (
+        [Parameter(Mandatory=$true)][string]$Target,
+        [Parameter(Mandatory=$true)][int]$PayloadSize,
+        [string]$SourceAddress = $null,
+        [int]$TimeoutMs = 1000
+    )
+
+    $pingArgs = @('-n', '1', '-f', '-w', $TimeoutMs, '-l', $PayloadSize)
+    if ($SourceAddress) { $pingArgs += @('-S', $SourceAddress) }
+    $output = & ping.exe @($pingArgs + $Target) 2>&1
+    return ($LASTEXITCODE -eq 0 -and (($output | Out-String) -match 'TTL='))
+}
+
 function Test-MTUSize {
     <#
     .SYNOPSIS
-        Detects optimal MTU size for a network connection.
-    
+        Detects the largest IPv4 MTU that reaches a target without fragmentation.
+
+    .DESCRIPTION
+        Binary search between 576 and 1500 bytes with Don't Fragment pings: at most about
+        twelve pings of up to one second each. Returns $null when even the smallest packet
+        gets no reply, because then the path MTU cannot be measured.
+
     .PARAMETER Target
         Target host to test against (default: 8.8.8.8).
-    
+
     .PARAMETER InterfaceAlias
         Network interface to test (optional).
     #>
     [CmdletBinding()]
-    [OutputType([int])]
     param (
         [string]$Target = "8.8.8.8",
         [string]$InterfaceAlias = $null
     )
-    
+
     $maxMTU = 1500
     $minMTU = 576
-    
+    $headerBytes = 28  # IPv4 + ICMP headers
+
     Write-LogMessage -Message "Testing MTU size to $Target" -Level "DEBUG"
     
     $sourceAddress = $null
@@ -94,31 +121,35 @@ function Test-MTUSize {
         }
     }
 
-    # Windows PowerShell 5.1 Test-Connection does not support -DontFragment/-TargetName.
-    # Use ping.exe so MTU detection remains compatible with the built-in Windows PowerShell.
-    for ($mtu = $maxMTU; $mtu -ge $minMTU; $mtu -= 8) {
+    $passes = {
+        param ([int]$Mtu)
         try {
-            $payloadSize = $mtu - 28  # Account for IPv4 + ICMP headers
-            $pingArgs = @("-n", "1", "-f", "-l", $payloadSize)
-
-            if ($sourceAddress) {
-                $pingArgs += @("-S", $sourceAddress)
-            }
-
-            $pingArgs += $Target
-            $null = & ping.exe @pingArgs 2>&1
-
-            if ($LASTEXITCODE -eq 0) {
-                Write-LogMessage -Message "Optimal MTU detected: $mtu bytes" -Level "INFO"
-                return $mtu
-            }
+            return (Invoke-DontFragmentPing -Target $Target -PayloadSize ($Mtu - $headerBytes) -SourceAddress $sourceAddress)
         } catch {
-            continue
+            Write-LogMessage -Message "MTU probe of $Mtu bytes failed: $($_.Exception.Message)" -Level "DEBUG"
+            return $false
         }
     }
-    
-    Write-LogMessage -Message "Using minimum MTU: $minMTU bytes" -Level "WARN"
-    return $minMTU
+
+    if (& $passes $maxMTU) {
+        Write-LogMessage -Message "Optimal MTU detected: $maxMTU bytes" -Level "INFO"
+        return $maxMTU
+    }
+    if (-not (& $passes $minMTU)) {
+        Write-LogMessage -Message "MTU could not be measured: no reply to a $minMTU-byte unfragmented ping to $Target" -Level "WARN"
+        return $null
+    }
+
+    # Invariant: $low passes, $high does not.
+    $low = $minMTU
+    $high = $maxMTU
+    while ($high - $low -gt 1) {
+        $middle = [int][math]::Floor(($low + $high) / 2)
+        if (& $passes $middle) { $low = $middle } else { $high = $middle }
+    }
+
+    Write-LogMessage -Message "Optimal MTU detected: $low bytes" -Level "INFO"
+    return $low
 }
 
 function Get-NetworkProfile {
@@ -520,8 +551,12 @@ function Test-NetworkConnectivity {
         Write-Host "MTU Detection: " -NoNewline
         try {
             $mtu = Test-MTUSize -Target $testResults.Gateway.IP -InterfaceAlias $InterfaceName
-            Write-Host "$mtu bytes" -ForegroundColor Green
-            Write-LogMessage -Message "Optimal MTU for ${InterfaceName}: $mtu bytes" -Level "INFO"
+            if ($mtu) {
+                Write-Host "$mtu bytes" -ForegroundColor Green
+                Write-LogMessage -Message "Optimal MTU for ${InterfaceName}: $mtu bytes" -Level "INFO"
+            } else {
+                Write-Host "Unable to detect (the gateway does not answer unfragmented pings)" -ForegroundColor Gray
+            }
         } catch {
             Write-Host "Unable to detect" -ForegroundColor Gray
         }

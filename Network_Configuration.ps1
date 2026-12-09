@@ -168,6 +168,24 @@ function Read-YesNo {
     }
 }
 
+function Confirm-NetworkChange {
+    <#
+    .SYNOPSIS
+        Asks before an action that replaces the adapter's IPv4 settings; the default is No.
+    #>
+    param (
+        [Parameter(Mandatory=$true)][string]$InterfaceName,
+        [Parameter(Mandatory=$true)][string]$Action
+    )
+
+    Write-Host ""
+    Write-Host "  $Action on '$InterfaceName' replaces its current IPv4 address, gateway and DNS settings." -ForegroundColor Yellow
+    if ($env:SESSIONNAME -like 'RDP-*') {
+        Write-Host "  [WARN] This is a Remote Desktop session. If it runs over this adapter, you may be disconnected." -ForegroundColor Yellow
+    }
+    return (Read-YesNo -Prompt "  Continue?" -Default $false)
+}
+
 function Get-ValidatedInput {
     param (
         [string]$Prompt,
@@ -3410,14 +3428,18 @@ function Set-DHCP {
         The name of the network interface to configure.
     
     .PARAMETER MaxRetries
-        Maximum number of retry attempts (default: 3).
-    
+        Maximum number of attempts (default: 2).
+
     .PARAMETER RetryDelaySeconds
         Delay in seconds between retry attempts (default: 2).
-    
+
+    .PARAMETER LeaseTimeoutSeconds
+        How long each attempt waits for a usable lease (default: 30). Switch ports running
+        spanning tree without PortFast often need about 30 seconds before DHCP traffic passes.
+
     .EXAMPLE
         Set-DHCP -InterfaceName "Ethernet0"
-    
+
     .NOTES
         Requires administrative privileges.
     #>
@@ -3426,12 +3448,15 @@ function Set-DHCP {
         [Parameter(Mandatory=$true)]
         [ValidateNotNullOrEmpty()]
         [string]$InterfaceName,
-        
+
         [ValidateRange(1,10)]
-        [int]$MaxRetries = 3,
-        
+        [int]$MaxRetries = 2,
+
         [ValidateRange(1,30)]
-        [int]$RetryDelaySeconds = 2
+        [int]$RetryDelaySeconds = 2,
+
+        [ValidateRange(5,120)]
+        [int]$LeaseTimeoutSeconds = 30
     )
 
     # Input validation
@@ -3512,10 +3537,18 @@ function Set-DHCP {
             # Step 3: Trigger DHCP renewal without disconnecting (important for Wi-Fi)
             Write-Host "  Renewing DHCP lease..." -ForegroundColor Gray
             
-            Invoke-InterfaceDHCPRenewal -InterfaceName $InterfaceName
+            # DHCP is already enabled, so the Windows DHCP client keeps trying on its own. A renewal
+            # that fails early (for example while a switch port is still blocking) is not final:
+            # only a missing lease at the end of the wait fails this attempt.
+            try {
+                Invoke-InterfaceDHCPRenewal -InterfaceName $InterfaceName
+            } catch {
+                Write-Host "  DHCP renewal not confirmed yet; waiting for a lease" -ForegroundColor DarkYellow
+                Write-LogMessage -Message "DHCP renewal on attempt $attempt not confirmed: $($_.Exception.Message)" -Level "WARN"
+            }
 
-            # Step 4: Wait for DHCP lease with adaptive timeout
-            $maxWait = 10 # Maximum wait time in seconds
+            # Step 4: Wait for DHCP lease
+            $maxWait = $LeaseTimeoutSeconds
             $waitInterval = 0.5 # Check every 500ms
             $waitTime = 0
             $dhcpSuccess = $false
@@ -3680,27 +3713,54 @@ function Test-SystemDNSResolution {
     return $false
 }
 
+function Invoke-DontFragmentPing {
+    <#
+    .SYNOPSIS
+        Sends one IPv4 ping with the Don't Fragment flag; returns $true only for an echo reply.
+    .DESCRIPTION
+        Windows PowerShell 5.1 Test-Connection has no Don't Fragment option, so this uses ping.exe.
+        Its text is translated, but every echo reply line contains 'TTL='; errors such as
+        "needs to be fragmented" or "unreachable" do not.
+    #>
+    param (
+        [Parameter(Mandatory=$true)][string]$Target,
+        [Parameter(Mandatory=$true)][int]$PayloadSize,
+        [string]$SourceAddress = $null,
+        [int]$TimeoutMs = 1000
+    )
+
+    $pingArgs = @('-n', '1', '-f', '-w', $TimeoutMs, '-l', $PayloadSize)
+    if ($SourceAddress) { $pingArgs += @('-S', $SourceAddress) }
+    $output = & ping.exe @($pingArgs + $Target) 2>&1
+    return ($LASTEXITCODE -eq 0 -and (($output | Out-String) -match 'TTL='))
+}
+
 function Test-MTUSize {
     <#
     .SYNOPSIS
-        Detects optimal MTU size for a network connection.
-    
+        Detects the largest IPv4 MTU that reaches a target without fragmentation.
+
+    .DESCRIPTION
+        Binary search between 576 and 1500 bytes with Don't Fragment pings: at most about
+        twelve pings of up to one second each. Returns $null when even the smallest packet
+        gets no reply, because then the path MTU cannot be measured.
+
     .PARAMETER Target
         Target host to test against (default: 8.8.8.8).
-    
+
     .PARAMETER InterfaceAlias
         Network interface to test (optional).
     #>
     [CmdletBinding()]
-    [OutputType([int])]
     param (
         [string]$Target = "8.8.8.8",
         [string]$InterfaceAlias = $null
     )
-    
+
     $maxMTU = 1500
     $minMTU = 576
-    
+    $headerBytes = 28  # IPv4 + ICMP headers
+
     Write-LogMessage -Message "Testing MTU size to $Target" -Level "DEBUG"
     
     $sourceAddress = $null
@@ -3714,31 +3774,35 @@ function Test-MTUSize {
         }
     }
 
-    # Windows PowerShell 5.1 Test-Connection does not support -DontFragment/-TargetName.
-    # Use ping.exe so MTU detection remains compatible with the built-in Windows PowerShell.
-    for ($mtu = $maxMTU; $mtu -ge $minMTU; $mtu -= 8) {
+    $passes = {
+        param ([int]$Mtu)
         try {
-            $payloadSize = $mtu - 28  # Account for IPv4 + ICMP headers
-            $pingArgs = @("-n", "1", "-f", "-l", $payloadSize)
-
-            if ($sourceAddress) {
-                $pingArgs += @("-S", $sourceAddress)
-            }
-
-            $pingArgs += $Target
-            $null = & ping.exe @pingArgs 2>&1
-
-            if ($LASTEXITCODE -eq 0) {
-                Write-LogMessage -Message "Optimal MTU detected: $mtu bytes" -Level "INFO"
-                return $mtu
-            }
+            return (Invoke-DontFragmentPing -Target $Target -PayloadSize ($Mtu - $headerBytes) -SourceAddress $sourceAddress)
         } catch {
-            continue
+            Write-LogMessage -Message "MTU probe of $Mtu bytes failed: $($_.Exception.Message)" -Level "DEBUG"
+            return $false
         }
     }
-    
-    Write-LogMessage -Message "Using minimum MTU: $minMTU bytes" -Level "WARN"
-    return $minMTU
+
+    if (& $passes $maxMTU) {
+        Write-LogMessage -Message "Optimal MTU detected: $maxMTU bytes" -Level "INFO"
+        return $maxMTU
+    }
+    if (-not (& $passes $minMTU)) {
+        Write-LogMessage -Message "MTU could not be measured: no reply to a $minMTU-byte unfragmented ping to $Target" -Level "WARN"
+        return $null
+    }
+
+    # Invariant: $low passes, $high does not.
+    $low = $minMTU
+    $high = $maxMTU
+    while ($high - $low -gt 1) {
+        $middle = [int][math]::Floor(($low + $high) / 2)
+        if (& $passes $middle) { $low = $middle } else { $high = $middle }
+    }
+
+    Write-LogMessage -Message "Optimal MTU detected: $low bytes" -Level "INFO"
+    return $low
 }
 
 function Get-NetworkProfile {
@@ -4140,8 +4204,12 @@ function Test-NetworkConnectivity {
         Write-Host "MTU Detection: " -NoNewline
         try {
             $mtu = Test-MTUSize -Target $testResults.Gateway.IP -InterfaceAlias $InterfaceName
-            Write-Host "$mtu bytes" -ForegroundColor Green
-            Write-LogMessage -Message "Optimal MTU for ${InterfaceName}: $mtu bytes" -Level "INFO"
+            if ($mtu) {
+                Write-Host "$mtu bytes" -ForegroundColor Green
+                Write-LogMessage -Message "Optimal MTU for ${InterfaceName}: $mtu bytes" -Level "INFO"
+            } else {
+                Write-Host "Unable to detect (the gateway does not answer unfragmented pings)" -ForegroundColor Gray
+            }
         } catch {
             Write-Host "Unable to detect" -ForegroundColor Gray
         }
@@ -4514,6 +4582,80 @@ function Invoke-MACVendorLookup {
 
 #region Interface information and selection
 
+function Test-WirelessAdapter {
+    param ([Parameter(Mandatory=$true)]$Adapter)
+    # NdisPhysicalMedium 9 is Native 802.11; the description check covers drivers that report otherwise.
+    return ($Adapter.NdisPhysicalMedium -eq 9 -or $Adapter.InterfaceDescription -match 'Wireless|Wi-?Fi|802\.11|WLAN')
+}
+
+function ConvertFrom-NetshWlanInterfaces {
+    <#
+    .SYNOPSIS
+        Reads the Wi-Fi details of one adapter from 'netsh wlan show interfaces' output in any display language.
+    .DESCRIPTION
+        netsh translates its labels, so the adapter's block is found by its GUID value and each
+        detail by the form of its value: SSID (the only label netsh never translates), a
+        percentage for the signal, 802.11x for the radio type and GHz for the band.
+        Returns $null when the adapter is not listed, and Connected = $false without an SSID.
+    #>
+    param (
+        [AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory=$true)][string]$InterfaceGuid
+    )
+
+    $guid = ([string]$InterfaceGuid).Trim('{', '}', ' ').ToLowerInvariant()
+    foreach ($block in [regex]::Split([string]$Text, '(?:\r?\n){2,}')) {
+        $fields = @(foreach ($line in [regex]::Split($block, '\r?\n')) {
+            $match = [regex]::Match($line, '^\s*(?<key>[^:]+?)\s+:\s?(?<value>.*)$')
+            if ($match.Success) { [pscustomobject]@{ Key = $match.Groups['key'].Value.Trim(); Value = $match.Groups['value'].Value.Trim() } }
+        })
+        if (-not ($fields | Where-Object { $_.Value.Trim('{', '}').ToLowerInvariant() -eq $guid })) { continue }
+
+        $ssid = ($fields | Where-Object { $_.Key -ceq 'SSID' } | Select-Object -First 1).Value
+        $signalText = ($fields | Where-Object { $_.Value -match '^\d{1,3}\s*%$' } | Select-Object -First 1).Value
+        return [pscustomobject]@{
+            Connected = -not [string]::IsNullOrWhiteSpace($ssid)
+            SSID = $ssid
+            Signal = if ($signalText) { [int]($signalText -replace '\D', '') } else { $null }
+            RadioType = ($fields | Where-Object { $_.Value -match '^802\.11\S*$' } | Select-Object -First 1).Value
+            Band = ($fields | Where-Object { $_.Value -match '^\d+(?:[.,]\d+)?\s*GHz$' } | Select-Object -First 1).Value
+        }
+    }
+    return $null
+}
+
+function Get-WlanInterfaceInfo {
+    param ([Parameter(Mandatory=$true)][string]$InterfaceGuid)
+    try {
+        $output = (& netsh.exe wlan show interfaces 2>$null) -join "`r`n"
+        return ConvertFrom-NetshWlanInterfaces -Text $output -InterfaceGuid $InterfaceGuid
+    } catch {
+        Write-LogMessage -Message "Could not read Wi-Fi details: $($_.Exception.Message)" -Level "DEBUG"
+        return $null
+    }
+}
+
+function Get-DhcpLeaseInfo {
+    <#
+    .SYNOPSIS
+        Returns the DHCP server and lease times of one adapter from CIM, independent of the display language.
+    #>
+    param ([Parameter(Mandatory=$true)][uint32]$InterfaceIndex)
+    try {
+        $configuration = Get-CimInstance -Namespace 'root/cimv2' -ClassName Win32_NetworkAdapterConfiguration `
+            -Filter "InterfaceIndex = $InterfaceIndex" -OperationTimeoutSec 5 -ErrorAction Stop | Select-Object -First 1
+        if (-not $configuration -or -not $configuration.DHCPEnabled) { return $null }
+        return [pscustomobject]@{
+            Server = [string]$configuration.DHCPServer
+            Obtained = $configuration.DHCPLeaseObtained
+            Expires = $configuration.DHCPLeaseExpires
+        }
+    } catch {
+        Write-LogMessage -Message "Could not read DHCP lease details: $($_.Exception.Message)" -Level "DEBUG"
+        return $null
+    }
+}
+
 # Function to show IP configuration
 function Show-IPInfo {
     param ([string]$InterfaceName)
@@ -4559,12 +4701,15 @@ function Show-IPInfo {
             Write-Host "MAC Address: " -NoNewline -ForegroundColor Gray
             Write-Host "$($adapter.MacAddress)" -NoNewline -ForegroundColor White
             
-            # Lookup vendor
-            $vendor = Get-MACVendor -MACAddress $adapter.MacAddress
-            if ($vendor -and $vendor -notin @("Unknown", "Lookup Failed", "Invalid MAC", "Unknown Vendor")) {
+            # Show the vendor only from this session's cache; online lookups happen only on request (V).
+            $oui = ($adapter.MacAddress -replace '[:\-\.\s]', '').ToUpper()
+            $vendor = if ($oui.Length -ge 6 -and $script:MACVendorCache -and $script:MACVendorCache.ContainsKey($oui.Substring(0, 6))) {
+                $script:MACVendorCache[$oui.Substring(0, 6)]
+            } else { $null }
+            if ($vendor) {
                 Write-Host " ($vendor)" -ForegroundColor DarkCyan
             } else {
-                Write-Host ""
+                Write-Host "  (vendor: press V to look it up online)" -ForegroundColor DarkGray
             }
         }
         
@@ -4631,50 +4776,25 @@ function Show-IPInfo {
         }
         
         # Enhanced Wi-Fi information
-        if ($adapter.InterfaceDescription -match 'Wireless' -or $adapter.InterfaceDescription -match '802.11') {
+        if (Test-WirelessAdapter -Adapter $adapter) {
             Write-Host ("="*60) -ForegroundColor Gray
             Write-Host "Wi-Fi Information:" -ForegroundColor Cyan
-            
-            try {
-                $wifiOutput = netsh wlan show interfaces | Out-String
-                
-                if ($wifiOutput -match $InterfaceName -or $wifiOutput -match 'State\s+:\s+connected') {
-                    if ($wifiOutput -match 'SSID\s+:\s+(.+)') { 
-                        $ssid = $matches[1].Trim()
-                        Write-Host "  SSID: $ssid" -ForegroundColor White
-                    }
-                    
-                    if ($wifiOutput -match 'Signal\s+:\s+(\d+)%') { 
-                        $signal = [int]$matches[1]
-                        $signalColor = if ($signal -ge 70) { 'Green' } elseif ($signal -ge 50) { 'Yellow' } else { 'Red' }
-                        Write-Host "  Signal Strength: " -NoNewline -ForegroundColor Gray
-                        Write-Host "$signal%" -ForegroundColor $signalColor
-                        
-                        # Signal quality indicator
-                        $bars = [math]::Floor($signal / 20)
-                        $signalBars = "|" * [math]::Max(1, $bars)
-                        Write-Host "  Signal Quality: $signalBars" -ForegroundColor $signalColor
-                    }
-                    
-                    if ($wifiOutput -match 'Authentication\s+:\s+(.+)') { 
-                        $auth = $matches[1].Trim()
-                        Write-Host "  Security: $auth" -ForegroundColor Gray
-                    }
-                    
-                    if ($wifiOutput -match 'Radio type\s+:\s+(.+)') { 
-                        $radioType = $matches[1].Trim()
-                        Write-Host "  Radio Type: $radioType" -ForegroundColor Gray
-                    }
-                    
-                    if ($wifiOutput -match 'Channel\s+:\s+(\d+)') { 
-                        $channel = $matches[1].Trim()
-                        Write-Host "  Channel: $channel" -ForegroundColor Gray
-                    }
-                } else {
-                    Write-Host "  Status: Not connected to any network" -ForegroundColor Yellow
-                }
-            } catch {
+
+            $wifi = Get-WlanInterfaceInfo -InterfaceGuid ([string]$adapter.InterfaceGuid)
+            if (-not $wifi) {
                 Write-Host "  Unable to retrieve Wi-Fi details" -ForegroundColor DarkGray
+            } elseif (-not $wifi.Connected) {
+                Write-Host "  Status: Not connected to any network" -ForegroundColor Yellow
+            } else {
+                Write-Host "  SSID: $($wifi.SSID)" -ForegroundColor White
+                if ($null -ne $wifi.Signal) {
+                    $signalColor = if ($wifi.Signal -ge 70) { 'Green' } elseif ($wifi.Signal -ge 50) { 'Yellow' } else { 'Red' }
+                    Write-Host "  Signal Strength: " -NoNewline -ForegroundColor Gray
+                    Write-Host "$($wifi.Signal)%" -ForegroundColor $signalColor
+                    Write-Host "  Signal Quality: $('|' * [math]::Max(1, [math]::Floor($wifi.Signal / 20)))" -ForegroundColor $signalColor
+                }
+                if ($wifi.RadioType) { Write-Host "  Radio Type: $($wifi.RadioType)" -ForegroundColor Gray }
+                if ($wifi.Band) { Write-Host "  Band: $($wifi.Band)" -ForegroundColor Gray }
             }
         }
 
@@ -4858,6 +4978,7 @@ function Start-LiveInterfaceMonitor {
     Write-Host "  Q / Esc  - Exit monitoring" -ForegroundColor Gray
     Write-Host "  D        - Run network diagnostics" -ForegroundColor Gray
     Write-Host "  S        - Show current status" -ForegroundColor Gray
+    Write-Host "  P        - Show traffic statistics" -ForegroundColor Gray
     Write-Host "  C        - Clear event log" -ForegroundColor Gray
     Write-Host ""
     Write-Host "===========================================================================" -ForegroundColor Cyan
@@ -4896,46 +5017,23 @@ function Start-LiveInterfaceMonitor {
                 $gw = (Get-NetRoute -InterfaceAlias $InterfaceName -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
                 $dns = (Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses -join ", "
                 
-                # WiFi info
+                # Wi-Fi info (netsh output is read language-independently)
                 $wifi = $null
-                try {
-                    $wifiOutput = netsh wlan show interfaces 2>$null | Out-String
-                    if ($wifiOutput -match $InterfaceName) {
-                        $ssid = if ($wifiOutput -match "SSID\s+:\s+(.+)") { $matches[1].Trim() } else { $null }
-                        $signal = if ($wifiOutput -match "Signal\s+:\s+(\d+)%") { $matches[1] } else { $null }
-                        if ($ssid) { $wifi = @{ SSID = $ssid; Signal = $signal } }
-                    }
-                } catch {
-                    # Silently continue if netsh fails
-                    $null
+                if (Test-WirelessAdapter -Adapter $adapter) {
+                    $wlan = Get-WlanInterfaceInfo -InterfaceGuid ([string]$adapter.InterfaceGuid)
+                    if ($wlan -and $wlan.Connected) { $wifi = @{ SSID = $wlan.SSID; Signal = $wlan.Signal } }
                 }
-                
-                # DHCP info
+
+                # DHCP info from CIM; times use a fixed format so they compare and parse in any culture
                 $dhcpServer = $null
                 $dhcpExpires = $null
                 $dhcpObtained = $null
                 if ($ipIf.Dhcp -eq "Enabled") {
-                    try {
-                        $ipconfigOutput = ipconfig /all | Out-String
-                        # Try to find the section for this interface
-                        $sections = $ipconfigOutput -split "`r?`n`r?`n"
-                        foreach ($section in $sections) {
-                            if ($section -match [regex]::Escape($InterfaceName) -or $section -match "adapter $InterfaceName") {
-                                if ($section -match "DHCP Server[.\s]*:\s*([\d.]+)") { 
-                                    $dhcpServer = $matches[1].Trim() 
-                                }
-                                if ($section -match "Lease Obtained[.\s]*:\s*(.+?)\r?\n") { 
-                                    $dhcpObtained = $matches[1].Trim() 
-                                }
-                                if ($section -match "Lease Expires[.\s]*:\s*(.+?)\r?\n") { 
-                                    $dhcpExpires = $matches[1].Trim() 
-                                }
-                                if ($dhcpServer) { break }
-                            }
-                        }
-                    } catch {
-                        # Silently continue if ipconfig parsing fails
-                        $null
+                    $lease = Get-DhcpLeaseInfo -InterfaceIndex $adapter.ifIndex
+                    if ($lease) {
+                        if ($lease.Server) { $dhcpServer = $lease.Server }
+                        if ($lease.Obtained) { $dhcpObtained = $lease.Obtained.ToString('yyyy-MM-dd HH:mm:ss') }
+                        if ($lease.Expires) { $dhcpExpires = $lease.Expires.ToString('yyyy-MM-dd HH:mm:ss') }
                     }
                 }
                 
@@ -4971,7 +5069,7 @@ function Start-LiveInterfaceMonitor {
                 if ($null -ne $prev.Status -and $prev.Status -ne $curr.Status) {
                     if ($curr.Status -eq 'Up') {
                         # Check if this is a WiFi adapter
-                        $isWiFi = ($null -ne $curr.WiFiSSID) -or ($InterfaceName -match 'Wi-?Fi|Wireless|WLAN')
+                        $isWiFi = ($null -ne $curr.WiFiSSID) -or (Test-WirelessAdapter -Adapter $adapter)
                         
                         Write-Host "[$ts] " -NoNewline -ForegroundColor Gray
                         if ($isWiFi) {
@@ -4989,7 +5087,7 @@ function Start-LiveInterfaceMonitor {
                         }
                     } elseif ($curr.Status -eq 'Disconnected') {
                         # Check if this is a WiFi adapter
-                        $isWiFi = ($null -ne $prev.WiFiSSID) -or ($InterfaceName -match 'Wi-?Fi|Wireless|WLAN')
+                        $isWiFi = ($null -ne $prev.WiFiSSID) -or (Test-WirelessAdapter -Adapter $adapter)
                         
                         Write-Host "[$ts] " -NoNewline -ForegroundColor Gray
                         if ($isWiFi) {
@@ -5096,8 +5194,8 @@ function Start-LiveInterfaceMonitor {
                 # This prevents false positives from clock drift or sub-second variations
                 if ($null -ne $prev.DHCPExpires -and $null -ne $curr.DHCPExpires) {
                     try {
-                        $prevExpiry = [DateTime]::Parse($prev.DHCPExpires)
-                        $currExpiry = [DateTime]::Parse($curr.DHCPExpires)
+                        $prevExpiry = [DateTime]::ParseExact($prev.DHCPExpires, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+                        $currExpiry = [DateTime]::ParseExact($curr.DHCPExpires, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
                         $timeDiff = ($currExpiry - $prevExpiry).TotalMinutes
                         
                         # Only trigger if lease time increased by more than 1 minute (actual renewal)
@@ -5391,40 +5489,20 @@ function Start-LiveInterfaceMonitor {
                             }
                             if ($curr.DHCPExpires) { 
                                 Write-Host "Lease Expires:  $($curr.DHCPExpires)" -ForegroundColor White
-                                try {
-                                    # Try parsing the date (handles various formats)
-                                    $expiryDate = [DateTime]::ParseExact($curr.DHCPExpires, 'dddd, d MMMM yyyy HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+                                $expiryDate = [DateTime]::MinValue
+                                if ([DateTime]::TryParseExact($curr.DHCPExpires, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture,
+                                        [System.Globalization.DateTimeStyles]::None, [ref]$expiryDate)) {
                                     $timeSpan = $expiryDate - (Get-Date)
                                     if ($timeSpan.TotalSeconds -gt 0) {
                                         $days = [Math]::Floor($timeSpan.TotalDays)
-                                        $hours = $timeSpan.Hours
-                                        $minutes = $timeSpan.Minutes
-                                        $seconds = $timeSpan.Seconds
-                                        
-                                        if ($days -gt 0) {
-                                            $remaining = "{0}d {1:D2}h {2:D2}m" -f $days, $hours, $minutes
+                                        $remaining = if ($days -gt 0) {
+                                            "{0}d {1:D2}h {2:D2}m" -f $days, $timeSpan.Hours, $timeSpan.Minutes
                                         } else {
-                                            $remaining = "{0:D2}h {1:D2}m {2:D2}s" -f $hours, $minutes, $seconds
+                                            "{0:D2}h {1:D2}m {2:D2}s" -f $timeSpan.Hours, $timeSpan.Minutes, $timeSpan.Seconds
                                         }
                                         Write-Host "Time Remaining: $remaining" -ForegroundColor Green
                                     } else {
                                         Write-Host "Time Remaining: EXPIRED" -ForegroundColor Red
-                                    }
-                                } catch {
-                                    # Fallback: try standard Parse
-                                    try {
-                                        $expiryDate = [DateTime]::Parse($curr.DHCPExpires)
-                                        $timeSpan = $expiryDate - (Get-Date)
-                                        if ($timeSpan.TotalSeconds -gt 0) {
-                                            $hours = [Math]::Floor($timeSpan.TotalHours)
-                                            $minutes = $timeSpan.Minutes
-                                            $seconds = $timeSpan.Seconds
-                                            $remaining = "{0:D2}h {1:D2}m {2:D2}s" -f $hours, $minutes, $seconds
-                                            Write-Host "Time Remaining: $remaining" -ForegroundColor Green
-                                        }
-                                    } catch {
-                                        # Silently continue if date parsing fails
-                                        $null
                                     }
                                 }
                             }
@@ -5703,6 +5781,11 @@ while ($true) {
         }
         "2" {
             try {
+                if (-not (Confirm-NetworkChange -InterfaceName $interfaceName -Action 'Enabling DHCP')) {
+                    Write-Host "`n[WARN] DHCP not enabled" -ForegroundColor Yellow
+                    Read-Host "`nPress Enter to continue"
+                    continue
+                }
                 $result = Set-DHCP -InterfaceName $interfaceName
                 if (-not $result) {
                     Write-Host "`n[FAIL] DHCP configuration failed" -ForegroundColor Red
@@ -5913,9 +5996,14 @@ while ($true) {
         }
         "q" {
             # Quick DHCP configuration
+            if (-not (Confirm-NetworkChange -InterfaceName $interfaceName -Action 'Quick DHCP')) {
+                Write-Host "`n[WARN] DHCP not enabled" -ForegroundColor Yellow
+                Read-Host "`nPress Enter to continue"
+                continue
+            }
             Write-Host "`n[>] Enabling DHCP (Quick Mode)..." -ForegroundColor Cyan
             try {
-                $result = Set-DHCP -InterfaceName $interfaceName -MaxRetries 2
+                $result = Set-DHCP -InterfaceName $interfaceName -MaxRetries 1
                 if ($result) {
                     Write-Host "  [OK] DHCP enabled successfully" -ForegroundColor Green
                 } else {

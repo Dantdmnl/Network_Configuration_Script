@@ -27,6 +27,24 @@ function Read-YesNo {
     }
 }
 
+function Confirm-NetworkChange {
+    <#
+    .SYNOPSIS
+        Asks before an action that replaces the adapter's IPv4 settings; the default is No.
+    #>
+    param (
+        [Parameter(Mandatory=$true)][string]$InterfaceName,
+        [Parameter(Mandatory=$true)][string]$Action
+    )
+
+    Write-Host ""
+    Write-Host "  $Action on '$InterfaceName' replaces its current IPv4 address, gateway and DNS settings." -ForegroundColor Yellow
+    if ($env:SESSIONNAME -like 'RDP-*') {
+        Write-Host "  [WARN] This is a Remote Desktop session. If it runs over this adapter, you may be disconnected." -ForegroundColor Yellow
+    }
+    return (Read-YesNo -Prompt "  Continue?" -Default $false)
+}
+
 function Get-ValidatedInput {
     param (
         [string]$Prompt,

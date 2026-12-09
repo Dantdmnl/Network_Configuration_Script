@@ -10,6 +10,15 @@ This project follows a practical changelog format for a single-file Windows Powe
 
 - Install updates only from the latest stable GitHub release instead of the `main` branch. The release must have exactly one `Network_Configuration.ps1` asset with a SHA-256 digest and the expected download URL. The download must match that digest and size, parse, carry the release version in its header and be a complete script before it replaces the running script. The script is not replaced when it changes during the download.
 
+### Fixed
+
+- Ask before enabling DHCP from the menu or Quick DHCP, because it replaces the adapters address, gateway and DNS settings; warn when the session is a Remote Desktop session. Quick DHCP makes one attempt.
+- Read Wi-Fi details by the adapters GUID and by the shape of the values, and DHCP lease details from CIM, so they work on non-English Windows. Wi-Fi authentication and channel are no longer shown.
+- Find the path MTU with a binary search from 576 to 1500 bytes (at most 13 pings) and report when the gateway does not answer unfragmented pings instead of guessing.
+- Wait up to 30 seconds for a DHCP lease and keep waiting when the renewal call itself fails.
+- Adapter details no longer look up the MAC vendor online by themselves; press V for that.
+- Document the monitors P key (traffic statistics).
+
 ### Changed
 
 - CI publishes a release, with `Network_Configuration.ps1` as its only asset, when a `v<version>` tag on `main` passes all checks.

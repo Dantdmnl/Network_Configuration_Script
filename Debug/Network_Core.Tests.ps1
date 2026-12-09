@@ -11,7 +11,8 @@ $functionNames = @('Read-YesNo', 'Get-ValidatedInput', 'Read-IPConfigurationSett
     'Write-IPProfileFile', 'Get-IPProfiles', 'Get-SavedIPConfig', 'Save-SelectedInterface', 'Get-SavedInterface',
     'Get-NetworkLogEntries', 'Hide-IPAddress', 'Get-GDPRConsent', 'Get-MACVendor', 'Invoke-DNSLookup',
     'Invoke-Traceroute', 'Invoke-PortCheck', 'Test-TcpPort', 'ConvertTo-NetworkScriptReleaseInfo', 'Get-NetworkScriptRelease', 'Install-NetworkScriptUpdate', 'Get-SafeProfileFileName',
-    'Write-MenuOption', 'Write-MenuSection', 'Show-MainMenu', 'Get-InterfaceStatus', 'Start-LiveInterfaceMonitor', 'Remove-AllLogs', 'Update-NetworkScript')
+    'Write-MenuOption', 'Write-MenuSection', 'Show-MainMenu', 'Get-InterfaceStatus', 'Start-LiveInterfaceMonitor', 'Remove-AllLogs', 'Update-NetworkScript',
+    'Confirm-NetworkChange', 'Test-WirelessAdapter', 'ConvertFrom-NetshWlanInterfaces', 'Invoke-DontFragmentPing', 'Test-MTUSize')
 if ($TestLibraryPath) { . $TestLibraryPath }
 else { foreach ($name in $functionNames) {
     $definition = $sourceAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
@@ -398,6 +399,93 @@ Describe 'Core helpers and user flows' {
             $script:replies = @('')
             Start-LiveInterfaceMonitor -InterfaceName ''
             $script:replyIndex | Should Be 1
+        }
+    }
+    Context 'Network change confirmation, Wi-Fi parsing and MTU search' {
+        It 'asks before replacing settings and defaults to No' {
+            $script:replies = @('', 'y')
+            (Confirm-NetworkChange -InterfaceName 'Ethernet' -Action 'Enabling DHCP') | Should Be $false
+            (Confirm-NetworkChange -InterfaceName 'Ethernet' -Action 'Enabling DHCP') | Should Be $true
+            $script:replyIndex | Should Be 2
+        }
+        It 'recognizes wireless adapters by medium or description' {
+            (Test-WirelessAdapter -Adapter ([pscustomobject]@{ NdisPhysicalMedium = 9; InterfaceDescription = 'Adapter' })) | Should Be $true
+            (Test-WirelessAdapter -Adapter ([pscustomobject]@{ NdisPhysicalMedium = 14; InterfaceDescription = 'Intel(R) Wi-Fi 6 AX201' })) | Should Be $true
+            (Test-WirelessAdapter -Adapter ([pscustomobject]@{ NdisPhysicalMedium = 14; InterfaceDescription = 'Realtek PCIe GbE' })) | Should Be $false
+        }
+        $guidA = '11111111-2222-3333-4444-555555555555'
+        $guidB = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        $english = @"
+There are 2 interfaces on the system:
+
+    Name                   : Wi-Fi
+    Description            : Intel(R) Wi-Fi 6 AX201 160MHz
+    GUID                   : $guidA
+    Physical address       : 00:11:22:33:44:55
+    State                  : connected
+    SSID                   : HomeNet
+    BSSID                  : 66:77:88:99:aa:bb
+    Network type           : Infrastructure
+    Radio type             : 802.11ax
+    Authentication         : WPA2-Personal
+    Band                   : 5 GHz
+    Channel                : 36
+    Signal                 : 87%
+
+    Name                   : Wi-Fi 2
+    Description            : USB Wireless
+    GUID                   : $guidB
+    State                  : disconnected
+"@
+        $dutch = @"
+Er is 1 interface op het systeem:
+
+    Naam                   : Wi-Fi
+    Beschrijving           : Intel(R) Wi-Fi 6 AX201 160MHz
+    GUID                   : $guidA
+    Status                 : verbonden
+    SSID                   : Thuis : Boven
+    BSSID                  : 66:77:88:99:aa:bb
+    Radiotype              : 802.11ac
+    Band                   : 2,4 GHz
+    Kanaal                 : 6
+    Signaal                : 54%
+"@
+        It 'reads the selected adapter from English netsh output' {
+            $info = ConvertFrom-NetshWlanInterfaces -Text $english -InterfaceGuid "{$($guidA.ToUpperInvariant())}"
+            $info.Connected | Should Be $true
+            $info.SSID | Should Be 'HomeNet'
+            $info.Signal | Should Be 87
+            $info.RadioType | Should Be '802.11ax'
+            $info.Band | Should Be '5 GHz'
+        }
+        It 'reads localized netsh output by the shape of its values' {
+            $info = ConvertFrom-NetshWlanInterfaces -Text $dutch -InterfaceGuid $guidA
+            $info.Connected | Should Be $true
+            $info.SSID | Should Be 'Thuis : Boven'
+            $info.Signal | Should Be 54
+            $info.RadioType | Should Be '802.11ac'
+            $info.Band | Should Be '2,4 GHz'
+        }
+        It 'reports a listed but disconnected adapter and ignores unknown adapters' {
+            $info = ConvertFrom-NetshWlanInterfaces -Text $english -InterfaceGuid $guidB
+            $info.Connected | Should Be $false
+            $info.SSID | Should BeNullOrEmpty
+            (ConvertFrom-NetshWlanInterfaces -Text $english -InterfaceGuid ([guid]::NewGuid().ToString())) | Should BeNullOrEmpty
+        }
+        $mtuCases = @(@{ Mtu = 1500 }, @{ Mtu = 1492 }, @{ Mtu = 1400 }, @{ Mtu = 577 }, @{ Mtu = 576 })
+        It 'finds path MTU <Mtu> with a bounded number of probes' -TestCases $mtuCases {
+            param($Mtu)
+            $script:pathMtu = $Mtu; $script:probes = 0
+            Mock Invoke-DontFragmentPing { $script:probes++; ($PayloadSize + 28) -le $script:pathMtu }
+            (Test-MTUSize -Target '192.0.2.1') | Should Be $Mtu
+            $script:probes | Should BeLessThan 14
+            Assert-MockCalled Invoke-DontFragmentPing -Scope It -Times 0 -Exactly -ParameterFilter { $PayloadSize -gt 1472 -or $PayloadSize -lt 548 }
+        }
+        It 'returns nothing when even the smallest packet gets no reply' {
+            Mock Invoke-DontFragmentPing { $false }
+            (Test-MTUSize -Target '192.0.2.1') | Should BeNullOrEmpty
+            Assert-MockCalled Invoke-DontFragmentPing -Scope It -Times 2 -Exactly
         }
     }
 }

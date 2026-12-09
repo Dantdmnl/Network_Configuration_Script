@@ -447,14 +447,18 @@ function Set-DHCP {
         The name of the network interface to configure.
     
     .PARAMETER MaxRetries
-        Maximum number of retry attempts (default: 3).
-    
+        Maximum number of attempts (default: 2).
+
     .PARAMETER RetryDelaySeconds
         Delay in seconds between retry attempts (default: 2).
-    
+
+    .PARAMETER LeaseTimeoutSeconds
+        How long each attempt waits for a usable lease (default: 30). Switch ports running
+        spanning tree without PortFast often need about 30 seconds before DHCP traffic passes.
+
     .EXAMPLE
         Set-DHCP -InterfaceName "Ethernet0"
-    
+
     .NOTES
         Requires administrative privileges.
     #>
@@ -463,12 +467,15 @@ function Set-DHCP {
         [Parameter(Mandatory=$true)]
         [ValidateNotNullOrEmpty()]
         [string]$InterfaceName,
-        
+
         [ValidateRange(1,10)]
-        [int]$MaxRetries = 3,
-        
+        [int]$MaxRetries = 2,
+
         [ValidateRange(1,30)]
-        [int]$RetryDelaySeconds = 2
+        [int]$RetryDelaySeconds = 2,
+
+        [ValidateRange(5,120)]
+        [int]$LeaseTimeoutSeconds = 30
     )
 
     # Input validation
@@ -549,10 +556,18 @@ function Set-DHCP {
             # Step 3: Trigger DHCP renewal without disconnecting (important for Wi-Fi)
             Write-Host "  Renewing DHCP lease..." -ForegroundColor Gray
             
-            Invoke-InterfaceDHCPRenewal -InterfaceName $InterfaceName
+            # DHCP is already enabled, so the Windows DHCP client keeps trying on its own. A renewal
+            # that fails early (for example while a switch port is still blocking) is not final:
+            # only a missing lease at the end of the wait fails this attempt.
+            try {
+                Invoke-InterfaceDHCPRenewal -InterfaceName $InterfaceName
+            } catch {
+                Write-Host "  DHCP renewal not confirmed yet; waiting for a lease" -ForegroundColor DarkYellow
+                Write-LogMessage -Message "DHCP renewal on attempt $attempt not confirmed: $($_.Exception.Message)" -Level "WARN"
+            }
 
-            # Step 4: Wait for DHCP lease with adaptive timeout
-            $maxWait = 10 # Maximum wait time in seconds
+            # Step 4: Wait for DHCP lease
+            $maxWait = $LeaseTimeoutSeconds
             $waitInterval = 0.5 # Check every 500ms
             $waitTime = 0
             $dhcpSuccess = $false

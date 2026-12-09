@@ -107,6 +107,11 @@ while ($true) {
         }
         "2" {
             try {
+                if (-not (Confirm-NetworkChange -InterfaceName $interfaceName -Action 'Enabling DHCP')) {
+                    Write-Host "`n[WARN] DHCP not enabled" -ForegroundColor Yellow
+                    Read-Host "`nPress Enter to continue"
+                    continue
+                }
                 $result = Set-DHCP -InterfaceName $interfaceName
                 if (-not $result) {
                     Write-Host "`n[FAIL] DHCP configuration failed" -ForegroundColor Red
@@ -317,9 +322,14 @@ while ($true) {
         }
         "q" {
             # Quick DHCP configuration
+            if (-not (Confirm-NetworkChange -InterfaceName $interfaceName -Action 'Quick DHCP')) {
+                Write-Host "`n[WARN] DHCP not enabled" -ForegroundColor Yellow
+                Read-Host "`nPress Enter to continue"
+                continue
+            }
             Write-Host "`n[>] Enabling DHCP (Quick Mode)..." -ForegroundColor Cyan
             try {
-                $result = Set-DHCP -InterfaceName $interfaceName -MaxRetries 2
+                $result = Set-DHCP -InterfaceName $interfaceName -MaxRetries 1
                 if ($result) {
                     Write-Host "  [OK] DHCP enabled successfully" -ForegroundColor Green
                 } else {

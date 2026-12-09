@@ -56,8 +56,8 @@ Profile and manual static reapplication, static-to-DHCP, and DHCP-to-static have
 
 ## Quick Actions
 
-- `v` - MAC vendor lookup (identify device manufacturers)
-- `q` - Quick DHCP configuration
+- `v` - MAC vendor lookup (identify device manufacturers; the only action that sends the vendor prefix online)
+- `q` - Quick DHCP configuration (asks for confirmation, one renewal attempt)
 - `t` - Quick network connectivity test
 - `n` - DNS lookup
 - `r` - Traceroute
@@ -86,6 +86,7 @@ While monitoring:
 
 - `D` - Run gateway, DNS, and internet diagnostics
 - `S` - Show current interface status
+- `P` - Show traffic statistics since monitoring started
 - `C` - Clear the displayed event log
 - `Q/Esc` - Exit monitoring
 

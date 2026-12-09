@@ -1,5 +1,79 @@
 #region Interface information and selection
 
+function Test-WirelessAdapter {
+    param ([Parameter(Mandatory=$true)]$Adapter)
+    # NdisPhysicalMedium 9 is Native 802.11; the description check covers drivers that report otherwise.
+    return ($Adapter.NdisPhysicalMedium -eq 9 -or $Adapter.InterfaceDescription -match 'Wireless|Wi-?Fi|802\.11|WLAN')
+}
+
+function ConvertFrom-NetshWlanInterfaces {
+    <#
+    .SYNOPSIS
+        Reads the Wi-Fi details of one adapter from 'netsh wlan show interfaces' output in any display language.
+    .DESCRIPTION
+        netsh translates its labels, so the adapter's block is found by its GUID value and each
+        detail by the form of its value: SSID (the only label netsh never translates), a
+        percentage for the signal, 802.11x for the radio type and GHz for the band.
+        Returns $null when the adapter is not listed, and Connected = $false without an SSID.
+    #>
+    param (
+        [AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory=$true)][string]$InterfaceGuid
+    )
+
+    $guid = ([string]$InterfaceGuid).Trim('{', '}', ' ').ToLowerInvariant()
+    foreach ($block in [regex]::Split([string]$Text, '(?:\r?\n){2,}')) {
+        $fields = @(foreach ($line in [regex]::Split($block, '\r?\n')) {
+            $match = [regex]::Match($line, '^\s*(?<key>[^:]+?)\s+:\s?(?<value>.*)$')
+            if ($match.Success) { [pscustomobject]@{ Key = $match.Groups['key'].Value.Trim(); Value = $match.Groups['value'].Value.Trim() } }
+        })
+        if (-not ($fields | Where-Object { $_.Value.Trim('{', '}').ToLowerInvariant() -eq $guid })) { continue }
+
+        $ssid = ($fields | Where-Object { $_.Key -ceq 'SSID' } | Select-Object -First 1).Value
+        $signalText = ($fields | Where-Object { $_.Value -match '^\d{1,3}\s*%$' } | Select-Object -First 1).Value
+        return [pscustomobject]@{
+            Connected = -not [string]::IsNullOrWhiteSpace($ssid)
+            SSID = $ssid
+            Signal = if ($signalText) { [int]($signalText -replace '\D', '') } else { $null }
+            RadioType = ($fields | Where-Object { $_.Value -match '^802\.11\S*$' } | Select-Object -First 1).Value
+            Band = ($fields | Where-Object { $_.Value -match '^\d+(?:[.,]\d+)?\s*GHz$' } | Select-Object -First 1).Value
+        }
+    }
+    return $null
+}
+
+function Get-WlanInterfaceInfo {
+    param ([Parameter(Mandatory=$true)][string]$InterfaceGuid)
+    try {
+        $output = (& netsh.exe wlan show interfaces 2>$null) -join "`r`n"
+        return ConvertFrom-NetshWlanInterfaces -Text $output -InterfaceGuid $InterfaceGuid
+    } catch {
+        Write-LogMessage -Message "Could not read Wi-Fi details: $($_.Exception.Message)" -Level "DEBUG"
+        return $null
+    }
+}
+
+function Get-DhcpLeaseInfo {
+    <#
+    .SYNOPSIS
+        Returns the DHCP server and lease times of one adapter from CIM, independent of the display language.
+    #>
+    param ([Parameter(Mandatory=$true)][uint32]$InterfaceIndex)
+    try {
+        $configuration = Get-CimInstance -Namespace 'root/cimv2' -ClassName Win32_NetworkAdapterConfiguration `
+            -Filter "InterfaceIndex = $InterfaceIndex" -OperationTimeoutSec 5 -ErrorAction Stop | Select-Object -First 1
+        if (-not $configuration -or -not $configuration.DHCPEnabled) { return $null }
+        return [pscustomobject]@{
+            Server = [string]$configuration.DHCPServer
+            Obtained = $configuration.DHCPLeaseObtained
+            Expires = $configuration.DHCPLeaseExpires
+        }
+    } catch {
+        Write-LogMessage -Message "Could not read DHCP lease details: $($_.Exception.Message)" -Level "DEBUG"
+        return $null
+    }
+}
+
 # Function to show IP configuration
 function Show-IPInfo {
     param ([string]$InterfaceName)
@@ -45,12 +119,15 @@ function Show-IPInfo {
             Write-Host "MAC Address: " -NoNewline -ForegroundColor Gray
             Write-Host "$($adapter.MacAddress)" -NoNewline -ForegroundColor White
             
-            # Lookup vendor
-            $vendor = Get-MACVendor -MACAddress $adapter.MacAddress
-            if ($vendor -and $vendor -notin @("Unknown", "Lookup Failed", "Invalid MAC", "Unknown Vendor")) {
+            # Show the vendor only from this session's cache; online lookups happen only on request (V).
+            $oui = ($adapter.MacAddress -replace '[:\-\.\s]', '').ToUpper()
+            $vendor = if ($oui.Length -ge 6 -and $script:MACVendorCache -and $script:MACVendorCache.ContainsKey($oui.Substring(0, 6))) {
+                $script:MACVendorCache[$oui.Substring(0, 6)]
+            } else { $null }
+            if ($vendor) {
                 Write-Host " ($vendor)" -ForegroundColor DarkCyan
             } else {
-                Write-Host ""
+                Write-Host "  (vendor: press V to look it up online)" -ForegroundColor DarkGray
             }
         }
         
@@ -117,50 +194,25 @@ function Show-IPInfo {
         }
         
         # Enhanced Wi-Fi information
-        if ($adapter.InterfaceDescription -match 'Wireless' -or $adapter.InterfaceDescription -match '802.11') {
+        if (Test-WirelessAdapter -Adapter $adapter) {
             Write-Host ("="*60) -ForegroundColor Gray
             Write-Host "Wi-Fi Information:" -ForegroundColor Cyan
-            
-            try {
-                $wifiOutput = netsh wlan show interfaces | Out-String
-                
-                if ($wifiOutput -match $InterfaceName -or $wifiOutput -match 'State\s+:\s+connected') {
-                    if ($wifiOutput -match 'SSID\s+:\s+(.+)') { 
-                        $ssid = $matches[1].Trim()
-                        Write-Host "  SSID: $ssid" -ForegroundColor White
-                    }
-                    
-                    if ($wifiOutput -match 'Signal\s+:\s+(\d+)%') { 
-                        $signal = [int]$matches[1]
-                        $signalColor = if ($signal -ge 70) { 'Green' } elseif ($signal -ge 50) { 'Yellow' } else { 'Red' }
-                        Write-Host "  Signal Strength: " -NoNewline -ForegroundColor Gray
-                        Write-Host "$signal%" -ForegroundColor $signalColor
-                        
-                        # Signal quality indicator
-                        $bars = [math]::Floor($signal / 20)
-                        $signalBars = "|" * [math]::Max(1, $bars)
-                        Write-Host "  Signal Quality: $signalBars" -ForegroundColor $signalColor
-                    }
-                    
-                    if ($wifiOutput -match 'Authentication\s+:\s+(.+)') { 
-                        $auth = $matches[1].Trim()
-                        Write-Host "  Security: $auth" -ForegroundColor Gray
-                    }
-                    
-                    if ($wifiOutput -match 'Radio type\s+:\s+(.+)') { 
-                        $radioType = $matches[1].Trim()
-                        Write-Host "  Radio Type: $radioType" -ForegroundColor Gray
-                    }
-                    
-                    if ($wifiOutput -match 'Channel\s+:\s+(\d+)') { 
-                        $channel = $matches[1].Trim()
-                        Write-Host "  Channel: $channel" -ForegroundColor Gray
-                    }
-                } else {
-                    Write-Host "  Status: Not connected to any network" -ForegroundColor Yellow
-                }
-            } catch {
+
+            $wifi = Get-WlanInterfaceInfo -InterfaceGuid ([string]$adapter.InterfaceGuid)
+            if (-not $wifi) {
                 Write-Host "  Unable to retrieve Wi-Fi details" -ForegroundColor DarkGray
+            } elseif (-not $wifi.Connected) {
+                Write-Host "  Status: Not connected to any network" -ForegroundColor Yellow
+            } else {
+                Write-Host "  SSID: $($wifi.SSID)" -ForegroundColor White
+                if ($null -ne $wifi.Signal) {
+                    $signalColor = if ($wifi.Signal -ge 70) { 'Green' } elseif ($wifi.Signal -ge 50) { 'Yellow' } else { 'Red' }
+                    Write-Host "  Signal Strength: " -NoNewline -ForegroundColor Gray
+                    Write-Host "$($wifi.Signal)%" -ForegroundColor $signalColor
+                    Write-Host "  Signal Quality: $('|' * [math]::Max(1, [math]::Floor($wifi.Signal / 20)))" -ForegroundColor $signalColor
+                }
+                if ($wifi.RadioType) { Write-Host "  Radio Type: $($wifi.RadioType)" -ForegroundColor Gray }
+                if ($wifi.Band) { Write-Host "  Band: $($wifi.Band)" -ForegroundColor Gray }
             }
         }
 

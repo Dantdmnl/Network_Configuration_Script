@@ -22,6 +22,7 @@ function Start-LiveInterfaceMonitor {
     Write-Host "  Q / Esc  - Exit monitoring" -ForegroundColor Gray
     Write-Host "  D        - Run network diagnostics" -ForegroundColor Gray
     Write-Host "  S        - Show current status" -ForegroundColor Gray
+    Write-Host "  P        - Show traffic statistics" -ForegroundColor Gray
     Write-Host "  C        - Clear event log" -ForegroundColor Gray
     Write-Host ""
     Write-Host "===========================================================================" -ForegroundColor Cyan
@@ -60,46 +61,23 @@ function Start-LiveInterfaceMonitor {
                 $gw = (Get-NetRoute -InterfaceAlias $InterfaceName -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
                 $dns = (Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses -join ", "
                 
-                # WiFi info
+                # Wi-Fi info (netsh output is read language-independently)
                 $wifi = $null
-                try {
-                    $wifiOutput = netsh wlan show interfaces 2>$null | Out-String
-                    if ($wifiOutput -match $InterfaceName) {
-                        $ssid = if ($wifiOutput -match "SSID\s+:\s+(.+)") { $matches[1].Trim() } else { $null }
-                        $signal = if ($wifiOutput -match "Signal\s+:\s+(\d+)%") { $matches[1] } else { $null }
-                        if ($ssid) { $wifi = @{ SSID = $ssid; Signal = $signal } }
-                    }
-                } catch {
-                    # Silently continue if netsh fails
-                    $null
+                if (Test-WirelessAdapter -Adapter $adapter) {
+                    $wlan = Get-WlanInterfaceInfo -InterfaceGuid ([string]$adapter.InterfaceGuid)
+                    if ($wlan -and $wlan.Connected) { $wifi = @{ SSID = $wlan.SSID; Signal = $wlan.Signal } }
                 }
-                
-                # DHCP info
+
+                # DHCP info from CIM; times use a fixed format so they compare and parse in any culture
                 $dhcpServer = $null
                 $dhcpExpires = $null
                 $dhcpObtained = $null
                 if ($ipIf.Dhcp -eq "Enabled") {
-                    try {
-                        $ipconfigOutput = ipconfig /all | Out-String
-                        # Try to find the section for this interface
-                        $sections = $ipconfigOutput -split "`r?`n`r?`n"
-                        foreach ($section in $sections) {
-                            if ($section -match [regex]::Escape($InterfaceName) -or $section -match "adapter $InterfaceName") {
-                                if ($section -match "DHCP Server[.\s]*:\s*([\d.]+)") { 
-                                    $dhcpServer = $matches[1].Trim() 
-                                }
-                                if ($section -match "Lease Obtained[.\s]*:\s*(.+?)\r?\n") { 
-                                    $dhcpObtained = $matches[1].Trim() 
-                                }
-                                if ($section -match "Lease Expires[.\s]*:\s*(.+?)\r?\n") { 
-                                    $dhcpExpires = $matches[1].Trim() 
-                                }
-                                if ($dhcpServer) { break }
-                            }
-                        }
-                    } catch {
-                        # Silently continue if ipconfig parsing fails
-                        $null
+                    $lease = Get-DhcpLeaseInfo -InterfaceIndex $adapter.ifIndex
+                    if ($lease) {
+                        if ($lease.Server) { $dhcpServer = $lease.Server }
+                        if ($lease.Obtained) { $dhcpObtained = $lease.Obtained.ToString('yyyy-MM-dd HH:mm:ss') }
+                        if ($lease.Expires) { $dhcpExpires = $lease.Expires.ToString('yyyy-MM-dd HH:mm:ss') }
                     }
                 }
                 
@@ -135,7 +113,7 @@ function Start-LiveInterfaceMonitor {
                 if ($null -ne $prev.Status -and $prev.Status -ne $curr.Status) {
                     if ($curr.Status -eq 'Up') {
                         # Check if this is a WiFi adapter
-                        $isWiFi = ($null -ne $curr.WiFiSSID) -or ($InterfaceName -match 'Wi-?Fi|Wireless|WLAN')
+                        $isWiFi = ($null -ne $curr.WiFiSSID) -or (Test-WirelessAdapter -Adapter $adapter)
                         
                         Write-Host "[$ts] " -NoNewline -ForegroundColor Gray
                         if ($isWiFi) {
@@ -153,7 +131,7 @@ function Start-LiveInterfaceMonitor {
                         }
                     } elseif ($curr.Status -eq 'Disconnected') {
                         # Check if this is a WiFi adapter
-                        $isWiFi = ($null -ne $prev.WiFiSSID) -or ($InterfaceName -match 'Wi-?Fi|Wireless|WLAN')
+                        $isWiFi = ($null -ne $prev.WiFiSSID) -or (Test-WirelessAdapter -Adapter $adapter)
                         
                         Write-Host "[$ts] " -NoNewline -ForegroundColor Gray
                         if ($isWiFi) {
@@ -260,8 +238,8 @@ function Start-LiveInterfaceMonitor {
                 # This prevents false positives from clock drift or sub-second variations
                 if ($null -ne $prev.DHCPExpires -and $null -ne $curr.DHCPExpires) {
                     try {
-                        $prevExpiry = [DateTime]::Parse($prev.DHCPExpires)
-                        $currExpiry = [DateTime]::Parse($curr.DHCPExpires)
+                        $prevExpiry = [DateTime]::ParseExact($prev.DHCPExpires, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+                        $currExpiry = [DateTime]::ParseExact($curr.DHCPExpires, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
                         $timeDiff = ($currExpiry - $prevExpiry).TotalMinutes
                         
                         # Only trigger if lease time increased by more than 1 minute (actual renewal)
@@ -555,40 +533,20 @@ function Start-LiveInterfaceMonitor {
                             }
                             if ($curr.DHCPExpires) { 
                                 Write-Host "Lease Expires:  $($curr.DHCPExpires)" -ForegroundColor White
-                                try {
-                                    # Try parsing the date (handles various formats)
-                                    $expiryDate = [DateTime]::ParseExact($curr.DHCPExpires, 'dddd, d MMMM yyyy HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+                                $expiryDate = [DateTime]::MinValue
+                                if ([DateTime]::TryParseExact($curr.DHCPExpires, 'yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture,
+                                        [System.Globalization.DateTimeStyles]::None, [ref]$expiryDate)) {
                                     $timeSpan = $expiryDate - (Get-Date)
                                     if ($timeSpan.TotalSeconds -gt 0) {
                                         $days = [Math]::Floor($timeSpan.TotalDays)
-                                        $hours = $timeSpan.Hours
-                                        $minutes = $timeSpan.Minutes
-                                        $seconds = $timeSpan.Seconds
-                                        
-                                        if ($days -gt 0) {
-                                            $remaining = "{0}d {1:D2}h {2:D2}m" -f $days, $hours, $minutes
+                                        $remaining = if ($days -gt 0) {
+                                            "{0}d {1:D2}h {2:D2}m" -f $days, $timeSpan.Hours, $timeSpan.Minutes
                                         } else {
-                                            $remaining = "{0:D2}h {1:D2}m {2:D2}s" -f $hours, $minutes, $seconds
+                                            "{0:D2}h {1:D2}m {2:D2}s" -f $timeSpan.Hours, $timeSpan.Minutes, $timeSpan.Seconds
                                         }
                                         Write-Host "Time Remaining: $remaining" -ForegroundColor Green
                                     } else {
                                         Write-Host "Time Remaining: EXPIRED" -ForegroundColor Red
-                                    }
-                                } catch {
-                                    # Fallback: try standard Parse
-                                    try {
-                                        $expiryDate = [DateTime]::Parse($curr.DHCPExpires)
-                                        $timeSpan = $expiryDate - (Get-Date)
-                                        if ($timeSpan.TotalSeconds -gt 0) {
-                                            $hours = [Math]::Floor($timeSpan.TotalHours)
-                                            $minutes = $timeSpan.Minutes
-                                            $seconds = $timeSpan.Seconds
-                                            $remaining = "{0:D2}h {1:D2}m {2:D2}s" -f $hours, $minutes, $seconds
-                                            Write-Host "Time Remaining: $remaining" -ForegroundColor Green
-                                        }
-                                    } catch {
-                                        # Silently continue if date parsing fails
-                                        $null
                                     }
                                 }
                             }
