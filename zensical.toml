@@ -1,0 +1,62 @@
+[project]
+site_name = "Network Configuration Script"
+site_description = "Change IPv4 settings, run network diagnostics and watch adapters on Windows, from a window or the console."
+site_url = "https://dantdmnl.github.io/Network_Configuration_Script/"
+repo_url = "https://github.com/Dantdmnl/Network_Configuration_Script"
+repo_name = "Dantdmnl/Network_Configuration_Script"
+edit_uri = "edit/main/docs/"
+docs_dir = "docs"
+site_dir = "site"
+copyright = "MIT License - Dantdmnl"
+extra_css = ["stylesheets/docs.css"]
+nav = [
+  { "Home" = "index.md" },
+  { "Getting started" = [
+    { "First steps" = "getting-started.md" },
+    { "Requirements" = "requirements.md" },
+  ] },
+  { "Use the script" = [
+    { "The window" = "window.md" },
+    { "The console menu" = "console.md" },
+    { "IP settings and DHCP" = "ip-settings.md" },
+    { "IP profiles" = "profiles.md" },
+    { "Diagnostics and tools" = "diagnostics.md" },
+    { "Live monitor" = "monitor.md" },
+    { "Preferences" = "preferences.md" },
+    { "Terms explained" = "glossary.md" },
+  ] },
+  { "Maintain" = [
+    { "Backups and recovery" = "backup-and-recovery.md" },
+    { "Updates" = "updates.md" },
+    { "Troubleshooting" = "troubleshooting.md" },
+    { "Privacy and data" = "privacy.md" },
+  ] },
+  { "Contribute" = [
+    { "Development" = "development.md" },
+    { "Releases and CI" = "releases.md" },
+    { "Documentation website" = "documentation.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+font = false
+features = ["navigation.tabs", "navigation.sections", "navigation.top", "navigation.footer", "content.code.copy", "search.highlight"]
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "teal"
+accent = "teal"
+toggle.icon = "lucide/moon"
+toggle.name = "Dark mode"
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "teal"
+accent = "teal"
+toggle.icon = "lucide/sun"
+toggle.name = "Light mode"
+
+[project.validation]
+invalid_links = true
+invalid_link_anchors = true
