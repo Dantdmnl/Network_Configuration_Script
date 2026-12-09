@@ -823,7 +823,8 @@ function Get-GuiUpdateState {
         Compares this script with the latest release. Returns Status (Available, Current, Newer),
         Current, Latest and Release. Runs on the runner.
     #>
-    $release = Get-NetworkScriptRelease
+    param ([string]$Repository)
+    $release = Get-NetworkScriptRelease -Repository $Repository
     $current = [version]$script:ScriptVersion
     $status = if ($release.Version -gt $current) { 'Available' } elseif ($release.Version -eq $current) { 'Current' } else { 'Newer' }
     return [pscustomobject]@{ Status = $status; Current = $current.ToString(); Latest = $release.Version.ToString(); Release = $release }
@@ -918,6 +919,30 @@ function Get-GuiToolDefault {
     }
     if ($key -eq 'Traceroute.Target') { return '1.1.1.1' }
     return $Field.Default
+}
+
+function Resolve-GuiUpdateRepository {
+    <#
+    .SYNOPSIS
+        Checks the update source typed in Preferences. Returns owner/repository, or $null after
+        saying why it was refused or when the user declines a repository that is not the official one.
+        Empty text or 'default' means the official repository.
+    #>
+    param ([AllowEmptyString()][string]$Text, [string]$Current)
+    $repository = if (-not $Text -or $Text.Trim() -ieq 'default') { Get-NetworkScriptDefaultRepository } else { ConvertTo-NetworkScriptRepository -Text $Text }
+    if (-not $repository) {
+        [void](Show-GuiMessage -Icon Warning -Title 'Update source' -Message ("'$($Text.Trim())' is not a GitHub repository.`n`n" +
+            "Enter it as owner/repository, for example $(Get-NetworkScriptDefaultRepository), or as its github.com address."))
+        return $null
+    }
+    if ($repository -ine $Current -and -not (Test-NetworkScriptOfficialRepository -Repository $repository)) {
+        $answer = Show-GuiMessage -Icon Warning -Title 'Update source' -Buttons YesNo -DefaultButton Second -YesText 'Use this source' -NoText 'Cancel' `
+            -Message ("Updates will come from github.com/$repository instead of the official repository.`n`n" +
+            "An update replaces this script, which runs as administrator, with the code published there. " +
+            "Use only a repository you trust.")
+        if ($answer -ne 'Yes') { return $null }
+    }
+    return $repository
 }
 
 function Save-GuiPreferences {
@@ -1182,7 +1207,9 @@ function Invoke-GuiCheckUpdates {
         should restart with the new version.
     #>
     Set-GuiStatus -Message 'Checking for updates...' -DurationMs 0
-    try { $state = Invoke-GuiRunner -ScriptBlock { Get-GuiUpdateState } | Select-Object -Last 1 }
+    $repository = Get-NetworkScriptUpdateRepository
+    $source = if (Test-NetworkScriptOfficialRepository -Repository $repository) { 'the GitHub release' } else { "the GitHub release of $repository, which is not the official repository" }
+    try { $state = Invoke-GuiRunner -ArgumentList @($repository) -ScriptBlock { param($Repository) Get-GuiUpdateState -Repository $Repository } | Select-Object -Last 1 }
     catch {
         Set-GuiStatus -Message 'The update check failed.'
         [void](Show-GuiMessage -Icon Warning -Title 'Updates' -Message "Could not check for updates: $($_.Exception.Message)")
@@ -1194,7 +1221,7 @@ function Invoke-GuiCheckUpdates {
     }
     Set-GuiStatus -Message "Version $($state.Latest) is available."
     $answer = Show-GuiMessage -Title 'Update available' -Icon Question -Buttons YesNoCancel -YesText 'Install' -NoText 'Release notes' `
-        -Message ("Version $($state.Latest) is available; you have $($state.Current).`n`nThe update is downloaded from the GitHub release and checked " +
+        -Message ("Version $($state.Latest) is available; you have $($state.Current).`n`nThe update is downloaded from $source and checked " +
         "against its SHA-256 digest before it replaces this script. The current script is backed up first.")
     if ($answer -eq 'No') { try { Start-Process -FilePath $state.Release.ReleaseUrl } catch { Write-LogMessage -Message "Could not open the release notes: $_" -Level "DEBUG" }; return $null }
     if ($answer -ne 'Yes') { return $null }

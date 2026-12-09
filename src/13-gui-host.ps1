@@ -13,6 +13,7 @@ function Get-NetworkPreferenceDefaults {
         FluentStyle = $true        # Windows 11 style for Modern, when PowerShell 7.5+ is available
         AutoRefresh = $true        # The window watches adapters for changes
         HideAddresses = $false     # The window hides the last part of IP and MAC addresses
+        UpdateRepository = (Get-NetworkScriptDefaultRepository)   # GitHub owner/repository for updates
     }
 }
 
@@ -28,6 +29,7 @@ function Test-NetworkPreferenceValue {
         'FluentStyle' { return ($Value -is [bool]) }
         'AutoRefresh' { return ($Value -is [bool]) }
         'HideAddresses' { return ($Value -is [bool]) }
+        'UpdateRepository' { return ($Value -is [string] -and (Test-NetworkScriptRepository -Repository $Value)) }
         default { return $false }
     }
 }

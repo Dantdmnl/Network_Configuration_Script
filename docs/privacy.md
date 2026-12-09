@@ -8,7 +8,7 @@ them.
 | Action | What is sent | To |
 | --- | --- | --- |
 | MAC vendor lookup | The first six digits of the MAC address you look up | `api.macvendors.com` |
-| Update check | A request for the latest release; when you install, the download of the script | GitHub |
+| Update check | A request for the latest release of the update source; when you install, the download of the script | GitHub (the official repository unless you choose another) |
 
 Diagnostics such as ping, DNS lookup and traceroute send network traffic to the addresses you
 enter, as those tools always do.
@@ -24,7 +24,7 @@ Everything is in `%APPDATA%\Network_Configuration_Script`:
 | Profiles | `Profiles\*.json` | Full IP settings, because they are needed to apply them |
 | Backups | `Backups\*.json` | Full IP settings of an adapter before a change, and earlier versions of the script |
 | Selected adapter | `selected_interface.txt` | The adapter name |
-| Preferences | `preferences.json` | Startup mode, look, watching, hidden addresses |
+| Preferences | `preferences.json` | Startup mode, look, watching, hidden addresses, update source |
 | Desktop shortcut | `Network Configuration.lnk` on your desktop | The path to the script. Only when you create it |
 
 ## The log

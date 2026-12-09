@@ -7,6 +7,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($sourcePath, [r
 if ($parseErrors) { throw 'Network script has parse errors.' }
 
 foreach ($name in @('New-ManagedBackupPath', 'ConvertTo-NetworkScriptReleaseInfo', 'Get-NetworkScriptRelease',
+        'Get-NetworkScriptDefaultRepository', 'ConvertTo-NetworkScriptRepository', 'Test-NetworkScriptRepository', 'Test-NetworkScriptOfficialRepository',
         'Get-NetworkScriptFileVersion', 'Install-NetworkScriptUpdate', 'Install-NetworkScriptRelease', 'Update-NetworkScript')) {
     $definition = $ast.FindAll({
         param($node)
@@ -32,14 +33,14 @@ function New-TestRelease([string]$Tag, [string]$Content, [string]$Digest, [long]
         tag_name = $Tag; draft = $false; prerelease = $false
         assets = @([pscustomobject]@{
             name = 'Network_Configuration.ps1'; state = 'uploaded'; digest = $Digest; size = $Size
-            browser_download_url = "https://github.com/Dantdmnl/Network_Configuration_Script/releases/download/$Tag/Network_Configuration.ps1"
+            browser_download_url = "https://github.com/$($script:UpdateRepository)/releases/download/$Tag/Network_Configuration.ps1"
         })
     }
 }
 
 function Invoke-RestMethod {
     param($Uri, $Headers, $TimeoutSec)
-    if ($Uri -ne 'https://api.github.com/repos/Dantdmnl/Network_Configuration_Script/releases/latest') { throw "Unexpected API URL $Uri" }
+    if ($Uri -cne "https://api.github.com/repos/$($script:UpdateRepository)/releases/latest") { throw "Unexpected API URL $Uri" }
     if ($script:ApiFailure) { throw 'Injected API failure' }
     return $script:MockRelease
 }
@@ -50,6 +51,9 @@ function Invoke-WebRequest {
     [System.IO.File]::WriteAllBytes($OutFile, $utf8.GetBytes($script:MockDownload))
 }
 function Read-YesNo { return $script:Answer }
+# The chosen update source; the preference file itself is covered by the core tests.
+function Get-NetworkScriptUpdateRepository { return $script:UpdateRepository }
+$script:UpdateRepository = 'Dantdmnl/Network_Configuration_Script'
 function Write-LogMessage {}
 function Invoke-BackupRetention {}
 function Write-Host {}
@@ -154,6 +158,37 @@ try {
     try { Install-NetworkScriptUpdate -Release $info -CurrentScriptPath $script:CurrentPath -BackupPath (Join-Path $script:TestRoot 'missing\backup.ps1') } catch { $failed = $true }
     Assert-True $failed 'Missing backup directory did not fail.'
     Assert-Unchanged -Case 'backup failure'
+
+    # Another update source: the API, the download and the backup check all use that repository.
+    $script:UpdateRepository = 'example-org/Network_Configuration_Fork'
+    Reset-Case
+    $script:MockDownload = $newScript; $script:MockRelease = New-TestRelease -Tag 'v1.1' -Content $newScript
+    Update-NetworkScript -CurrentScriptPath $script:CurrentPath
+    Assert-True ([System.IO.File]::ReadAllText($script:CurrentPath) -ceq $newScript) 'Update from another repository did not replace the script.'
+    Assert-True ($script:Downloads.Count -eq 1 -and $script:Downloads[0] -ceq 'https://github.com/example-org/Network_Configuration_Fork/releases/download/v1.1/Network_Configuration.ps1') 'Unexpected download URL for another repository.'
+    Get-ChildItem -LiteralPath $script:BackupsPath -File | Remove-Item -Force
+
+    # A release whose asset lives in a different repository than the update source is refused.
+    Reset-Case
+    $script:MockRelease = New-TestRelease -Tag 'v1.1' -Content $newScript | ForEach-Object {
+        $_.assets[0].browser_download_url = 'https://github.com/Dantdmnl/Network_Configuration_Script/releases/download/v1.1/Network_Configuration.ps1'; $_ }
+    Update-NetworkScript -CurrentScriptPath $script:CurrentPath
+    Assert-Unchanged -Case 'asset from another repository' -NoDownload
+
+    # Owner and repository names ignore case, as on GitHub; the tag must still match exactly.
+    $caseInfo = ConvertTo-NetworkScriptReleaseInfo -Repository 'Example-Org/network_configuration_fork' -Release (New-TestRelease -Tag 'v1.1' -Content $newScript)
+    Assert-True ($caseInfo.DownloadUrl -ceq 'https://github.com/Example-Org/network_configuration_fork/releases/download/v1.1/Network_Configuration.ps1') 'Repository case was not accepted.'
+    $tagCaseFailed = $false
+    try { $null = ConvertTo-NetworkScriptReleaseInfo -Repository $script:UpdateRepository -Release (New-TestRelease -Tag 'v1.1' -Content $newScript | ForEach-Object {
+        $_.assets[0].browser_download_url = "https://github.com/$($script:UpdateRepository)/releases/download/V1.1/Network_Configuration.ps1"; $_ }) } catch { $tagCaseFailed = $true }
+    Assert-True $tagCaseFailed 'A download URL with a different tag was accepted.'
+
+    # An invalid update source is refused before any request.
+    $script:UpdateRepository = 'not a repository'
+    Reset-Case
+    Update-NetworkScript -CurrentScriptPath $script:CurrentPath
+    Assert-Unchanged -Case 'invalid update source' -NoDownload
+    $script:UpdateRepository = 'Dantdmnl/Network_Configuration_Script'
 
     Write-Output 'Updater tests passed.'
 } finally {

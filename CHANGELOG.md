@@ -19,7 +19,9 @@ This project follows a practical changelog format for a single-file Windows Powe
 - **Hide addresses** (`Ctrl+H`) hides the last part of IP and MAC addresses in the window, for screen sharing and screenshots. Copy still gives the full values.
 - Tool results and the connection test appear line by line while they run.
 - The window fits smaller screens: it opens within the work area, the command buttons show only icons when narrow, the details move below the list when narrower, and Activity gets smaller on low screens.
-- Preferences (startup mode, look, adapter watching, hidden addresses) in `preferences.json`, included in the data export and removed with all local data.
+- Update source: updates can come from another GitHub repository, set under Preferences > Updates or with `U` > `S` in the console. The same release checks apply. The script asks before it saves a source other than the official repository and names that source when it checks.
+- Preferences (startup mode, look, adapter watching, hidden addresses, update source) in `preferences.json`, included in the data export and removed with all local data.
+- Unavailable buttons in the Windows 11 style are clearly faded.
 - A documentation site, published from `docs/` to GitHub Pages.
 
 ### Security

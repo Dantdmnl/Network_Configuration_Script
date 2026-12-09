@@ -1,15 +1,70 @@
 #region Script updates
 
+function Get-NetworkScriptDefaultRepository {
+    <# .SYNOPSIS
+        The official GitHub repository that updates come from unless another source is chosen.
+    #>
+    return 'Dantdmnl/Network_Configuration_Script'
+}
+
+function ConvertTo-NetworkScriptRepository {
+    <#
+    .SYNOPSIS
+        Reads an update source as owner/repository. Accepts owner/repository or the repository's
+        https://github.com address. Returns $null when the text is not a GitHub repository. Pure function.
+    #>
+    param ([AllowNull()][AllowEmptyString()][string]$Text)
+    if (-not $Text) { return $null }
+    $value = $Text.Trim() -replace '^(?:https://)?(?:www\.)?github\.com/', ''
+    $value = $value -replace '(?:\.git)?/*$', ''
+    $match = [regex]::Match($value, '^([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})/([A-Za-z0-9._-]{1,100})$')
+    if (-not $match.Success -or $match.Groups[2].Value -in @('.', '..')) { return $null }
+    return '{0}/{1}' -f $match.Groups[1].Value, $match.Groups[2].Value
+}
+
+function Test-NetworkScriptRepository {
+    <# .SYNOPSIS
+        Whether a value is a repository in the stored owner/repository form. Pure function.
+    #>
+    param ([AllowNull()][AllowEmptyString()][string]$Repository)
+    return ([bool]$Repository -and (ConvertTo-NetworkScriptRepository -Text $Repository) -ceq $Repository)
+}
+
+function Test-NetworkScriptOfficialRepository {
+    <# .SYNOPSIS
+        Whether a repository is the official one (GitHub names ignore case). Pure function.
+    #>
+    param ([AllowNull()][AllowEmptyString()][string]$Repository)
+    return ($Repository -ieq (Get-NetworkScriptDefaultRepository))
+}
+
+function Get-NetworkScriptUpdateRepository {
+    <# .SYNOPSIS
+        The repository updates come from: the UpdateRepository preference, or the official repository.
+    #>
+    $configured = $null
+    try { $configured = (Get-NetworkPreferences).UpdateRepository }
+    catch { Write-LogMessage -Message "Could not read the update source; using the official repository: $($_.Exception.Message)" -Level "WARN" }
+    if (Test-NetworkScriptRepository -Repository $configured) { return $configured }
+    return Get-NetworkScriptDefaultRepository
+}
+
 function ConvertTo-NetworkScriptReleaseInfo {
     <#
     .SYNOPSIS
         Validates a GitHub release object and returns what the updater needs from it.
     .DESCRIPTION
         Accepts only a stable release tagged v<version> with exactly one uploaded
-        Network_Configuration.ps1 asset that has a SHA-256 digest and the expected download URL.
+        Network_Configuration.ps1 asset that has a SHA-256 digest and the download URL of that
+        release in the update source repository (the official repository when none is given).
     #>
-    param ([Parameter(Mandatory=$true)]$Release)
+    param (
+        [Parameter(Mandatory=$true)]$Release,
+        [string]$Repository
+    )
 
+    if (-not $Repository) { $Repository = Get-NetworkScriptDefaultRepository }
+    if (-not (Test-NetworkScriptRepository -Repository $Repository)) { throw 'The update source is not a GitHub repository in the form owner/repository.' }
     $tag = [string]$Release.tag_name
     if ($Release.draft -or $Release.prerelease -or $tag -cnotmatch '^[Vv]\d+(\.\d+){1,3}$') {
         throw 'The latest release is not a supported stable version.'
@@ -23,9 +78,15 @@ function ConvertTo-NetworkScriptReleaseInfo {
     $size = [long]$asset.size
     if ($size -le 0 -or $size -gt 5MB) { throw 'Unexpected release asset size.' }
 
-    $releasesUrl = 'https://github.com/Dantdmnl/Network_Configuration_Script/releases'
+    # GitHub owner and repository names ignore case; the tag and file name must match exactly.
+    $releasesUrl = "https://github.com/$Repository/releases"
     $downloadUrl = "$releasesUrl/download/$tag/Network_Configuration.ps1"
-    if ([string]$asset.browser_download_url -cne $downloadUrl) { throw 'Unexpected release download URL.' }
+    $assetUrl = [string]$asset.browser_download_url
+    $prefix = "$releasesUrl/download/"
+    if (-not $assetUrl.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $assetUrl.Substring([Math]::Min($assetUrl.Length, $prefix.Length)) -cne "$tag/Network_Configuration.ps1") {
+        throw "The release download address does not belong to $Repository."
+    }
 
     return [pscustomobject]@{
         Version = [version]$tag.Substring(1)
@@ -34,21 +95,34 @@ function ConvertTo-NetworkScriptReleaseInfo {
         Digest = [string]$asset.digest
         Size = $size
         ReleaseUrl = "$releasesUrl/tag/$tag"
+        Repository = $Repository
     }
 }
 
 function Get-NetworkScriptRelease {
     <#
     .SYNOPSIS
-        Reads the latest stable release from GitHub without downloading or running code.
+        Reads the latest stable release of the update source from GitHub without downloading or
+        running code. Without -Repository it uses the chosen update source.
     #>
+    param ([string]$Repository)
+    if (-not $Repository) { $Repository = Get-NetworkScriptUpdateRepository }
+    if (-not (Test-NetworkScriptRepository -Repository $Repository)) { throw 'The update source is not a GitHub repository in the form owner/repository.' }
     $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
     try {
         [Net.ServicePointManager]::SecurityProtocol = $previousProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/Dantdmnl/Network_Configuration_Script/releases/latest' `
-            -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Network-Configuration-Script-Updater' } `
-            -TimeoutSec 20 -ErrorAction Stop
-        return ConvertTo-NetworkScriptReleaseInfo -Release $release
+        try {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" `
+                -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Network-Configuration-Script-Updater' } `
+                -TimeoutSec 20 -ErrorAction Stop
+        } catch {
+            $requestError = $_
+            $statusCode = 0
+            try { $statusCode = [int]$requestError.Exception.Response.StatusCode } catch { $statusCode = 0 }
+            if ($statusCode -eq 404) { throw "No published release was found in $Repository. Check the update source." }
+            throw $requestError
+        }
+        return ConvertTo-NetworkScriptReleaseInfo -Release $release -Repository $Repository
     } finally {
         [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
     }
@@ -88,7 +162,7 @@ function Install-NetworkScriptUpdate {
     )
 
     # Revalidate the input and use only the URL built from the repository and tag.
-    $checked = ConvertTo-NetworkScriptReleaseInfo -Release ([pscustomobject]@{
+    $checked = ConvertTo-NetworkScriptReleaseInfo -Repository ([string]$Release.Repository) -Release ([pscustomobject]@{
         tag_name = $Release.Tag; draft = $false; prerelease = $false
         assets = @([pscustomobject]@{
             name = 'Network_Configuration.ps1'; state = 'uploaded'; digest = $Release.Digest
@@ -184,8 +258,12 @@ function Update-NetworkScript {
         return
     }
 
-    Write-Host "Checking for script updates..." -ForegroundColor Yellow
-    Write-LogMessage -Message "Checking for script updates..." -Level "INFO"
+    $updateRepository = Get-NetworkScriptUpdateRepository
+    Write-Host "Checking for script updates from github.com/$updateRepository..." -ForegroundColor Yellow
+    if (-not (Test-NetworkScriptOfficialRepository -Repository $updateRepository)) {
+        Write-Host "This is not the official repository. Change it with [S] in the Updates menu." -ForegroundColor Yellow
+    }
+    Write-LogMessage -Message "Checking for script updates from $updateRepository..." -Level "INFO"
 
     # Ensure the version file exists
     if (-not (Test-Path $versionFilePath)) {
@@ -201,7 +279,7 @@ function Update-NetworkScript {
     }
 
     try {
-        $release = Get-NetworkScriptRelease
+        $release = Get-NetworkScriptRelease -Repository $updateRepository
     } catch {
         Write-Host "Could not check for updates: $($_.Exception.Message)" -ForegroundColor Red
         Write-LogMessage -Message "Update check failed: $($_.Exception.Message)" -Level "ERROR"
@@ -250,5 +328,65 @@ function Update-NetworkScript {
 
     Write-Host "A backup of the current script has been saved as $BackupPath." -ForegroundColor Yellow
     Write-Host "The script has been updated successfully to version $remoteVersion. Rerun the script to apply the update." -ForegroundColor Green
+}
+
+function Set-NetworkScriptUpdateRepository {
+    <#
+    .SYNOPSIS
+        Saves the update source. Accepts owner/repository or a github.com address; an empty value
+        or 'default' returns to the official repository. Returns the saved repository.
+    #>
+    param ([AllowEmptyString()][string]$Text)
+    $repository = if (-not $Text -or $Text.Trim() -ieq 'default') { Get-NetworkScriptDefaultRepository } else { ConvertTo-NetworkScriptRepository -Text $Text }
+    if (-not $repository) { throw 'Enter the update source as owner/repository, for example Dantdmnl/Network_Configuration_Script.' }
+    Set-NetworkPreference -Name 'UpdateRepository' -Value $repository
+    return $repository
+}
+
+function Invoke-NetworkScriptUpdateMenu {
+    <#
+    .SYNOPSIS
+        Console Updates menu: check for updates, or change where updates come from.
+    #>
+    param ([string]$CurrentScriptPath)
+    $repository = Get-NetworkScriptUpdateRepository
+    $official = Test-NetworkScriptOfficialRepository -Repository $repository
+    Write-Host ""
+    Write-Host "=== Updates ===" -ForegroundColor Cyan
+    Write-Host "  Update source: github.com/$repository $(if ($official) { '(official)' } else { '(not the official repository)' })" -ForegroundColor $(if ($official) { 'White' } else { 'Yellow' })
+    Write-Host "  [Enter] Check for updates   [S] Change update source   [0] Back" -ForegroundColor White
+    $choice = (Read-Host "  Choice").Trim()
+    if ($choice -eq '0') { return }
+    if ($choice -ine 's') {
+        if ($CurrentScriptPath) { Update-NetworkScript -CurrentScriptPath $CurrentScriptPath } else { Update-NetworkScript }
+        return
+    }
+    Write-Host ""
+    Write-Host "  Enter a GitHub repository as owner/repository or its github.com address." -ForegroundColor White
+    Write-Host "  Updates are installed only from its latest stable release, checked against GitHub's SHA-256 digest." -ForegroundColor Gray
+    Write-Host "  Leave empty to keep $repository; type 'default' for the official repository." -ForegroundColor Gray
+    $text = (Read-Host "  Update source").Trim()
+    if (-not $text) { Write-Host "  The update source was not changed." -ForegroundColor Yellow; return }
+    $newRepository = if ($text -ieq 'default') { Get-NetworkScriptDefaultRepository } else { ConvertTo-NetworkScriptRepository -Text $text }
+    if (-not $newRepository) {
+        Write-Host "  '$text' is not a GitHub repository. Use owner/repository, for example $(Get-NetworkScriptDefaultRepository)." -ForegroundColor Red
+        return
+    }
+    if (-not (Test-NetworkScriptOfficialRepository -Repository $newRepository)) {
+        Write-Host ""
+        Write-Host "  Updates from $newRepository replace this script with code published there, and the script" -ForegroundColor Yellow
+        Write-Host "  runs as administrator. Use only a repository you trust." -ForegroundColor Yellow
+        if (-not (Read-YesNo -Prompt "  Use github.com/$($newRepository) as the update source?" -Default $false)) {
+            Write-Host "  The update source was not changed." -ForegroundColor Yellow
+            return
+        }
+    }
+    try {
+        $saved = Set-NetworkScriptUpdateRepository -Text $newRepository
+        Write-Host "  [OK] Updates now come from github.com/$saved." -ForegroundColor Green
+    } catch {
+        Write-Host "  The update source could not be saved: $($_.Exception.Message)" -ForegroundColor Red
+        Write-LogMessage -Message "Could not save the update source: $($_.Exception.Message)" -Level "ERROR"
+    }
 }
 #endregion

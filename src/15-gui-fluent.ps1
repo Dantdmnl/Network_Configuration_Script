@@ -54,6 +54,30 @@ function Set-FluentWindowFit {
     }
 }
 
+function Set-FluentDisabledLook {
+    <#
+    .SYNOPSIS
+        Makes unavailable buttons, check boxes and option buttons clearly faded. The Windows 11 theme
+        only dims their text a little, and icon glyphs keep their color. Call it when the window is loaded.
+    #>
+    param ([Parameter(Mandatory=$true)][System.Windows.DependencyObject]$Root)
+    $pending = New-Object System.Collections.Stack
+    $pending.Push($Root)
+    while ($pending.Count -gt 0) {
+        $node = $pending.Pop()
+        if ($node -is [System.Windows.Controls.Primitives.ButtonBase]) {
+            $node.Opacity = $(if ($node.IsEnabled) { 1.0 } else { 0.4 })
+            $node.Add_IsEnabledChanged({
+                param($disabledSender)
+                $disabledSender.Opacity = $(if ($disabledSender.IsEnabled) { 1.0 } else { 0.4 })
+            })
+        }
+        foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
+            if ($child -is [System.Windows.DependencyObject]) { $pending.Push($child) }
+        }
+    }
+}
+
 function Show-FluentWindowDialog {
     <# .SYNOPSIS
         Shows a dialog over the main window (or centered on screen before it exists).
@@ -62,7 +86,7 @@ function Show-FluentWindowDialog {
     $owner = $script:FluentMainWindow
     if ($owner -and $owner.IsLoaded -and $owner.IsVisible) { $Window.Owner = $owner }
     else { $Window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen; $Window.ShowInTaskbar = $true }
-    $Window.Add_Loaded({ param($windowSender) Set-FluentWindowFit -Window $windowSender })
+    $Window.Add_Loaded({ param($windowSender) Set-FluentWindowFit -Window $windowSender; Set-FluentDisabledLook -Root $windowSender })
     return $Window.ShowDialog()
 }
 
@@ -639,7 +663,7 @@ function Show-FluentPreferencesDialog {
     .SYNOPSIS
         Preferences. Returns $true when a change needs a restart of the window.
     #>
-    $preferences = Get-NetworkPreferences
+    $prefCurrent = Get-NetworkPreferences
     $fluent = Get-FluentAvailability
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -661,6 +685,14 @@ function Show-FluentPreferencesDialog {
       <RadioButton x:Name="ThemeClassic" GroupName="Theme" Content="Classic" Margin="0,8,0,0"/>
       <TextBlock Text="Monitoring" FontWeight="SemiBold" Margin="0,18,0,6"/>
       <CheckBox x:Name="AutoRefresh" Content="Watch adapters and report changes in Activity"/>
+      <TextBlock Text="Updates" FontWeight="SemiBold" Margin="0,18,0,6"/>
+      <TextBlock Text="Update source (GitHub owner/repository)" Margin="0,0,0,4"/>
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <TextBox x:Name="UpdateRepository" ToolTip="For example Dantdmnl/Network_Configuration_Script, or the repository's github.com address"/>
+        <Button x:Name="UpdateDefault" Grid.Column="1" Content="Official" Margin="8,0,0,0" ToolTip="Use the official repository"/>
+      </Grid>
+      <TextBlock x:Name="UpdateNote" Margin="0,4,0,0" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
     </StackPanel>
     <Border Grid.Row="1" Padding="24,20" BorderThickness="0,1,0,0"
             Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
@@ -674,11 +706,22 @@ function Show-FluentPreferencesDialog {
 '@
     $prefWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
     $get = { param($Name) $prefWindow.FindName($Name) }
-    (& $get "Mode$(if ($preferences.PreferredMode -eq 'GUI') { 'Gui' } elseif ($preferences.PreferredMode -eq 'CLI') { 'Cli' } else { 'Prompt' })").IsChecked = $true
-    (& $get "Theme$($preferences.Theme)").IsChecked = $true
-    (& $get 'FluentStyle').IsChecked = $preferences.FluentStyle
+    (& $get "Mode$(if ($prefCurrent.PreferredMode -eq 'GUI') { 'Gui' } elseif ($prefCurrent.PreferredMode -eq 'CLI') { 'Cli' } else { 'Prompt' })").IsChecked = $true
+    (& $get "Theme$($prefCurrent.Theme)").IsChecked = $true
+    (& $get 'FluentStyle').IsChecked = $prefCurrent.FluentStyle
     (& $get 'FluentNote').Text = $fluent.Reason
-    (& $get 'AutoRefresh').IsChecked = $preferences.AutoRefresh
+    (& $get 'AutoRefresh').IsChecked = $prefCurrent.AutoRefresh
+    (& $get 'UpdateRepository').Text = $prefCurrent.UpdateRepository
+    $prefSyncSource = {
+        $prefTyped = ConvertTo-NetworkScriptRepository -Text (& $get 'UpdateRepository').Text
+        (& $get 'UpdateNote').Text = $(if (-not $prefTyped) { 'Enter owner/repository. Only stable releases with a SHA-256 digest are installed.' }
+            elseif (Test-NetworkScriptOfficialRepository -Repository $prefTyped) { 'The official repository. Only stable releases with a SHA-256 digest are installed.' }
+            else { 'Not the official repository: use only a source you trust. Only stable releases with a SHA-256 digest are installed.' })
+        (& $get 'UpdateDefault').IsEnabled = -not (Test-NetworkScriptOfficialRepository -Repository $prefTyped)
+    }
+    (& $get 'UpdateRepository').Add_TextChanged($prefSyncSource)
+    (& $get 'UpdateDefault').Add_Click({ (& $get 'UpdateRepository').Text = Get-NetworkScriptDefaultRepository })
+    & $prefSyncSource
     $syncFluent = { (& $get 'FluentStyle').IsEnabled = [bool](& $get 'ThemeModern').IsChecked }
     (& $get 'ThemeModern').Add_Checked($syncFluent)
     (& $get 'ThemeClassic').Add_Checked($syncFluent)
@@ -688,7 +731,9 @@ function Show-FluentPreferencesDialog {
     (& $get 'SaveButton').Add_Click({
         $mode = if ((& $get 'ModeGui').IsChecked) { 'GUI' } elseif ((& $get 'ModeCli').IsChecked) { 'CLI' } else { 'Prompt' }
         $theme = if ((& $get 'ThemeClassic').IsChecked) { 'Classic' } else { 'Modern' }
-        $changes = @{ PreferredMode = $mode; Theme = $theme; FluentStyle = [bool](& $get 'FluentStyle').IsChecked; AutoRefresh = [bool](& $get 'AutoRefresh').IsChecked }
+        $prefRepository = Resolve-GuiUpdateRepository -Text (& $get 'UpdateRepository').Text -Current $prefCurrent.UpdateRepository
+        if (-not $prefRepository) { (& $get 'UpdateRepository').Focus() | Out-Null; return }
+        $changes = @{ PreferredMode = $mode; Theme = $theme; FluentStyle = [bool](& $get 'FluentStyle').IsChecked; AutoRefresh = [bool](& $get 'AutoRefresh').IsChecked; UpdateRepository = $prefRepository }
         try { $script:FluentPreferencesRestart = Save-GuiPreferences -Changes $changes }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
         $prefWindow.Close()
@@ -1436,7 +1481,7 @@ function Show-FluentGUI {
         }
     }
     $mainWindow.Add_SizeChanged({ & $mainUpdateLayout })
-    $mainWindow.Add_Loaded({ Set-FluentWindowFit -Window $mainWindow; & $mainUpdateLayout })
+    $mainWindow.Add_Loaded({ Set-FluentWindowFit -Window $mainWindow; Set-FluentDisabledLook -Root $mainWindow; & $mainUpdateLayout })
 
     Write-LogMessage -Message 'Entering window mode (Windows 11 style)' -Level "INFO"
     [void]$mainWindow.ShowDialog()

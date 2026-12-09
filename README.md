@@ -51,7 +51,7 @@ The script opens a window or the console menu; at startup it asks which, and you
 - **Logging Choice**: Explicit opt-in for logging; profiles and backups are created by user actions
 - **Stored Data**: Interface names, timestamps, masked log IP addresses, and full settings in saved profiles/backups
 - **Data Controls**: Access, logs-only deletion, full local-data deletion, consent changes, and export
-- **Local Storage**: Logs, profiles, and backups stay in `%APPDATA%\Network_Configuration_Script`. MAC vendor lookup sends the first six MAC digits (the vendor prefix) to `api.macvendors.com`; update checks read the latest release from the GitHub API and download its script asset from GitHub.
+- **Local Storage**: Logs, profiles, and backups stay in `%APPDATA%\Network_Configuration_Script`. MAC vendor lookup sends the first six MAC digits (the vendor prefix) to `api.macvendors.com`; update checks read the latest release of the update source (the official repository by default) from the GitHub API and download its script asset from GitHub.
 - **Privacy Dashboard**: Dedicated menu for privacy controls
 - **Retention Controls**: Log rotation plus age/count cleanup for logs and managed backups
 - **Log Viewer**: Search current and rotated JSON logs by message text, severity, and date; page through results in the console
@@ -62,7 +62,7 @@ The script opens a window or the console menu; at startup it asks which, and you
 - **Input Validation**: IPv4 addresses, subnet masks, and DNS server addresses
 - **Consistent Prompts**: `y/yes/n/no` confirmation handling across common workflows
 - **Auto Version Sync**: Version tracking from script header
-- **Verified Updates**: Updates come only from the latest stable GitHub release. The download must match the SHA-256 digest GitHub publishes for the release asset, its size and version header, and must parse before it replaces the script; the previous script is kept as a managed backup
+- **Verified Updates**: Updates come only from the latest stable GitHub release of the update source: the official repository, or another GitHub repository you choose in Preferences or with `U` > `S` in the console. The download must match the SHA-256 digest GitHub publishes for the release asset, its size and version header, and must parse before it replaces the script; the previous script is kept as a managed backup
 - **PSScriptAnalyzer Clean**: Clean with the included project settings for this interactive console utility
 
 ## Quick Actions

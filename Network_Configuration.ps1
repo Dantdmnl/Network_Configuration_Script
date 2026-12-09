@@ -485,7 +485,7 @@ function Get-GDPRConsent {
     Write-Host "Data Protection:" -ForegroundColor Green
     Write-Host "  [OK] Logs, profiles, and backups are stored locally" -ForegroundColor Gray
     Write-Host "  - MAC vendor lookup sends a MAC prefix to api.macvendors.com" -ForegroundColor Gray
-    Write-Host "  - Checking for updates contacts GitHub and downloads the release script" -ForegroundColor Gray
+    Write-Host "  - Checking for updates contacts GitHub (the chosen update source) and downloads the release script" -ForegroundColor Gray
     Write-Host "  [OK] IP addresses are pseudonymized (last octet hidden)" -ForegroundColor Gray
     Write-Host "  [OK] You can delete logs or all local data at any time" -ForegroundColor Gray
     Write-Host "  [OK] Logs are stored in: $script:AppDataDir" -ForegroundColor Gray
@@ -648,7 +648,7 @@ function Show-PrivacyNotice {
     Write-Host "6. DATA SHARING" -ForegroundColor Yellow
     Write-Host "   - Logs, profiles, and backups are stored locally" -ForegroundColor Green
     Write-Host "   - MAC vendor lookup sends the first 6 MAC digits to api.macvendors.com" -ForegroundColor White
-    Write-Host "   - Update checks read the latest GitHub release and download its script" -ForegroundColor White
+    Write-Host "   - Update checks read the latest GitHub release of the update source and download its script" -ForegroundColor White
     Write-Host ""
     Write-Host "7. DATA CONTROLS" -ForegroundColor Yellow
     Write-Host "   - View logs" -ForegroundColor White
@@ -1257,16 +1257,71 @@ function Show-LogViewer {
 
 #region Script updates
 
+function Get-NetworkScriptDefaultRepository {
+    <# .SYNOPSIS
+        The official GitHub repository that updates come from unless another source is chosen.
+    #>
+    return 'Dantdmnl/Network_Configuration_Script'
+}
+
+function ConvertTo-NetworkScriptRepository {
+    <#
+    .SYNOPSIS
+        Reads an update source as owner/repository. Accepts owner/repository or the repository's
+        https://github.com address. Returns $null when the text is not a GitHub repository. Pure function.
+    #>
+    param ([AllowNull()][AllowEmptyString()][string]$Text)
+    if (-not $Text) { return $null }
+    $value = $Text.Trim() -replace '^(?:https://)?(?:www\.)?github\.com/', ''
+    $value = $value -replace '(?:\.git)?/*$', ''
+    $match = [regex]::Match($value, '^([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})/([A-Za-z0-9._-]{1,100})$')
+    if (-not $match.Success -or $match.Groups[2].Value -in @('.', '..')) { return $null }
+    return '{0}/{1}' -f $match.Groups[1].Value, $match.Groups[2].Value
+}
+
+function Test-NetworkScriptRepository {
+    <# .SYNOPSIS
+        Whether a value is a repository in the stored owner/repository form. Pure function.
+    #>
+    param ([AllowNull()][AllowEmptyString()][string]$Repository)
+    return ([bool]$Repository -and (ConvertTo-NetworkScriptRepository -Text $Repository) -ceq $Repository)
+}
+
+function Test-NetworkScriptOfficialRepository {
+    <# .SYNOPSIS
+        Whether a repository is the official one (GitHub names ignore case). Pure function.
+    #>
+    param ([AllowNull()][AllowEmptyString()][string]$Repository)
+    return ($Repository -ieq (Get-NetworkScriptDefaultRepository))
+}
+
+function Get-NetworkScriptUpdateRepository {
+    <# .SYNOPSIS
+        The repository updates come from: the UpdateRepository preference, or the official repository.
+    #>
+    $configured = $null
+    try { $configured = (Get-NetworkPreferences).UpdateRepository }
+    catch { Write-LogMessage -Message "Could not read the update source; using the official repository: $($_.Exception.Message)" -Level "WARN" }
+    if (Test-NetworkScriptRepository -Repository $configured) { return $configured }
+    return Get-NetworkScriptDefaultRepository
+}
+
 function ConvertTo-NetworkScriptReleaseInfo {
     <#
     .SYNOPSIS
         Validates a GitHub release object and returns what the updater needs from it.
     .DESCRIPTION
         Accepts only a stable release tagged v<version> with exactly one uploaded
-        Network_Configuration.ps1 asset that has a SHA-256 digest and the expected download URL.
+        Network_Configuration.ps1 asset that has a SHA-256 digest and the download URL of that
+        release in the update source repository (the official repository when none is given).
     #>
-    param ([Parameter(Mandatory=$true)]$Release)
+    param (
+        [Parameter(Mandatory=$true)]$Release,
+        [string]$Repository
+    )
 
+    if (-not $Repository) { $Repository = Get-NetworkScriptDefaultRepository }
+    if (-not (Test-NetworkScriptRepository -Repository $Repository)) { throw 'The update source is not a GitHub repository in the form owner/repository.' }
     $tag = [string]$Release.tag_name
     if ($Release.draft -or $Release.prerelease -or $tag -cnotmatch '^[Vv]\d+(\.\d+){1,3}$') {
         throw 'The latest release is not a supported stable version.'
@@ -1280,9 +1335,15 @@ function ConvertTo-NetworkScriptReleaseInfo {
     $size = [long]$asset.size
     if ($size -le 0 -or $size -gt 5MB) { throw 'Unexpected release asset size.' }
 
-    $releasesUrl = 'https://github.com/Dantdmnl/Network_Configuration_Script/releases'
+    # GitHub owner and repository names ignore case; the tag and file name must match exactly.
+    $releasesUrl = "https://github.com/$Repository/releases"
     $downloadUrl = "$releasesUrl/download/$tag/Network_Configuration.ps1"
-    if ([string]$asset.browser_download_url -cne $downloadUrl) { throw 'Unexpected release download URL.' }
+    $assetUrl = [string]$asset.browser_download_url
+    $prefix = "$releasesUrl/download/"
+    if (-not $assetUrl.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $assetUrl.Substring([Math]::Min($assetUrl.Length, $prefix.Length)) -cne "$tag/Network_Configuration.ps1") {
+        throw "The release download address does not belong to $Repository."
+    }
 
     return [pscustomobject]@{
         Version = [version]$tag.Substring(1)
@@ -1291,21 +1352,34 @@ function ConvertTo-NetworkScriptReleaseInfo {
         Digest = [string]$asset.digest
         Size = $size
         ReleaseUrl = "$releasesUrl/tag/$tag"
+        Repository = $Repository
     }
 }
 
 function Get-NetworkScriptRelease {
     <#
     .SYNOPSIS
-        Reads the latest stable release from GitHub without downloading or running code.
+        Reads the latest stable release of the update source from GitHub without downloading or
+        running code. Without -Repository it uses the chosen update source.
     #>
+    param ([string]$Repository)
+    if (-not $Repository) { $Repository = Get-NetworkScriptUpdateRepository }
+    if (-not (Test-NetworkScriptRepository -Repository $Repository)) { throw 'The update source is not a GitHub repository in the form owner/repository.' }
     $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
     try {
         [Net.ServicePointManager]::SecurityProtocol = $previousProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/Dantdmnl/Network_Configuration_Script/releases/latest' `
-            -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Network-Configuration-Script-Updater' } `
-            -TimeoutSec 20 -ErrorAction Stop
-        return ConvertTo-NetworkScriptReleaseInfo -Release $release
+        try {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest" `
+                -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'Network-Configuration-Script-Updater' } `
+                -TimeoutSec 20 -ErrorAction Stop
+        } catch {
+            $requestError = $_
+            $statusCode = 0
+            try { $statusCode = [int]$requestError.Exception.Response.StatusCode } catch { $statusCode = 0 }
+            if ($statusCode -eq 404) { throw "No published release was found in $Repository. Check the update source." }
+            throw $requestError
+        }
+        return ConvertTo-NetworkScriptReleaseInfo -Release $release -Repository $Repository
     } finally {
         [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
     }
@@ -1345,7 +1419,7 @@ function Install-NetworkScriptUpdate {
     )
 
     # Revalidate the input and use only the URL built from the repository and tag.
-    $checked = ConvertTo-NetworkScriptReleaseInfo -Release ([pscustomobject]@{
+    $checked = ConvertTo-NetworkScriptReleaseInfo -Repository ([string]$Release.Repository) -Release ([pscustomobject]@{
         tag_name = $Release.Tag; draft = $false; prerelease = $false
         assets = @([pscustomobject]@{
             name = 'Network_Configuration.ps1'; state = 'uploaded'; digest = $Release.Digest
@@ -1441,8 +1515,12 @@ function Update-NetworkScript {
         return
     }
 
-    Write-Host "Checking for script updates..." -ForegroundColor Yellow
-    Write-LogMessage -Message "Checking for script updates..." -Level "INFO"
+    $updateRepository = Get-NetworkScriptUpdateRepository
+    Write-Host "Checking for script updates from github.com/$updateRepository..." -ForegroundColor Yellow
+    if (-not (Test-NetworkScriptOfficialRepository -Repository $updateRepository)) {
+        Write-Host "This is not the official repository. Change it with [S] in the Updates menu." -ForegroundColor Yellow
+    }
+    Write-LogMessage -Message "Checking for script updates from $updateRepository..." -Level "INFO"
 
     # Ensure the version file exists
     if (-not (Test-Path $versionFilePath)) {
@@ -1458,7 +1536,7 @@ function Update-NetworkScript {
     }
 
     try {
-        $release = Get-NetworkScriptRelease
+        $release = Get-NetworkScriptRelease -Repository $updateRepository
     } catch {
         Write-Host "Could not check for updates: $($_.Exception.Message)" -ForegroundColor Red
         Write-LogMessage -Message "Update check failed: $($_.Exception.Message)" -Level "ERROR"
@@ -1507,6 +1585,66 @@ function Update-NetworkScript {
 
     Write-Host "A backup of the current script has been saved as $BackupPath." -ForegroundColor Yellow
     Write-Host "The script has been updated successfully to version $remoteVersion. Rerun the script to apply the update." -ForegroundColor Green
+}
+
+function Set-NetworkScriptUpdateRepository {
+    <#
+    .SYNOPSIS
+        Saves the update source. Accepts owner/repository or a github.com address; an empty value
+        or 'default' returns to the official repository. Returns the saved repository.
+    #>
+    param ([AllowEmptyString()][string]$Text)
+    $repository = if (-not $Text -or $Text.Trim() -ieq 'default') { Get-NetworkScriptDefaultRepository } else { ConvertTo-NetworkScriptRepository -Text $Text }
+    if (-not $repository) { throw 'Enter the update source as owner/repository, for example Dantdmnl/Network_Configuration_Script.' }
+    Set-NetworkPreference -Name 'UpdateRepository' -Value $repository
+    return $repository
+}
+
+function Invoke-NetworkScriptUpdateMenu {
+    <#
+    .SYNOPSIS
+        Console Updates menu: check for updates, or change where updates come from.
+    #>
+    param ([string]$CurrentScriptPath)
+    $repository = Get-NetworkScriptUpdateRepository
+    $official = Test-NetworkScriptOfficialRepository -Repository $repository
+    Write-Host ""
+    Write-Host "=== Updates ===" -ForegroundColor Cyan
+    Write-Host "  Update source: github.com/$repository $(if ($official) { '(official)' } else { '(not the official repository)' })" -ForegroundColor $(if ($official) { 'White' } else { 'Yellow' })
+    Write-Host "  [Enter] Check for updates   [S] Change update source   [0] Back" -ForegroundColor White
+    $choice = (Read-Host "  Choice").Trim()
+    if ($choice -eq '0') { return }
+    if ($choice -ine 's') {
+        if ($CurrentScriptPath) { Update-NetworkScript -CurrentScriptPath $CurrentScriptPath } else { Update-NetworkScript }
+        return
+    }
+    Write-Host ""
+    Write-Host "  Enter a GitHub repository as owner/repository or its github.com address." -ForegroundColor White
+    Write-Host "  Updates are installed only from its latest stable release, checked against GitHub's SHA-256 digest." -ForegroundColor Gray
+    Write-Host "  Leave empty to keep $repository; type 'default' for the official repository." -ForegroundColor Gray
+    $text = (Read-Host "  Update source").Trim()
+    if (-not $text) { Write-Host "  The update source was not changed." -ForegroundColor Yellow; return }
+    $newRepository = if ($text -ieq 'default') { Get-NetworkScriptDefaultRepository } else { ConvertTo-NetworkScriptRepository -Text $text }
+    if (-not $newRepository) {
+        Write-Host "  '$text' is not a GitHub repository. Use owner/repository, for example $(Get-NetworkScriptDefaultRepository)." -ForegroundColor Red
+        return
+    }
+    if (-not (Test-NetworkScriptOfficialRepository -Repository $newRepository)) {
+        Write-Host ""
+        Write-Host "  Updates from $newRepository replace this script with code published there, and the script" -ForegroundColor Yellow
+        Write-Host "  runs as administrator. Use only a repository you trust." -ForegroundColor Yellow
+        if (-not (Read-YesNo -Prompt "  Use github.com/$($newRepository) as the update source?" -Default $false)) {
+            Write-Host "  The update source was not changed." -ForegroundColor Yellow
+            return
+        }
+    }
+    try {
+        $saved = Set-NetworkScriptUpdateRepository -Text $newRepository
+        Write-Host "  [OK] Updates now come from github.com/$saved." -ForegroundColor Green
+    } catch {
+        Write-Host "  The update source could not be saved: $($_.Exception.Message)" -ForegroundColor Red
+        Write-LogMessage -Message "Could not save the update source: $($_.Exception.Message)" -Level "ERROR"
+    }
 }
 #endregion
 
@@ -5852,6 +5990,7 @@ function Get-NetworkPreferenceDefaults {
         FluentStyle = $true        # Windows 11 style for Modern, when PowerShell 7.5+ is available
         AutoRefresh = $true        # The window watches adapters for changes
         HideAddresses = $false     # The window hides the last part of IP and MAC addresses
+        UpdateRepository = (Get-NetworkScriptDefaultRepository)   # GitHub owner/repository for updates
     }
 }
 
@@ -5867,6 +6006,7 @@ function Test-NetworkPreferenceValue {
         'FluentStyle' { return ($Value -is [bool]) }
         'AutoRefresh' { return ($Value -is [bool]) }
         'HideAddresses' { return ($Value -is [bool]) }
+        'UpdateRepository' { return ($Value -is [string] -and (Test-NetworkScriptRepository -Repository $Value)) }
         default { return $false }
     }
 }
@@ -7708,7 +7848,8 @@ function Get-GuiUpdateState {
         Compares this script with the latest release. Returns Status (Available, Current, Newer),
         Current, Latest and Release. Runs on the runner.
     #>
-    $release = Get-NetworkScriptRelease
+    param ([string]$Repository)
+    $release = Get-NetworkScriptRelease -Repository $Repository
     $current = [version]$script:ScriptVersion
     $status = if ($release.Version -gt $current) { 'Available' } elseif ($release.Version -eq $current) { 'Current' } else { 'Newer' }
     return [pscustomobject]@{ Status = $status; Current = $current.ToString(); Latest = $release.Version.ToString(); Release = $release }
@@ -7803,6 +7944,30 @@ function Get-GuiToolDefault {
     }
     if ($key -eq 'Traceroute.Target') { return '1.1.1.1' }
     return $Field.Default
+}
+
+function Resolve-GuiUpdateRepository {
+    <#
+    .SYNOPSIS
+        Checks the update source typed in Preferences. Returns owner/repository, or $null after
+        saying why it was refused or when the user declines a repository that is not the official one.
+        Empty text or 'default' means the official repository.
+    #>
+    param ([AllowEmptyString()][string]$Text, [string]$Current)
+    $repository = if (-not $Text -or $Text.Trim() -ieq 'default') { Get-NetworkScriptDefaultRepository } else { ConvertTo-NetworkScriptRepository -Text $Text }
+    if (-not $repository) {
+        [void](Show-GuiMessage -Icon Warning -Title 'Update source' -Message ("'$($Text.Trim())' is not a GitHub repository.`n`n" +
+            "Enter it as owner/repository, for example $(Get-NetworkScriptDefaultRepository), or as its github.com address."))
+        return $null
+    }
+    if ($repository -ine $Current -and -not (Test-NetworkScriptOfficialRepository -Repository $repository)) {
+        $answer = Show-GuiMessage -Icon Warning -Title 'Update source' -Buttons YesNo -DefaultButton Second -YesText 'Use this source' -NoText 'Cancel' `
+            -Message ("Updates will come from github.com/$repository instead of the official repository.`n`n" +
+            "An update replaces this script, which runs as administrator, with the code published there. " +
+            "Use only a repository you trust.")
+        if ($answer -ne 'Yes') { return $null }
+    }
+    return $repository
 }
 
 function Save-GuiPreferences {
@@ -8067,7 +8232,9 @@ function Invoke-GuiCheckUpdates {
         should restart with the new version.
     #>
     Set-GuiStatus -Message 'Checking for updates...' -DurationMs 0
-    try { $state = Invoke-GuiRunner -ScriptBlock { Get-GuiUpdateState } | Select-Object -Last 1 }
+    $repository = Get-NetworkScriptUpdateRepository
+    $source = if (Test-NetworkScriptOfficialRepository -Repository $repository) { 'the GitHub release' } else { "the GitHub release of $repository, which is not the official repository" }
+    try { $state = Invoke-GuiRunner -ArgumentList @($repository) -ScriptBlock { param($Repository) Get-GuiUpdateState -Repository $Repository } | Select-Object -Last 1 }
     catch {
         Set-GuiStatus -Message 'The update check failed.'
         [void](Show-GuiMessage -Icon Warning -Title 'Updates' -Message "Could not check for updates: $($_.Exception.Message)")
@@ -8079,7 +8246,7 @@ function Invoke-GuiCheckUpdates {
     }
     Set-GuiStatus -Message "Version $($state.Latest) is available."
     $answer = Show-GuiMessage -Title 'Update available' -Icon Question -Buttons YesNoCancel -YesText 'Install' -NoText 'Release notes' `
-        -Message ("Version $($state.Latest) is available; you have $($state.Current).`n`nThe update is downloaded from the GitHub release and checked " +
+        -Message ("Version $($state.Latest) is available; you have $($state.Current).`n`nThe update is downloaded from $source and checked " +
         "against its SHA-256 digest before it replaces this script. The current script is backed up first.")
     if ($answer -eq 'No') { try { Start-Process -FilePath $state.Release.ReleaseUrl } catch { Write-LogMessage -Message "Could not open the release notes: $_" -Level "DEBUG" }; return $null }
     if ($answer -ne 'Yes') { return $null }
@@ -8327,6 +8494,30 @@ function Set-FluentWindowFit {
     }
 }
 
+function Set-FluentDisabledLook {
+    <#
+    .SYNOPSIS
+        Makes unavailable buttons, check boxes and option buttons clearly faded. The Windows 11 theme
+        only dims their text a little, and icon glyphs keep their color. Call it when the window is loaded.
+    #>
+    param ([Parameter(Mandatory=$true)][System.Windows.DependencyObject]$Root)
+    $pending = New-Object System.Collections.Stack
+    $pending.Push($Root)
+    while ($pending.Count -gt 0) {
+        $node = $pending.Pop()
+        if ($node -is [System.Windows.Controls.Primitives.ButtonBase]) {
+            $node.Opacity = $(if ($node.IsEnabled) { 1.0 } else { 0.4 })
+            $node.Add_IsEnabledChanged({
+                param($disabledSender)
+                $disabledSender.Opacity = $(if ($disabledSender.IsEnabled) { 1.0 } else { 0.4 })
+            })
+        }
+        foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
+            if ($child -is [System.Windows.DependencyObject]) { $pending.Push($child) }
+        }
+    }
+}
+
 function Show-FluentWindowDialog {
     <# .SYNOPSIS
         Shows a dialog over the main window (or centered on screen before it exists).
@@ -8335,7 +8526,7 @@ function Show-FluentWindowDialog {
     $owner = $script:FluentMainWindow
     if ($owner -and $owner.IsLoaded -and $owner.IsVisible) { $Window.Owner = $owner }
     else { $Window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen; $Window.ShowInTaskbar = $true }
-    $Window.Add_Loaded({ param($windowSender) Set-FluentWindowFit -Window $windowSender })
+    $Window.Add_Loaded({ param($windowSender) Set-FluentWindowFit -Window $windowSender; Set-FluentDisabledLook -Root $windowSender })
     return $Window.ShowDialog()
 }
 
@@ -8912,7 +9103,7 @@ function Show-FluentPreferencesDialog {
     .SYNOPSIS
         Preferences. Returns $true when a change needs a restart of the window.
     #>
-    $preferences = Get-NetworkPreferences
+    $prefCurrent = Get-NetworkPreferences
     $fluent = Get-FluentAvailability
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -8934,6 +9125,14 @@ function Show-FluentPreferencesDialog {
       <RadioButton x:Name="ThemeClassic" GroupName="Theme" Content="Classic" Margin="0,8,0,0"/>
       <TextBlock Text="Monitoring" FontWeight="SemiBold" Margin="0,18,0,6"/>
       <CheckBox x:Name="AutoRefresh" Content="Watch adapters and report changes in Activity"/>
+      <TextBlock Text="Updates" FontWeight="SemiBold" Margin="0,18,0,6"/>
+      <TextBlock Text="Update source (GitHub owner/repository)" Margin="0,0,0,4"/>
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <TextBox x:Name="UpdateRepository" ToolTip="For example Dantdmnl/Network_Configuration_Script, or the repository's github.com address"/>
+        <Button x:Name="UpdateDefault" Grid.Column="1" Content="Official" Margin="8,0,0,0" ToolTip="Use the official repository"/>
+      </Grid>
+      <TextBlock x:Name="UpdateNote" Margin="0,4,0,0" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
     </StackPanel>
     <Border Grid.Row="1" Padding="24,20" BorderThickness="0,1,0,0"
             Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
@@ -8947,11 +9146,22 @@ function Show-FluentPreferencesDialog {
 '@
     $prefWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
     $get = { param($Name) $prefWindow.FindName($Name) }
-    (& $get "Mode$(if ($preferences.PreferredMode -eq 'GUI') { 'Gui' } elseif ($preferences.PreferredMode -eq 'CLI') { 'Cli' } else { 'Prompt' })").IsChecked = $true
-    (& $get "Theme$($preferences.Theme)").IsChecked = $true
-    (& $get 'FluentStyle').IsChecked = $preferences.FluentStyle
+    (& $get "Mode$(if ($prefCurrent.PreferredMode -eq 'GUI') { 'Gui' } elseif ($prefCurrent.PreferredMode -eq 'CLI') { 'Cli' } else { 'Prompt' })").IsChecked = $true
+    (& $get "Theme$($prefCurrent.Theme)").IsChecked = $true
+    (& $get 'FluentStyle').IsChecked = $prefCurrent.FluentStyle
     (& $get 'FluentNote').Text = $fluent.Reason
-    (& $get 'AutoRefresh').IsChecked = $preferences.AutoRefresh
+    (& $get 'AutoRefresh').IsChecked = $prefCurrent.AutoRefresh
+    (& $get 'UpdateRepository').Text = $prefCurrent.UpdateRepository
+    $prefSyncSource = {
+        $prefTyped = ConvertTo-NetworkScriptRepository -Text (& $get 'UpdateRepository').Text
+        (& $get 'UpdateNote').Text = $(if (-not $prefTyped) { 'Enter owner/repository. Only stable releases with a SHA-256 digest are installed.' }
+            elseif (Test-NetworkScriptOfficialRepository -Repository $prefTyped) { 'The official repository. Only stable releases with a SHA-256 digest are installed.' }
+            else { 'Not the official repository: use only a source you trust. Only stable releases with a SHA-256 digest are installed.' })
+        (& $get 'UpdateDefault').IsEnabled = -not (Test-NetworkScriptOfficialRepository -Repository $prefTyped)
+    }
+    (& $get 'UpdateRepository').Add_TextChanged($prefSyncSource)
+    (& $get 'UpdateDefault').Add_Click({ (& $get 'UpdateRepository').Text = Get-NetworkScriptDefaultRepository })
+    & $prefSyncSource
     $syncFluent = { (& $get 'FluentStyle').IsEnabled = [bool](& $get 'ThemeModern').IsChecked }
     (& $get 'ThemeModern').Add_Checked($syncFluent)
     (& $get 'ThemeClassic').Add_Checked($syncFluent)
@@ -8961,7 +9171,9 @@ function Show-FluentPreferencesDialog {
     (& $get 'SaveButton').Add_Click({
         $mode = if ((& $get 'ModeGui').IsChecked) { 'GUI' } elseif ((& $get 'ModeCli').IsChecked) { 'CLI' } else { 'Prompt' }
         $theme = if ((& $get 'ThemeClassic').IsChecked) { 'Classic' } else { 'Modern' }
-        $changes = @{ PreferredMode = $mode; Theme = $theme; FluentStyle = [bool](& $get 'FluentStyle').IsChecked; AutoRefresh = [bool](& $get 'AutoRefresh').IsChecked }
+        $prefRepository = Resolve-GuiUpdateRepository -Text (& $get 'UpdateRepository').Text -Current $prefCurrent.UpdateRepository
+        if (-not $prefRepository) { (& $get 'UpdateRepository').Focus() | Out-Null; return }
+        $changes = @{ PreferredMode = $mode; Theme = $theme; FluentStyle = [bool](& $get 'FluentStyle').IsChecked; AutoRefresh = [bool](& $get 'AutoRefresh').IsChecked; UpdateRepository = $prefRepository }
         try { $script:FluentPreferencesRestart = Save-GuiPreferences -Changes $changes }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
         $prefWindow.Close()
@@ -9709,7 +9921,7 @@ function Show-FluentGUI {
         }
     }
     $mainWindow.Add_SizeChanged({ & $mainUpdateLayout })
-    $mainWindow.Add_Loaded({ Set-FluentWindowFit -Window $mainWindow; & $mainUpdateLayout })
+    $mainWindow.Add_Loaded({ Set-FluentWindowFit -Window $mainWindow; Set-FluentDisabledLook -Root $mainWindow; & $mainUpdateLayout })
 
     Write-LogMessage -Message 'Entering window mode (Windows 11 style)' -Level "INFO"
     [void]$mainWindow.ShowDialog()
@@ -10191,9 +10403,9 @@ function Show-WinFormsPreferencesDialog {
     <# .SYNOPSIS
         Preferences. Returns $true when a change needs a restart of the window.
     #>
-    $preferences = Get-NetworkPreferences
+    $prefCurrent = Get-NetworkPreferences
     $fluent = Get-FluentAvailability
-    $prefForm = New-WinFormsDialog -Title 'Preferences' -Width 500 -Height 420
+    $prefForm = New-WinFormsDialog -Title 'Preferences' -Width 500 -Height 530
     $prefLayout = New-Object System.Windows.Forms.FlowLayoutPanel
     $prefLayout.FlowDirection = 'TopDown'
     $prefLayout.WrapContents = $false
@@ -10219,27 +10431,57 @@ function Show-WinFormsPreferencesDialog {
     }
     $newRadio = { param($Panel, $Text, $Checked) $radio = New-Object System.Windows.Forms.RadioButton; $radio.Text = $Text; $radio.AutoSize = $true; $radio.Checked = $Checked; [void]$Panel.Controls.Add($radio); return $radio }
     $start = & $newGroup 'When the script starts'
-    $modePrompt = & $newRadio $start 'Ask whether to open the window or the console menu' ($preferences.PreferredMode -eq 'Prompt')
-    $modeGui = & $newRadio $start 'Open this window' ($preferences.PreferredMode -eq 'GUI')
-    $modeCli = & $newRadio $start 'Open the console menu' ($preferences.PreferredMode -eq 'CLI')
+    $modePrompt = & $newRadio $start 'Ask whether to open the window or the console menu' ($prefCurrent.PreferredMode -eq 'Prompt')
+    $modeGui = & $newRadio $start 'Open this window' ($prefCurrent.PreferredMode -eq 'GUI')
+    $modeCli = & $newRadio $start 'Open the console menu' ($prefCurrent.PreferredMode -eq 'CLI')
     $look = & $newGroup 'Look'
-    $modern = & $newRadio $look 'Modern' ($preferences.Theme -eq 'Modern')
+    $modern = & $newRadio $look 'Modern' ($prefCurrent.Theme -eq 'Modern')
     $fluentCheck = New-Object System.Windows.Forms.CheckBox
     $fluentCheck.Text = 'Windows 11 style (follows light and dark mode)'
     $fluentCheck.AutoSize = $true
-    $fluentCheck.Checked = $preferences.FluentStyle
+    $fluentCheck.Checked = $prefCurrent.FluentStyle
     $fluentCheck.Margin = New-Object System.Windows.Forms.Padding(20, 2, 0, 0)
     [void]$look.Controls.Add($fluentCheck)
     $fluentNote = New-WinFormsLabel -Text $fluent.Reason -Muted -Width 420
     $fluentNote.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 4)
     [void]$look.Controls.Add($fluentNote)
-    $classic = & $newRadio $look 'Classic' ($preferences.Theme -eq 'Classic')
+    $classic = & $newRadio $look 'Classic' ($prefCurrent.Theme -eq 'Classic')
     $monitor = & $newGroup 'Monitoring'
     $autoRefresh = New-Object System.Windows.Forms.CheckBox
     $autoRefresh.Text = 'Watch adapters and report changes in Activity'
     $autoRefresh.AutoSize = $true
-    $autoRefresh.Checked = $preferences.AutoRefresh
+    $autoRefresh.Checked = $prefCurrent.AutoRefresh
     [void]$monitor.Controls.Add($autoRefresh)
+    $updates = & $newGroup 'Updates'
+    $prefSourceLabel = New-WinFormsLabel -Text 'Update source (GitHub owner/repository)' -Width 420
+    [void]$updates.Controls.Add($prefSourceLabel)
+    $prefSourceRow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $prefSourceRow.FlowDirection = 'LeftToRight'
+    $prefSourceRow.WrapContents = $false
+    $prefSourceRow.AutoSize = $true
+    $prefSourceRow.Margin = New-Object System.Windows.Forms.Padding(0)
+    $prefSourceBox = New-Object System.Windows.Forms.TextBox
+    $prefSourceBox.Width = 330
+    $prefSourceBox.Text = $prefCurrent.UpdateRepository
+    $prefSourceDefault = New-Object System.Windows.Forms.Button
+    $prefSourceDefault.Text = 'Official'
+    $prefSourceDefault.AutoSize = $true
+    $prefSourceDefault.Margin = New-Object System.Windows.Forms.Padding(6, 0, 0, 0)
+    [void]$prefSourceRow.Controls.Add($prefSourceBox)
+    [void]$prefSourceRow.Controls.Add($prefSourceDefault)
+    [void]$updates.Controls.Add($prefSourceRow)
+    $prefSourceNote = New-WinFormsLabel -Text '' -Muted -Width 420
+    [void]$updates.Controls.Add($prefSourceNote)
+    $prefSyncSource = {
+        $prefTyped = ConvertTo-NetworkScriptRepository -Text $prefSourceBox.Text
+        $prefSourceNote.Text = $(if (-not $prefTyped) { 'Enter owner/repository. Only stable releases with a SHA-256 digest are installed.' }
+            elseif (Test-NetworkScriptOfficialRepository -Repository $prefTyped) { 'The official repository. Only stable releases with a SHA-256 digest are installed.' }
+            else { 'Not the official repository: use only a source you trust. Only stable releases with a SHA-256 digest are installed.' })
+        $prefSourceDefault.Enabled = -not (Test-NetworkScriptOfficialRepository -Repository $prefTyped)
+    }
+    $prefSourceBox.Add_TextChanged($prefSyncSource)
+    $prefSourceDefault.Add_Click({ $prefSourceBox.Text = Get-NetworkScriptDefaultRepository })
+    & $prefSyncSource
     $syncFluent = { $fluentCheck.Enabled = $modern.Checked }
     $modern.Add_CheckedChanged($syncFluent)
     & $syncFluent
@@ -10253,7 +10495,9 @@ function Show-WinFormsPreferencesDialog {
     $save.Add_Click({
         $mode = if ($modeGui.Checked) { 'GUI' } elseif ($modeCli.Checked) { 'CLI' } else { 'Prompt' }
         $theme = if ($classic.Checked) { 'Classic' } else { 'Modern' }
-        try { $script:WinFormsPreferencesRestart = Save-GuiPreferences -Changes @{ PreferredMode = $mode; Theme = $theme; FluentStyle = $fluentCheck.Checked; AutoRefresh = $autoRefresh.Checked } }
+        $prefRepository = Resolve-GuiUpdateRepository -Text $prefSourceBox.Text -Current $prefCurrent.UpdateRepository
+        if (-not $prefRepository) { [void]$prefSourceBox.Focus(); return }
+        try { $script:WinFormsPreferencesRestart = Save-GuiPreferences -Changes @{ PreferredMode = $mode; Theme = $theme; FluentStyle = $fluentCheck.Checked; AutoRefresh = $autoRefresh.Checked; UpdateRepository = $prefRepository } }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
         $prefForm.DialogResult = 'OK'
     })
@@ -11368,8 +11612,8 @@ while ($true) {
             }
         }
         "u" {
-            # Check for updates
-            Update-NetworkScript
+            # Check for updates or change the update source
+            Invoke-NetworkScriptUpdateMenu
             Read-Host "`nPress Enter to continue"
         }
         "v" {

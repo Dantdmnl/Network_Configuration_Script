@@ -10,7 +10,8 @@ $functionNames = @('Read-YesNo', 'Get-ValidatedInput', 'Read-IPConfigurationSett
     'Get-IPv4NetworkDetails', 'Get-SuggestedGateway', 'Remove-OldFiles', 'Remove-LocalItemSafe', 'New-ManagedBackupPath',
     'Write-IPProfileFile', 'Get-IPProfiles', 'Get-SavedIPConfig', 'Save-SelectedInterface', 'Get-SavedInterface',
     'Get-NetworkLogEntries', 'Hide-IPAddress', 'Get-GDPRConsent', 'Get-MACVendor', 'Invoke-DNSLookup',
-    'Invoke-Traceroute', 'Invoke-PortCheck', 'Test-TcpPort', 'ConvertTo-NetworkScriptReleaseInfo', 'Get-NetworkScriptRelease', 'Install-NetworkScriptUpdate', 'Install-NetworkScriptRelease', 'Get-SafeProfileFileName',
+    'Invoke-Traceroute', 'Invoke-PortCheck', 'Test-TcpPort', 'ConvertTo-NetworkScriptReleaseInfo', 'Get-NetworkScriptRelease', 'Get-NetworkScriptDefaultRepository', 'ConvertTo-NetworkScriptRepository',
+    'Test-NetworkScriptRepository', 'Test-NetworkScriptOfficialRepository', 'Get-NetworkScriptUpdateRepository', 'Set-NetworkScriptUpdateRepository', 'Install-NetworkScriptUpdate', 'Install-NetworkScriptRelease', 'Get-SafeProfileFileName',
     'Write-MenuOption', 'Write-MenuSection', 'Show-MainMenu', 'Get-InterfaceStatus', 'Start-LiveInterfaceMonitor', 'Remove-AllLogs', 'Update-NetworkScript',
     'Confirm-NetworkChange', 'Test-WirelessAdapter', 'ConvertFrom-NetshWlanInterfaces', 'Invoke-DontFragmentPing', 'Test-MTUSize',
     'Save-IPProfile', 'Get-GuiLineKind', 'ConvertTo-GuiOutputLines', 'ConvertTo-SubnetMaskText', 'Format-GuiByteCount', 'ConvertTo-GuiAdapterRow',
@@ -622,6 +623,49 @@ Er is 1 interface op het systeem:
             $mixed.PreferredMode | Should Be 'GUI'
             '{broken' | Set-Content -LiteralPath $path
             (Get-NetworkPreferences -Path $path).Theme | Should Be 'Modern'
+        }
+        It 'reads, validates and saves the update source' {
+            (ConvertTo-NetworkScriptRepository -Text ' example-org/My.Fork_1 ') | Should Be 'example-org/My.Fork_1'
+            (ConvertTo-NetworkScriptRepository -Text 'https://github.com/example-org/fork.git/') | Should Be 'example-org/fork'
+            (ConvertTo-NetworkScriptRepository -Text 'github.com/example-org/fork') | Should Be 'example-org/fork'
+            foreach ($bad in @('', 'fork', 'http://github.com/a/b', 'https://example.com/a/b', 'a/b/c', '-a/b', 'a--/b', 'a/..', 'a b/c', 'a/b?x=1', ('a' * 40) + '/b')) {
+                (ConvertTo-NetworkScriptRepository -Text $bad) | Should BeNullOrEmpty
+            }
+            (Test-NetworkScriptRepository -Repository 'example-org/fork') | Should Be $true
+            (Test-NetworkScriptRepository -Repository 'https://github.com/example-org/fork') | Should Be $false
+            (Test-NetworkScriptOfficialRepository -Repository 'dantdmnl/network_configuration_script') | Should Be $true
+            (Test-NetworkScriptOfficialRepository -Repository 'example-org/fork') | Should Be $false
+
+            $path = Join-Path $script:caseRoot 'preferences-update.json'
+            (Get-NetworkPreferences -Path $path).UpdateRepository | Should Be (Get-NetworkScriptDefaultRepository)
+            Set-NetworkPreference -Name UpdateRepository -Value 'example-org/fork' -Path $path
+            (Get-NetworkPreferences -Path $path).UpdateRepository | Should Be 'example-org/fork'
+            { Set-NetworkPreference -Name UpdateRepository -Value 'https://evil.example/x' -Path $path } | Should Throw
+            '{"UpdateRepository":"../../x"}' | Set-Content -LiteralPath $path
+            (Get-NetworkPreferences -Path $path).UpdateRepository | Should Be (Get-NetworkScriptDefaultRepository)
+
+            # No mocks here: Pester 3.4 keeps a mock made in an It for the rest of the context.
+            $script:PreferencesPath = Join-Path $script:caseRoot 'preferences-source.json'
+            Set-NetworkScriptUpdateRepository -Text 'https://github.com/example-org/fork' | Should Be 'example-org/fork'
+            Get-NetworkScriptUpdateRepository | Should Be 'example-org/fork'
+            Set-NetworkScriptUpdateRepository -Text 'default' | Should Be (Get-NetworkScriptDefaultRepository)
+            Get-NetworkScriptUpdateRepository | Should Be (Get-NetworkScriptDefaultRepository)
+            Set-NetworkScriptUpdateRepository -Text 'example-org/fork' | Out-Null
+            Set-NetworkScriptUpdateRepository -Text '' | Should Be (Get-NetworkScriptDefaultRepository)
+            { Set-NetworkScriptUpdateRepository -Text 'nope' } | Should Throw
+            Get-NetworkScriptUpdateRepository | Should Be (Get-NetworkScriptDefaultRepository)
+            '{"UpdateRepository":"not valid"}' | Set-Content -LiteralPath $script:PreferencesPath
+            Get-NetworkScriptUpdateRepository | Should Be (Get-NetworkScriptDefaultRepository)
+        }
+        It 'checks release metadata against another update source' {
+            $release = [pscustomobject]@{ tag_name = 'v2.0'; draft = $false; prerelease = $false; assets = @([pscustomobject]@{
+                name = 'Network_Configuration.ps1'; state = 'uploaded'; size = 1000; digest = 'sha256:' + ('a' * 64)
+                browser_download_url = 'https://github.com/example-org/fork/releases/download/v2.0/Network_Configuration.ps1' }) }
+            $info = ConvertTo-NetworkScriptReleaseInfo -Release $release -Repository 'example-org/fork'
+            $info.Repository | Should Be 'example-org/fork'
+            $info.ReleaseUrl | Should Be 'https://github.com/example-org/fork/releases/tag/v2.0'
+            { ConvertTo-NetworkScriptReleaseInfo -Release $release } | Should Throw
+            { ConvertTo-NetworkScriptReleaseInfo -Release $release -Repository 'bad source' } | Should Throw
         }
         It 'saves profiles without prompting and reports conflicts' {
             $profilesPath = Join-Path $script:caseRoot 'profiles'

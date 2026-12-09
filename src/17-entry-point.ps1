@@ -321,8 +321,8 @@ while ($true) {
             }
         }
         "u" {
-            # Check for updates
-            Update-NetworkScript
+            # Check for updates or change the update source
+            Invoke-NetworkScriptUpdateMenu
             Read-Host "`nPress Enter to continue"
         }
         "v" {

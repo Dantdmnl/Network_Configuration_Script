@@ -467,9 +467,9 @@ function Show-WinFormsPreferencesDialog {
     <# .SYNOPSIS
         Preferences. Returns $true when a change needs a restart of the window.
     #>
-    $preferences = Get-NetworkPreferences
+    $prefCurrent = Get-NetworkPreferences
     $fluent = Get-FluentAvailability
-    $prefForm = New-WinFormsDialog -Title 'Preferences' -Width 500 -Height 420
+    $prefForm = New-WinFormsDialog -Title 'Preferences' -Width 500 -Height 530
     $prefLayout = New-Object System.Windows.Forms.FlowLayoutPanel
     $prefLayout.FlowDirection = 'TopDown'
     $prefLayout.WrapContents = $false
@@ -495,27 +495,57 @@ function Show-WinFormsPreferencesDialog {
     }
     $newRadio = { param($Panel, $Text, $Checked) $radio = New-Object System.Windows.Forms.RadioButton; $radio.Text = $Text; $radio.AutoSize = $true; $radio.Checked = $Checked; [void]$Panel.Controls.Add($radio); return $radio }
     $start = & $newGroup 'When the script starts'
-    $modePrompt = & $newRadio $start 'Ask whether to open the window or the console menu' ($preferences.PreferredMode -eq 'Prompt')
-    $modeGui = & $newRadio $start 'Open this window' ($preferences.PreferredMode -eq 'GUI')
-    $modeCli = & $newRadio $start 'Open the console menu' ($preferences.PreferredMode -eq 'CLI')
+    $modePrompt = & $newRadio $start 'Ask whether to open the window or the console menu' ($prefCurrent.PreferredMode -eq 'Prompt')
+    $modeGui = & $newRadio $start 'Open this window' ($prefCurrent.PreferredMode -eq 'GUI')
+    $modeCli = & $newRadio $start 'Open the console menu' ($prefCurrent.PreferredMode -eq 'CLI')
     $look = & $newGroup 'Look'
-    $modern = & $newRadio $look 'Modern' ($preferences.Theme -eq 'Modern')
+    $modern = & $newRadio $look 'Modern' ($prefCurrent.Theme -eq 'Modern')
     $fluentCheck = New-Object System.Windows.Forms.CheckBox
     $fluentCheck.Text = 'Windows 11 style (follows light and dark mode)'
     $fluentCheck.AutoSize = $true
-    $fluentCheck.Checked = $preferences.FluentStyle
+    $fluentCheck.Checked = $prefCurrent.FluentStyle
     $fluentCheck.Margin = New-Object System.Windows.Forms.Padding(20, 2, 0, 0)
     [void]$look.Controls.Add($fluentCheck)
     $fluentNote = New-WinFormsLabel -Text $fluent.Reason -Muted -Width 420
     $fluentNote.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 4)
     [void]$look.Controls.Add($fluentNote)
-    $classic = & $newRadio $look 'Classic' ($preferences.Theme -eq 'Classic')
+    $classic = & $newRadio $look 'Classic' ($prefCurrent.Theme -eq 'Classic')
     $monitor = & $newGroup 'Monitoring'
     $autoRefresh = New-Object System.Windows.Forms.CheckBox
     $autoRefresh.Text = 'Watch adapters and report changes in Activity'
     $autoRefresh.AutoSize = $true
-    $autoRefresh.Checked = $preferences.AutoRefresh
+    $autoRefresh.Checked = $prefCurrent.AutoRefresh
     [void]$monitor.Controls.Add($autoRefresh)
+    $updates = & $newGroup 'Updates'
+    $prefSourceLabel = New-WinFormsLabel -Text 'Update source (GitHub owner/repository)' -Width 420
+    [void]$updates.Controls.Add($prefSourceLabel)
+    $prefSourceRow = New-Object System.Windows.Forms.FlowLayoutPanel
+    $prefSourceRow.FlowDirection = 'LeftToRight'
+    $prefSourceRow.WrapContents = $false
+    $prefSourceRow.AutoSize = $true
+    $prefSourceRow.Margin = New-Object System.Windows.Forms.Padding(0)
+    $prefSourceBox = New-Object System.Windows.Forms.TextBox
+    $prefSourceBox.Width = 330
+    $prefSourceBox.Text = $prefCurrent.UpdateRepository
+    $prefSourceDefault = New-Object System.Windows.Forms.Button
+    $prefSourceDefault.Text = 'Official'
+    $prefSourceDefault.AutoSize = $true
+    $prefSourceDefault.Margin = New-Object System.Windows.Forms.Padding(6, 0, 0, 0)
+    [void]$prefSourceRow.Controls.Add($prefSourceBox)
+    [void]$prefSourceRow.Controls.Add($prefSourceDefault)
+    [void]$updates.Controls.Add($prefSourceRow)
+    $prefSourceNote = New-WinFormsLabel -Text '' -Muted -Width 420
+    [void]$updates.Controls.Add($prefSourceNote)
+    $prefSyncSource = {
+        $prefTyped = ConvertTo-NetworkScriptRepository -Text $prefSourceBox.Text
+        $prefSourceNote.Text = $(if (-not $prefTyped) { 'Enter owner/repository. Only stable releases with a SHA-256 digest are installed.' }
+            elseif (Test-NetworkScriptOfficialRepository -Repository $prefTyped) { 'The official repository. Only stable releases with a SHA-256 digest are installed.' }
+            else { 'Not the official repository: use only a source you trust. Only stable releases with a SHA-256 digest are installed.' })
+        $prefSourceDefault.Enabled = -not (Test-NetworkScriptOfficialRepository -Repository $prefTyped)
+    }
+    $prefSourceBox.Add_TextChanged($prefSyncSource)
+    $prefSourceDefault.Add_Click({ $prefSourceBox.Text = Get-NetworkScriptDefaultRepository })
+    & $prefSyncSource
     $syncFluent = { $fluentCheck.Enabled = $modern.Checked }
     $modern.Add_CheckedChanged($syncFluent)
     & $syncFluent
@@ -529,7 +559,9 @@ function Show-WinFormsPreferencesDialog {
     $save.Add_Click({
         $mode = if ($modeGui.Checked) { 'GUI' } elseif ($modeCli.Checked) { 'CLI' } else { 'Prompt' }
         $theme = if ($classic.Checked) { 'Classic' } else { 'Modern' }
-        try { $script:WinFormsPreferencesRestart = Save-GuiPreferences -Changes @{ PreferredMode = $mode; Theme = $theme; FluentStyle = $fluentCheck.Checked; AutoRefresh = $autoRefresh.Checked } }
+        $prefRepository = Resolve-GuiUpdateRepository -Text $prefSourceBox.Text -Current $prefCurrent.UpdateRepository
+        if (-not $prefRepository) { [void]$prefSourceBox.Focus(); return }
+        try { $script:WinFormsPreferencesRestart = Save-GuiPreferences -Changes @{ PreferredMode = $mode; Theme = $theme; FluentStyle = $fluentCheck.Checked; AutoRefresh = $autoRefresh.Checked; UpdateRepository = $prefRepository } }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
         $prefForm.DialogResult = 'OK'
     })

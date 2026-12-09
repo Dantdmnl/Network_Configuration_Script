@@ -93,7 +93,7 @@ Run after changing the window parts, in each look: *Modern* with PowerShell 7.5+
 | Adapter list | All adapters listed, Connected only filters them, the selection stays on the current adapter, details match `ipconfig /all` |
 | Configure IP | Field errors appear next to the field; the warning for an address ending in .1 asks before applying; the change applies and the list refreshes; the button does not flicker while the window watches for changes |
 | Use DHCP and Renew lease | Both ask first, report the result in Activity line by line while they run, and refresh the details |
-| Busy state | Buttons disable and the progress bar shows while a change runs; the window refuses to close until it finishes |
+| Busy state | Buttons disable (clearly faded in the Windows 11 style) and the progress bar shows while a change runs; the window refuses to close until it finishes |
 | Watching | Unplugging a cable or changing an address in Windows appears in Activity within ten seconds |
 | Tools | Each tool runs, shows its output while it runs, can't run twice at once, and single lines or all output can be copied |
 | Right-click menus | Adapter menu runs each action for the clicked adapter; Copy IPv4, MAC and name copy full values; details, Activity and tool output copy a single line or everything |
@@ -101,7 +101,7 @@ Run after changing the window parts, in each look: *Modern* with PowerShell 7.5+
 | Hide addresses | `Ctrl+H` masks IPv4 and MAC addresses in the list, details and Activity; copying still gives the full values; the setting is remembered |
 | Smaller screens | At 1366x768 and 150% scale the window fits the work area; narrowing it switches to icon buttons and then stacks the details under the list; nothing is cut off |
 | Profiles | Save from Configure IP, replace after confirmation, apply, delete |
-| Privacy and preferences | Logging toggle takes effect; export, delete logs and delete all data work; a look change offers a restart |
+| Privacy and preferences | Logging toggle takes effect; export, delete logs and delete all data work; a look change offers a restart; an update source other than the official one asks first, a bad one is refused, Official resets it, and Check for updates names the source |
 | Keyboard | `Ctrl+E`, `Ctrl+T`, `F5`, `F2`, `Ctrl+C`, `Ctrl+H`, `Ctrl+,`, `Ctrl+L`, `F1` and Esc in dialogs |
 
 Record before/after address, route, DHCP, and DNS state, including ActiveStore and PersistentStore. Version 3.0 is published with the pending checks above documented as limits of live validation; complete them to broaden hardware and recovery coverage.
