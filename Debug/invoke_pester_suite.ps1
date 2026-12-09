@@ -18,12 +18,23 @@ try {
     # Preserve original line numbers and omit every startup/menu-loop statement.
     $sourceLines = [regex]::Split([IO.File]::ReadAllText($sourcePath), '\r?\n')
     $libraryLines = New-Object 'string[]' $sourceLines.Count
+    # The window parts (WPF and Windows Forms layouts) are only exercised by the live checklist.
+    # Coverage sets a breakpoint per command, so they go to a separate file that the library
+    # loads but coverage does not measure; otherwise every suite pays for them.
+    $windowLines = New-Object 'string[]' $sourceLines.Count
+    $windowStart = [array]::IndexOf($sourceLines, '#region Windows 11 Style Window (WPF, PowerShell 7.5+)') + 1
+    $windowEnd = [array]::IndexOf($sourceLines, '#region Entry point') + 1
+    if ($windowStart -lt 1 -or $windowEnd -le $windowStart) { throw 'The window parts were not found in the built script.' }
     foreach ($definition in @($sourceAst.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] })) {
+        $inWindow = $definition.Extent.StartLineNumber -gt $windowStart -and $definition.Extent.StartLineNumber -lt $windowEnd
         for ($line = $definition.Extent.StartLineNumber; $line -le $definition.Extent.EndLineNumber; $line++) {
-            $libraryLines[$line - 1] = $sourceLines[$line - 1]
+            if ($inWindow) { $windowLines[$line - 1] = $sourceLines[$line - 1] } else { $libraryLines[$line - 1] = $sourceLines[$line - 1] }
         }
     }
     $libraryPath = [IO.Path]::ChangeExtension($ResultPath, '.library.ps1')
+    $windowPath = [IO.Path]::ChangeExtension($ResultPath, '.window.ps1')
+    [IO.File]::WriteAllLines($windowPath, $windowLines, [Text.UTF8Encoding]::new($false))
+    $libraryLines[$windowStart - 1] = ". (Join-Path `$PSScriptRoot '" + (Split-Path $windowPath -Leaf) + "')"
     [IO.File]::WriteAllLines($libraryPath, $libraryLines, [Text.UTF8Encoding]::new($false))
     $libraryPath = (Resolve-Path -LiteralPath $libraryPath).Path
     $pesterScript = @{ Path = (Resolve-Path -LiteralPath $TestsPath).Path; Parameters = @{ TestLibraryPath = $libraryPath } }

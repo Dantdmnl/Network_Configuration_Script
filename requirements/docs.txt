@@ -1,0 +1,2 @@
+# Documentation tooling only; the script itself needs no Python.
+zensical==0.1.3

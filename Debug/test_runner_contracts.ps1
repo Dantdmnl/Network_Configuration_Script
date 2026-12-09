@@ -21,7 +21,8 @@ try {
         $output = Join-Path $root ($case.File + '_report')
         $previousPreference = $ErrorActionPreference
         $timeout = 10
-        if ($case.File -eq 'empty.Tests.ps1') { $timeout = 60 }
+        # Coverage setup over the function library takes most of an empty suite's run time.
+        if ($case.File -eq 'empty.Tests.ps1') { $timeout = 180 }
         try {
             $ErrorActionPreference = 'Continue'
             $null = & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner `

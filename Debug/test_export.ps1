@@ -12,6 +12,7 @@ $definition = $ast.FindAll({
 if (-not $definition) { throw 'Missing Export-UserData function.' }
 . ([scriptblock]::Create($definition.Extent.Text))
 function Read-YesNo { return $false }
+function Write-LogMessage {}
 
 $testRoot = Join-Path $PSScriptRoot ("export_test_{0}" -f [guid]::NewGuid().ToString('N'))
 $script:ProfilesPath = Join-Path $testRoot 'Profiles'
@@ -20,6 +21,7 @@ $script:LogFile = Join-Path $testRoot 'network_config.log'
 $script:ConfigPath = Join-Path $testRoot 'IPConfiguration.xml'
 $script:ConsentPath = Join-Path $testRoot 'gdpr_consent.txt'
 $script:InterfacePath = Join-Path $testRoot 'selected_interface.txt'
+$script:PreferencesPath = Join-Path $testRoot 'preferences.json'
 $script:MaxLogArchives = 5
 $script:ScriptVersion = '2.9'
 

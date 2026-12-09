@@ -4,6 +4,55 @@ All notable changes to this project are documented in this file.
 
 This project follows a practical changelog format for a single-file Windows PowerShell admin utility.
 
+## [Unreleased]
+
+## [3.1] - 2026-12-09
+
+### Added
+
+- A window, next to the console menu. It lists the adapters with their status, IPv4 address and mode, shows the details of the selected one, and offers Configure IP, Use DHCP, Renew lease, Test connection, the network tools, IP profiles, privacy controls and preferences. Changes go through the same validation, backup and recovery as the console menu. An Activity pane reports adapter changes while the window is open.
+- Three looks: *Modern* in the Windows 11 style (WPF, light and dark mode) when PowerShell 7.5 or later is installed, *Modern* as a standard Windows window otherwise, and *Classic*. The script starts the window in the PowerShell that can show the chosen look.
+- At startup the script asks: `[1] GUI` or `[2] CLI` (Enter = GUI); `3` or `4` opens the GUI or CLI and stops asking. `-StartupMode GUI` or `-StartupMode CLI` skips the question; `G` in the console menu opens the window.
+- A first launch setup, in the window or the console: logging, what to open at startup, the look, the adapter to start with and a desktop shortcut. It replaces the separate logging question for new users.
+- A startup window with a moving bar while the window loads. When the script moves to PowerShell 7 for the Windows 11 style, it stays until the new window shows.
+- A desktop shortcut command (and the option in the first launch setup) that adds, updates or removes a **Network Configuration** shortcut. On Windows 10 version 2004 and later the shortcut starts without a console window when the window is the saved choice; the startup question and the console menu open in a console window.
+- Right-click menus: on an adapter (the commands, rename, copy IPv4 address, MAC address or name, open Network Connections), on the details (copy one value or all) and on Activity and tool results (copy the selected lines or all, clear). Select a line and press `Ctrl+C` to copy one result.
+- Rename an adapter from the window (`F2`). The new name is checked while you type; the console uses the same check.
+- **Hide addresses** (`Ctrl+H`) hides the last part of IP and MAC addresses in the window, for screen sharing and screenshots. Copy still gives the full values.
+- Tool results and the connection test appear line by line while they run.
+- The window fits smaller screens: it opens within the work area, the command buttons show only icons when narrow, the details move below the list when narrower, and Activity gets smaller on low screens.
+- Update source: updates can come from another GitHub repository, set under Preferences > Updates or with `U` > `S` in the console. The same release checks apply. The script asks before it saves a source other than the official repository and names that source when it checks.
+- Preferences (startup mode, look, adapter watching, hidden addresses, update source) in `preferences.json`, included in the data export and removed with all local data.
+- Unavailable buttons in the Windows 11 style are clearly faded.
+- Traffic monitor (Tools, or right-click an adapter): live download and upload speed with a two-minute graph, peaks and totals; the adapter can be changed in the dialog.
+- A documentation site, published from `docs/` to GitHub Pages.
+
+### Security
+
+- Install updates only from the latest stable GitHub release instead of the `main` branch. The release must have exactly one `Network_Configuration.ps1` asset with a SHA-256 digest and the expected download URL. The download must match that digest and size, parse, carry the release version in its header and be a complete script before it replaces the running script. The script is not replaced when it changes during the download.
+
+### Fixed
+
+- Ask before enabling DHCP from the menu or Quick DHCP, because it replaces the adapters address, gateway and DNS settings; warn when the session is a Remote Desktop session. Quick DHCP makes one attempt.
+- Read Wi-Fi details by the adapters GUID and by the shape of the values, and DHCP lease details from CIM, so they work on non-English Windows. Wi-Fi authentication and channel are no longer shown.
+- Find the path MTU with a binary search from 576 to 1500 bytes (at most 13 pings) and report when the gateway does not answer unfragmented pings instead of guessing.
+- Wait up to 30 seconds for a DHCP lease and keep waiting when the renewal call itself fails.
+- Adapter details no longer look up the MAC vendor online by themselves; press V for that.
+- Document the monitors P key (traffic statistics).
+- When only one gateway is possible, such as on a /31 network, suggest that address instead of its first character.
+- Ping with .NET instead of `Test-Connection`, which differs between PowerShell versions. The connectivity test and monitor ping all targets of a round at the same time.
+
+### Changed
+
+- CI publishes a release, with `Network_Configuration.ps1` as its only asset, when a `v<version>` tag on `main` passes all checks.
+- Split the source into numbered parts in `src/`. `scripts/build.ps1` joins them into the single `Network_Configuration.ps1` that users download; CI fails when the two differ. Functions are unchanged; startup code that ran between function definitions now runs, in the same order, from one entry point at the end of the script.
+- Added `scripts/check.ps1` (runs the same checks as CI) and `scripts/set-version.ps1` (keeps the version in the script header, README and changelog in step).
+- Added contributor guidance (`CONTRIBUTING.md`, `AGENTS.md`) and `.gitattributes` to keep PowerShell files in CRLF.
+- Saving a profile, installing an update, exporting data and changing logging consent are separate functions that the console menu and the window share.
+- The Pester runner keeps the window layouts out of code coverage, which shortens every Pester suite.
+- `scripts/docs-screenshots.ps1` makes the documentation screenshots from fictional adapters, without reading or changing real settings.
+- The README is shorter, like the documentation home page, and links to the documentation for details.
+
 ## [3.0] - 2026-10-06
 
 ### Fixed
