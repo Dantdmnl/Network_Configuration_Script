@@ -43,10 +43,12 @@ function Test-IPConflict {
 
 function Get-IPv4StoreState {
     [CmdletBinding()]
-    param ([string]$InterfaceName, [ValidateSet('Address', 'Route')][string]$Kind, [string]$PolicyStore = 'ActiveStore')
+    param ([string]$InterfaceName, [ValidateSet('Address', 'Route')][string]$Kind, [string]$PolicyStore = 'ActiveStore',
+        [ValidateSet('IPv4', 'IPv6')][string]$AddressFamily = 'IPv4')
     # CIM reports an empty filtered store as ObjectNotFound. Other read failures must abort.
+    # This and the IPv4 helpers below also take -AddressFamily IPv6, for the IPv6 settings.
     $queryErrors = @()
-    $parameters = @{ InterfaceAlias = $InterfaceName; AddressFamily = 'IPv4'; PolicyStore = $PolicyStore; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'queryErrors' }
+    $parameters = @{ InterfaceAlias = $InterfaceName; AddressFamily = $AddressFamily; PolicyStore = $PolicyStore; ErrorAction = 'SilentlyContinue'; ErrorVariable = 'queryErrors' }
     $result = if ($Kind -eq 'Address') { @(Get-NetIPAddress @parameters) } else { @(Get-NetRoute @parameters) }
     foreach ($queryError in $queryErrors) {
         if ($queryError.CategoryInfo.Category -ne 'ObjectNotFound') { throw $queryError }
@@ -61,18 +63,30 @@ function Backup-NetworkConfiguration {
     
     .PARAMETER InterfaceName
         The network interface to backup.
+
+    .PARAMETER IncludeIPv6
+        Also records the IPv6 settings (see Get-IPv6ConfigurationSnapshot) under the IPv6 key,
+        for Restore-IPv6Configuration. The backup fails when they cannot be read.
     #>
     [CmdletBinding()]
     [OutputType([hashtable])]
     param (
         [Parameter(Mandatory=$true)]
-        [string]$InterfaceName
+        [string]$InterfaceName,
+
+        [switch]$IncludeIPv6
     )
     
     try {
         $adapter = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceName)) -ErrorAction Stop
         $dnsRegistryPath = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + ([guid]$adapter.InterfaceGuid).ToString('B')
         $dnsOverride = (Get-ItemProperty -LiteralPath $dnsRegistryPath -ErrorAction Stop).NameServer
+        # An IPv6 change also works on an adapter whose IPv4 is turned off; the IPv4 part is then empty.
+        $ipv4Bound = $true
+        if ($IncludeIPv6) {
+            $ipv4Binding = @(Get-NetAdapterBinding -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceName)) -ComponentID 'ms_tcpip' -ErrorAction Stop)
+            $ipv4Bound = $ipv4Binding.Count -eq 0 -or [bool]$ipv4Binding[0].Enabled
+        }
         $backup = @{
             Timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
             Interface = $InterfaceName
@@ -80,11 +94,12 @@ function Backup-NetworkConfiguration {
             PersistentAddresses = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Address -PolicyStore PersistentStore)
             IPv4Routes = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Route)
             PersistentRoutes = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Route -PolicyStore PersistentStore)
-            DNSServers = @((Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses)
-            DHCPEnabled = (Get-NetIPInterface -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction Stop).Dhcp
+            DNSServers = if ($ipv4Bound) { @((Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction Stop).ServerAddresses) } else { @() }
+            DHCPEnabled = if ($ipv4Bound) { (Get-NetIPInterface -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction Stop).Dhcp } else { 'IPv4 off' }
             DNSAutomatic = [string]::IsNullOrWhiteSpace($dnsOverride)
         }
-        if ($backup.DHCPEnabled -notin @('Enabled', 'Disabled')) { throw 'Could not determine the original DHCP state' }
+        if ($ipv4Bound -and $backup.DHCPEnabled -notin @('Enabled', 'Disabled')) { throw 'Could not determine the original DHCP state' }
+        if ($IncludeIPv6) { $backup.IPv6 = Get-IPv6ConfigurationSnapshot -InterfaceName $InterfaceName -InterfaceGuid $adapter.InterfaceGuid }
 
         try {
             $safeInterfaceName = $InterfaceName -replace '[\\/:*?"<>|]', '_'
@@ -122,6 +137,7 @@ function Backup-NetworkConfiguration {
                     }
                 )
             }
+            if ($backup.IPv6) { $backupFile.IPv6 = $backup.IPv6 }
             $backupFile | ConvertTo-Json -Depth 5 | Set-Content -Path $backupPath -Encoding UTF8 -ErrorAction Stop
             $backup.BackupPath = $backupPath
             Invoke-BackupRetention -Filter "network_$safeInterfaceName`_*.json"
@@ -208,27 +224,29 @@ function Remove-IPv4AddressSafe {
 
         [string]$PrefixLength = $null,
 
-        [switch]$Quiet
+        [switch]$Quiet,
+
+        [ValidateSet('IPv4', 'IPv6')][string]$AddressFamily = 'IPv4'
     )
 
     try {
         foreach ($store in @('PersistentStore', 'ActiveStore')) {
-            $existing = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Address -PolicyStore $store | Where-Object IPAddress -eq $IPAddress)
+            $existing = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Address -PolicyStore $store -AddressFamily $AddressFamily | Where-Object IPAddress -eq $IPAddress)
             if ($existing) {
-                Remove-NetIPAddress -IPAddress $IPAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -PolicyStore $store -Confirm:$false -ErrorAction Stop
+                Remove-NetIPAddress -IPAddress $IPAddress -InterfaceAlias $InterfaceName -AddressFamily $AddressFamily -PolicyStore $store -Confirm:$false -ErrorAction Stop
             }
-            if (Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Address -PolicyStore $store | Where-Object IPAddress -eq $IPAddress) {
+            if (Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Address -PolicyStore $store -AddressFamily $AddressFamily | Where-Object IPAddress -eq $IPAddress) {
                 throw "Address removal did not verify in $store"
             }
         }
         if (-not $Quiet) {
             $suffix = if ($PrefixLength) { "/$PrefixLength" } else { "" }
-            Write-LogMessage -Message "Removed IPv4 address from ${InterfaceName}: $IPAddress$suffix" -Level "DEBUG"
+            Write-LogMessage -Message "Removed $AddressFamily address from ${InterfaceName}: $IPAddress$suffix" -Level "DEBUG"
         }
         return $true
     } catch {
         if (-not $Quiet) {
-            Write-LogMessage -Message "Warning: Could not remove IPv4 address $IPAddress from ${InterfaceName}: $_" -Level "WARN"
+            Write-LogMessage -Message "Warning: Could not remove $AddressFamily address $IPAddress from ${InterfaceName}: $_" -Level "WARN"
         }
         return $false
     }
@@ -239,33 +257,38 @@ function Set-IPv4DefaultGatewaySafe {
         [Parameter(Mandatory=$true)]
         [string]$InterfaceName,
 
-        [string]$Gateway
+        [string]$Gateway,
+
+        [ValidateSet('IPv4', 'IPv6')][string]$AddressFamily = 'IPv4'
     )
 
     try {
+        $default = if ($AddressFamily -eq 'IPv6') { '::/0' } else { '0.0.0.0/0' }
         # Routes belong to an interface and store. Never inspect/remove another adapter's routes.
         foreach ($store in @('PersistentStore', 'ActiveStore')) {
-            $routes = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Route -PolicyStore $store |
-                Where-Object DestinationPrefix -eq '0.0.0.0/0')
+            $routes = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Route -PolicyStore $store -AddressFamily $AddressFamily |
+                Where-Object DestinationPrefix -eq $default)
+            # A learned route (DHCP, or an IPv6 router advertisement) is not a static gateway.
+            $setRoutes = @($routes | Where-Object { if ($AddressFamily -eq 'IPv6') { $_.Protocol -eq 'NetMgmt' } else { $_.Protocol -ne 'Dhcp' } })
             foreach ($route in $routes) {
-                if (-not $Gateway -or $route.NextHop -ne $Gateway -or $route.Protocol -eq 'Dhcp') {
-                    Remove-NetRoute -InterfaceAlias $InterfaceName -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -NextHop $route.NextHop -PolicyStore $store -Confirm:$false -ErrorAction Stop
+                if (-not $Gateway -or $route.NextHop -ne $Gateway -or $setRoutes -notcontains $route) {
+                    Remove-NetRoute -InterfaceAlias $InterfaceName -AddressFamily $AddressFamily -DestinationPrefix $default -NextHop $route.NextHop -PolicyStore $store -Confirm:$false -ErrorAction Stop
                 }
             }
-            if ($Gateway -and -not ($routes | Where-Object { $_.NextHop -eq $Gateway -and $_.Protocol -ne 'Dhcp' })) {
-                $routeParameters = @{ InterfaceAlias = $InterfaceName; AddressFamily = 'IPv4'; DestinationPrefix = '0.0.0.0/0'; NextHop = $Gateway; ErrorAction = 'Stop' }
+            if ($Gateway -and -not ($setRoutes | Where-Object NextHop -eq $Gateway)) {
+                $routeParameters = @{ InterfaceAlias = $InterfaceName; AddressFamily = $AddressFamily; DestinationPrefix = $default; NextHop = $Gateway; ErrorAction = 'Stop' }
                 if ($store -eq 'PersistentStore') {
                     # New-NetRoute cannot create directly in PersistentStore. Omit
                     # PolicyStore to create both stores, clearing any active collision.
-                    $activeMatch = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Route |
-                        Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' -and $_.NextHop -eq $Gateway })
+                    $activeMatch = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Route -AddressFamily $AddressFamily |
+                        Where-Object { $_.DestinationPrefix -eq $default -and $_.NextHop -eq $Gateway })
                     if ($activeMatch) {
-                        Remove-NetRoute -InterfaceAlias $InterfaceName -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -NextHop $Gateway -PolicyStore ActiveStore -Confirm:$false -ErrorAction Stop
+                        Remove-NetRoute -InterfaceAlias $InterfaceName -AddressFamily $AddressFamily -DestinationPrefix $default -NextHop $Gateway -PolicyStore ActiveStore -Confirm:$false -ErrorAction Stop
                     }
                 } else { $routeParameters.PolicyStore = 'ActiveStore' }
                 New-NetRoute @routeParameters | Out-Null
             }
-            $verifiedRoutes = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Route -PolicyStore $store | Where-Object DestinationPrefix -eq '0.0.0.0/0')
+            $verifiedRoutes = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Route -PolicyStore $store -AddressFamily $AddressFamily | Where-Object DestinationPrefix -eq $default)
             if (($Gateway -and -not ($verifiedRoutes | Where-Object NextHop -eq $Gateway)) -or
                 ($verifiedRoutes | Where-Object { -not $Gateway -or $_.NextHop -ne $Gateway })) {
                 throw "Default route verification failed in $store"
@@ -286,14 +309,16 @@ function Set-IPv4DnsServersSafe {
         [string]$InterfaceName,
 
         [Parameter(Mandatory=$true)]
-        [string[]]$DNSServers
+        [string[]]$DNSServers,
+
+        [ValidateSet('IPv4', 'IPv6')][string]$AddressFamily = 'IPv4'
     )
 
     try {
-        Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction Stop |
+        Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily $AddressFamily -ErrorAction Stop |
             Set-DnsClientServerAddress -ServerAddresses $DNSServers -ErrorAction Stop
         Start-Sleep -Milliseconds 500
-        $verifyDNS = (Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
+        $verifyDNS = (Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily $AddressFamily -ErrorAction SilentlyContinue).ServerAddresses
         if (($verifyDNS -join ',') -ne ($DNSServers -join ',')) { return $false }
 
         return $true
@@ -308,29 +333,32 @@ function Reset-IPv4DnsServersSafe {
         [Parameter(Mandatory=$true)]
         [string]$InterfaceName,
 
-        [switch]$Quiet
+        [switch]$Quiet,
+
+        [ValidateSet('IPv4', 'IPv6')][string]$AddressFamily = 'IPv4'
     )
 
     try {
-        Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction Stop |
+        Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily $AddressFamily -ErrorAction Stop |
             Set-DnsClientServerAddress -ResetServerAddresses -ErrorAction Stop
         if (-not $Quiet) {
-            Write-LogMessage -Message "Reset IPv4 DNS server addresses for $InterfaceName" -Level "DEBUG"
+            Write-LogMessage -Message "Reset $AddressFamily DNS server addresses for $InterfaceName" -Level "DEBUG"
         }
         return $true
     } catch {
         if (-not $Quiet) {
-            Write-LogMessage -Message "Could not reset IPv4 DNS server addresses for ${InterfaceName}: $_" -Level "WARN"
+            Write-LogMessage -Message "Could not reset $AddressFamily DNS server addresses for ${InterfaceName}: $_" -Level "WARN"
         }
         return $false
     }
 }
 
 function Wait-IPv4AddressReady {
-    param ([string]$InterfaceName, [string]$IPAddress, [int]$PrefixLength, [int]$TimeoutSeconds = 15)
+    param ([string]$InterfaceName, [string]$IPAddress, [int]$PrefixLength, [int]$TimeoutSeconds = 15,
+        [ValidateSet('IPv4', 'IPv6')][string]$AddressFamily = 'IPv4')
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     do {
-        $address = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Address |
+        $address = @(Get-IPv4StoreState -InterfaceName $InterfaceName -Kind Address -AddressFamily $AddressFamily |
             Where-Object { $_.IPAddress -eq $IPAddress -and $_.PrefixLength -eq $PrefixLength })
         if ($address | Where-Object AddressState -eq 'Duplicate') { throw "Windows detected a duplicate address: $IPAddress" }
         if ($address | Where-Object AddressState -eq 'Preferred') { return }

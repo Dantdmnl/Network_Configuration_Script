@@ -36,20 +36,20 @@ if ($interfaceName) {
     $host.UI.RawUI.WindowTitle = "Network Configuration - $interfaceName"
     
     # Show what's actually happening during initialization
-    Write-Host "Initializing Network Configuration..." -ForegroundColor Cyan
+    Write-Host "Initializing Network Configuration" -ForegroundColor Cyan
     
     # Step 1: Verify saved interface
     Write-Host -NoNewline "  [...] Verifying saved interface '$interfaceName'" -ForegroundColor Gray
     Start-Sleep -Milliseconds 150
     try {
-        $null = Get-NetAdapter -Name $interfaceName -ErrorAction Stop
+        $null = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($interfaceName)) -ErrorAction Stop
         Write-Host "`r  [OK] Verifying saved interface '$interfaceName'                    " -ForegroundColor Green
         Write-LogMessage -Message "Interface '$interfaceName' verified successfully" -Level "INFO"
         
         # Step 2: Check interface status
         Write-Host -NoNewline "  [...] Checking interface status" -ForegroundColor Gray
         Start-Sleep -Milliseconds 150
-        $adapterStatus = (Get-NetAdapter -Name $interfaceName).Status
+        $adapterStatus = (Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($interfaceName))).Status
         Write-Host "`r  [OK] Checking interface status ($adapterStatus)                    " -ForegroundColor Green
         
         # Step 3: Load IP configuration
@@ -67,19 +67,33 @@ if ($interfaceName) {
     }
 } else {
     # Show what's actually happening during first-time setup
-    Write-Host "Initializing Network Configuration..." -ForegroundColor Cyan
+    Write-Host "Initializing Network Configuration" -ForegroundColor Cyan
     
     Write-Host -NoNewline "  [...] Detecting network adapters" -ForegroundColor Gray
     Start-Sleep -Milliseconds 150
-    $adapters = Get-NetAdapter | Where-Object { $_.Status -ne 'Disabled' }
-    Write-Host "`r  [OK] Detecting network adapters (Found: $($adapters.Count))                    " -ForegroundColor Green
+    $adapters = @()
+    $adapterError = $null
+    try { $adapters = @(Get-NetAdapter -ErrorAction Stop | Where-Object { $_.Status -ne 'Disabled' }) }
+    catch { $adapterError = $_.Exception.Message }
+    if ($adapterError) {
+        Write-Host "`r  [FAIL] Detecting network adapters: $adapterError" -ForegroundColor Red
+        Write-LogMessage -Message "Adapters could not be read at startup: $adapterError" -Level "ERROR"
+    } else {
+        Write-Host "`r  [OK] Detecting network adapters (Found: $($adapters.Count))                    " -ForegroundColor Green
+    }
     
     Write-Host -NoNewline "  [...] Loading configuration environment" -ForegroundColor Gray
     Start-Sleep -Milliseconds 150
     Write-Host "`r  [OK] Loading configuration environment                    " -ForegroundColor Green
     
     Write-Host ""
-    Write-Host "No interface configured. Select one using option 6 to get started." -ForegroundColor Yellow
+    if ($adapterError) {
+        Write-Host "Windows did not list the network adapters. Option 6 tries again; the tools that need no adapter still work." -ForegroundColor Yellow
+    } elseif (-not $adapters.Count) {
+        Write-Host "No network adapters found. Check Device Manager for a network card without a driver; option 6 looks again." -ForegroundColor Yellow
+    } else {
+        Write-Host "No interface configured. Select one using option 6 to get started." -ForegroundColor Yellow
+    }
     Write-LogMessage -Message "First time setup detected - no interface configured" -Level "INFO"
 }
 
@@ -99,17 +113,38 @@ while ($true) {
     if ([string]::IsNullOrWhiteSpace($choice)) { continue }
 
     # Block actions that require a valid interface
-    $requiresInterface = @("1","2","3","4","5","t","m","q","i")
+    $requiresInterface = @("1","2","3","4","5","7","t","m","q","i")
     if ($requiresInterface -contains $choice -and -not $interfaceName) {
         Write-Host "`n[ERROR] No network adapter selected" -ForegroundColor Red
         Write-Host "  Please select an adapter using option 6 first" -ForegroundColor Yellow
         Start-Sleep -Seconds 2
         continue
     }
+    # A USB, VPN or virtual adapter can disappear while the menu is open: check before acting on it.
+    if ($requiresInterface -contains $choice -and -not (Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($interfaceName)) -ErrorAction SilentlyContinue)) {
+        Write-Host "`n[ERROR] The adapter '$interfaceName' is no longer there: unplugged, turned off in Device Manager or removed." -ForegroundColor Red
+        Write-Host "  Nothing was changed. Choose another adapter with option 6." -ForegroundColor Yellow
+        Write-LogMessage -Message "Menu action skipped: adapter '$interfaceName' is gone" -Level "WARN"
+        $interfaceName = $null
+        $host.UI.RawUI.WindowTitle = "Network Configuration - No Interface"
+        Read-Host "`nPress Enter to continue"
+        continue
+    }
+    # Changes need an adapter name without pattern characters; say so before asking for settings.
+    if (@("1","2","q") -contains $choice -and (Get-AdapterNameProblem -Name $interfaceName)) {
+        Write-Host "`n[ERROR] $(Get-AdapterNameProblem -Name $interfaceName)" -ForegroundColor Red
+        Write-Host "  Rename it under [6] Switch adapter, then N." -ForegroundColor Yellow
+        Read-Host "`nPress Enter to continue"
+        continue
+    }
 
     switch ($choice) {
         "1" {
             try {
+                $consoleAdapter = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape([string]$interfaceName)) -ErrorAction SilentlyContinue
+                if ($consoleAdapter -and (Test-WirelessAdapter -Adapter $consoleAdapter)) {
+                    Write-Host "`n[NOTE] $(Get-WifiStaticAddressWarning)" -ForegroundColor Yellow
+                }
                 $settings = Read-IPConfigurationSettings -InterfaceName $interfaceName
                 if ($settings) {
                     $null = Set-StaticIP -InterfaceName $interfaceName `
@@ -178,7 +213,8 @@ while ($true) {
                                         -Gateway $settings.Gateway `
                                         -PrimaryDNS $settings.PrimaryDNS `
                                         -SecondaryDNS $settings.SecondaryDNS `
-                                        -InterfaceName $interfaceName
+                                        -InterfaceName $interfaceName `
+                                        -IPv6 $settings
                 } else {
                     Write-Host "`n[WARN] Save operation cancelled" -ForegroundColor Yellow
                 }
@@ -207,27 +243,53 @@ while ($true) {
                     Write-Host "Gateway: $(if($config.Gateway) { $config.Gateway } else { '(none)' })" -ForegroundColor White
                     Write-Host "Primary DNS: $($config.PrimaryDNS)" -ForegroundColor White
                     Write-Host "Secondary DNS: $(if($config.SecondaryDNS) { $config.SecondaryDNS } else { '(none)' })" -ForegroundColor White
-
-                    if ($config.InterfaceName -and $config.InterfaceName -ne $interfaceName) {
-                        Write-Host ""
-                        Write-Host "[WARN] This profile was saved from adapter '$($config.InterfaceName)', but the selected adapter is '$interfaceName'." -ForegroundColor Yellow
+                    if ($config.IPv6Address) {
+                        Write-Host "IPv6 Address: $($config.IPv6Address)/$($config.IPv6PrefixLength)" -ForegroundColor White
+                        Write-Host "IPv6 Gateway: $(if($config.IPv6Gateway) { $config.IPv6Gateway } else { '(none)' })" -ForegroundColor White
+                        $v6DnsText = @($config.IPv6PrimaryDNS, $config.IPv6SecondaryDNS | Where-Object { $_ }) -join ', '
+                        Write-Host "IPv6 DNS: $(if ($v6DnsText) { $v6DnsText } else { '(none)' })" -ForegroundColor White
                     }
-                    
-                    Write-Host ""
-                    if (Read-YesNo -Prompt "Apply this configuration?" -Default $false) {
-                        $null = Set-StaticIP -InterfaceName $interfaceName `
-                                     -IPAddress $config.IPAddress `
-                                     -SubnetMask $config.SubnetMask `
-                                     -Gateway $config.Gateway `
-                                     -PrimaryDNS $config.PrimaryDNS `
-                                     -SecondaryDNS $config.SecondaryDNS
-                    } else {
+
+                    $target = Read-ProfileTargetAdapter -CurrentName $interfaceName -ProfileAdapter $config.InterfaceName
+                    $targetProblem = if ($target) { Get-AdapterNameProblem -Name $target } else { $null }
+                    if (-not $target) {
                         Write-Host "`n[WARN] Configuration not applied" -ForegroundColor Yellow
+                    } elseif ($targetProblem) {
+                        Write-Host "`n[ERROR] $targetProblem" -ForegroundColor Red
+                        Write-Host "  Rename it under [6] Switch adapter, then N." -ForegroundColor Yellow
+                    } else {
+                        if ($config.InterfaceName -and $config.InterfaceName -ne $target) {
+                            Write-Host "[i] This profile was saved from '$($config.InterfaceName)'; it is applied to '$target'." -ForegroundColor Yellow
+                        }
+                        if (Read-YesNo -Prompt "Apply this configuration to '$target'?" -Default $false) {
+                            $applied = Set-StaticIP -InterfaceName $target `
+                                         -IPAddress $config.IPAddress `
+                                         -SubnetMask $config.SubnetMask `
+                                         -Gateway $config.Gateway `
+                                         -PrimaryDNS $config.PrimaryDNS `
+                                         -SecondaryDNS $config.SecondaryDNS
+                            if ($applied -and $config.IPv6Address) {
+                                Write-Host ""
+                                $null = Set-StaticIPv6 -InterfaceName $target -IPAddress $config.IPv6Address -PrefixLength $config.IPv6PrefixLength `
+                                    -Gateway $config.IPv6Gateway -PrimaryDNS $config.IPv6PrimaryDNS -SecondaryDNS $config.IPv6SecondaryDNS
+                            }
+                        } else {
+                            Write-Host "`n[WARN] Configuration not applied" -ForegroundColor Yellow
+                        }
                     }
                 }
             } catch {
                 Write-Host "Error loading static IP configuration: $_" -ForegroundColor Red
                 Write-LogMessage -Message "Error loading static IP configuration: $_" -Level "ERROR"
+            }
+            Read-Host "`nPress Enter to continue"
+        }
+        "7" {
+            try {
+                Invoke-IPv6Settings -InterfaceName $interfaceName
+            } catch {
+                Write-Host "Error during IPv6 configuration: $_" -ForegroundColor Red
+                Write-LogMessage -Message "Error during IPv6 configuration: $_" -Level "ERROR"
             }
             Read-Host "`nPress Enter to continue"
         }
@@ -332,6 +394,24 @@ while ($true) {
             Invoke-NetworkScriptUpdateMenu
             Read-Host "`nPress Enter to continue"
         }
+        "w" {
+            try {
+                Invoke-WifiMenu -InterfaceName $interfaceName
+            } catch {
+                Write-Host "Error in the Wi-Fi menu: $_" -ForegroundColor Red
+                Write-LogMessage -Message "Error in the Wi-Fi menu: $_" -Level "ERROR"
+                Read-Host "`nPress Enter to continue"
+            }
+        }
+        "e" {
+            try {
+                Invoke-AdapterExport
+            } catch {
+                Write-Host "Error exporting adapters: $_" -ForegroundColor Red
+                Write-LogMessage -Message "Error exporting adapters: $_" -Level "ERROR"
+            }
+            Read-Host "`nPress Enter to continue"
+        }
         "v" {
             # MAC Vendor Lookup
             try {
@@ -349,7 +429,7 @@ while ($true) {
                 Read-Host "`nPress Enter to continue"
                 continue
             }
-            Write-Host "`n[>] Enabling DHCP (Quick Mode)..." -ForegroundColor Cyan
+            Write-Host "`n[>] Enabling DHCP (Quick Mode)" -ForegroundColor Cyan
             try {
                 $result = Set-DHCP -InterfaceName $interfaceName -MaxRetries 1
                 if ($result) {
@@ -369,7 +449,7 @@ while ($true) {
         }
         "d" {
             # DNS flush
-            Write-Host "`n[>] Flushing DNS cache..." -ForegroundColor Cyan
+            Write-Host "`n[>] Flushing DNS cache" -ForegroundColor Cyan
             try {
                 $result = & ipconfig /flushdns 2>&1
                 if ($LASTEXITCODE -eq 0) {
@@ -387,9 +467,9 @@ while ($true) {
         }
         "i" {
             # Interface info
-            Write-Host "Interface Information..." -ForegroundColor Cyan
+            Write-Host "Interface Information" -ForegroundColor Cyan
             try {
-                $adapter = Get-NetAdapter -Name $interfaceName -ErrorAction Stop
+                $adapter = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($interfaceName)) -ErrorAction Stop
                 Write-Host ""
                 Write-Host "=== Interface Details ===" -ForegroundColor Yellow
                 Write-Host "Name:          $($adapter.Name)" -ForegroundColor White
@@ -419,7 +499,7 @@ while ($true) {
             }
         }
         "0" {
-            Write-Host "`n[OK] Exiting Network Configuration Manager..." -ForegroundColor Cyan
+            Write-Host "`n[OK] Exiting Network Configuration Manager" -ForegroundColor Cyan
             Write-Host "  Thank you for using this tool!" -ForegroundColor Gray
             Write-LogMessage "Script exited by user."
             

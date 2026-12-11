@@ -87,6 +87,11 @@ function Get-IPProfiles {
                 Gateway = $profileData.Gateway
                 PrimaryDNS = $profileData.PrimaryDNS
                 SecondaryDNS = $profileData.SecondaryDNS
+                IPv6Address = [string]$profileData.IPv6Address
+                IPv6PrefixLength = [string]$profileData.IPv6PrefixLength
+                IPv6Gateway = [string]$profileData.IPv6Gateway
+                IPv6PrimaryDNS = [string]$profileData.IPv6PrimaryDNS
+                IPv6SecondaryDNS = [string]$profileData.IPv6SecondaryDNS
                 UpdatedAt = $profileData.UpdatedAt
                 Path = $file.FullName
             }
@@ -132,18 +137,73 @@ function Get-CurrentIPProfileSettings {
             return $null
         }
 
-        return @{
+        $settings = @{
             IPAddress = $ipv4Address.IPAddress
             SubnetMask = [string]$ipv4Address.PrefixLength
             Gateway = if ($ipConfig.IPv4DefaultGateway) { $ipConfig.IPv4DefaultGateway.NextHop } else { $null }
             PrimaryDNS = $dnsServers[0]
             SecondaryDNS = if ($dnsServers.Count -gt 1) { $dnsServers[1] } else { $null }
         }
+        # A static IPv6 address goes into the profile too; automatic IPv6 is left out.
+        try {
+            $v6 = if ($ipConfig.InterfaceIndex) { Get-IPv6AdapterInfo -InterfaceIndex $ipConfig.InterfaceIndex -Connectivity '' } else { $null }
+            $manual = @($v6.Addresses | Where-Object { $_.PrefixOrigin -eq 'Manual' -and $_.Scope -in @('Global', 'Unique local') })
+            if ($manual.Count) {
+                $settings.IPv6Address = $manual[0].Address
+                $settings.IPv6PrefixLength = [string]$manual[0].PrefixLength
+                $settings.IPv6Gateway = $v6.Gateway
+                $v6Dns = @($v6.DnsServers)
+                if ($v6Dns.Count) { $settings.IPv6PrimaryDNS = $v6Dns[0] }
+                if ($v6Dns.Count -gt 1) { $settings.IPv6SecondaryDNS = $v6Dns[1] }
+            }
+        } catch {
+            Write-LogMessage -Message "IPv6 settings not read for the profile: $_" -Level "DEBUG"
+        }
+        return $settings
     } catch {
         Write-Host "Could not read current adapter configuration: $_" -ForegroundColor Red
         Write-LogMessage -Message "Could not read current adapter configuration for profile save: $_" -Level "ERROR"
         return $null
     }
+}
+
+function Get-IPProfilePath {
+    <# .SYNOPSIS
+        The file a profile with this name and group is saved in. An empty group is General.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$Name, [string]$Environment)
+    $group = if ([string]::IsNullOrWhiteSpace($Environment)) { 'General' } else { $Environment.Trim() }
+    return (Join-Path $profilesPath ('{0}.json' -f (Get-SafeProfileFileName -Name "$group-$($Name.Trim())")))
+}
+
+function Save-IPProfileEdit {
+    <#
+    .SYNOPSIS
+        Saves a changed profile. When the name and group still map to the original file, that file
+        is overwritten. Otherwise the settings are saved as Save-IPProfile does (Exists and
+        NameConflict included) and the original file is deleted once they are saved. The original's
+        note and adapter are kept unless Settings gives new ones. Returns Save-IPProfile's result.
+    #>
+    param ($Original, [Parameter(Mandatory=$true)][hashtable]$Settings, [switch]$Replace)
+    $values = @{}
+    foreach ($key in $Settings.Keys) { $values[$key] = $Settings[$key] }
+    $samePath = $false
+    $originalPath = if ($Original -and $Original.Path) { [string]$Original.Path } else { '' }
+    if ($originalPath) {
+        foreach ($key in @('Description', 'InterfaceName')) {
+            if (-not $values[$key] -and $Original.$key) { $values[$key] = [string]$Original.$key }
+        }
+        $target = [System.IO.Path]::GetFullPath((Get-IPProfilePath -Name $values.Name -Environment $values.Environment))
+        $samePath = $target -ieq [System.IO.Path]::GetFullPath($originalPath)
+    }
+    $saved = Save-IPProfile @values -Replace:($Replace -or $samePath)
+    if ($saved.Status -eq 'Saved' -and $originalPath -and -not $samePath -and (Test-Path -LiteralPath $originalPath)) {
+        $removed = Remove-IPProfile -Path $originalPath 6>$null
+        if (-not $removed) {
+            Write-LogMessage -Message "The old file of a renamed profile was not deleted: $(Split-Path -Leaf $originalPath)" -Level "WARN"
+        }
+    }
+    return $saved
 }
 
 function Save-IPProfile {
@@ -165,6 +225,11 @@ function Save-IPProfile {
         [string]$Gateway,
         [Parameter(Mandatory=$true)][string]$PrimaryDNS,
         [string]$SecondaryDNS,
+        [string]$IPv6Address,
+        [string]$IPv6PrefixLength,
+        [string]$IPv6Gateway,
+        [string]$IPv6PrimaryDNS,
+        [string]$IPv6SecondaryDNS,
         [switch]$Replace
     )
 
@@ -173,8 +238,7 @@ function Save-IPProfile {
     if (-not (Test-Path $profilesPath)) {
         New-Item -Path $profilesPath -ItemType Directory -Force | Out-Null
     }
-    $safeName = Get-SafeProfileFileName -Name "$Environment-$Name"
-    $profilePath = Join-Path $profilesPath "$safeName.json"
+    $profilePath = Get-IPProfilePath -Name $Name -Environment $Environment
     $now = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $createdAt = $now
     $result = [pscustomobject]@{ Status = 'Saved'; Name = $Name; Environment = $Environment; Path = $profilePath }
@@ -208,6 +272,14 @@ function Save-IPProfile {
         UpdatedAt = $now
         ScriptVersion = $script:ScriptVersion
     }
+    # IPv6 is optional: a profile without an IPv6 address leaves the adapter's IPv6 alone.
+    if ($IPv6Address) {
+        $profileRecord.IPv6Address = $IPv6Address
+        $profileRecord.IPv6PrefixLength = if ($IPv6PrefixLength) { $IPv6PrefixLength } else { '64' }
+        $profileRecord.IPv6Gateway = $IPv6Gateway
+        $profileRecord.IPv6PrimaryDNS = $IPv6PrimaryDNS
+        $profileRecord.IPv6SecondaryDNS = $IPv6SecondaryDNS
+    }
     Write-IPProfileFile -Path $profilePath -Json ($profileRecord | ConvertTo-Json -Depth 4)
     Write-LogMessage -Message "IP profile saved: $Name ($Environment)" -Level "INFO"
     return $result
@@ -237,7 +309,8 @@ function Save-StaticIPConfig {
         [string]$Gateway = $null,
         [string]$PrimaryDNS,
         [string]$SecondaryDNS = $null,
-        [string]$InterfaceName = $null
+        [string]$InterfaceName = $null,
+        [hashtable]$IPv6 = @{}
     )
 
     if (-not (Test-Path $profilesPath)) {
@@ -264,6 +337,10 @@ function Save-StaticIPConfig {
         Name = $profileName; Environment = $environment; Description = $description; InterfaceName = $InterfaceName
         IPAddress = $IPAddress; SubnetMask = $SubnetMask; Gateway = $Gateway; PrimaryDNS = $PrimaryDNS; SecondaryDNS = $SecondaryDNS
     }
+    foreach ($key in @('IPv6Address', 'IPv6PrefixLength', 'IPv6Gateway', 'IPv6PrimaryDNS', 'IPv6SecondaryDNS')) {
+        if ($IPv6[$key]) { $profileSettings[$key] = [string]$IPv6[$key] }
+    }
+    if ($profileSettings.IPv6Address) { Write-Host "The static IPv6 address $($profileSettings.IPv6Address)/$($profileSettings.IPv6PrefixLength) is saved too." -ForegroundColor Gray }
 
     try {
         $saved = Save-IPProfile @profileSettings
@@ -289,10 +366,14 @@ function Save-StaticIPConfig {
     Write-Host "  File : $($saved.Path)" -ForegroundColor Gray
 }
 
-# Function to load static IP configuration
+# Lists saved profiles; the user picks one to apply, or edits or deletes one
 function Get-SavedIPConfig {
-    $profiles = @(Get-IPProfiles)
-    if ($profiles.Count -gt 0) {
+    $listed = $false
+    while ($true) {
+        $profiles = @(Get-IPProfiles)
+        # After the last profile is deleted there is nothing to pick, and a legacy file is not offered.
+        if ($profiles.Count -eq 0) { if ($listed) { return $null }; break }
+        $listed = $true
         Write-Host ""
         Write-Host "=== IP Profiles ===" -ForegroundColor Cyan
         Write-Host ""
@@ -307,9 +388,13 @@ function Get-SavedIPConfig {
             Write-Host "  ($group)" -NoNewline -ForegroundColor DarkGray
             Write-Host $note -ForegroundColor Gray
             Write-Host "      $($profileEntry.IPAddress)/$($profileEntry.SubnetMask)  GW: $(if($profileEntry.Gateway){$profileEntry.Gateway}else{'none'})  DNS: $($profileEntry.PrimaryDNS)$(if($profileEntry.SecondaryDNS){', ' + $profileEntry.SecondaryDNS}else{''})" -ForegroundColor DarkGray
+            if ($profileEntry.IPv6Address) {
+                Write-Host "      IPv6 $($profileEntry.IPv6Address)/$($profileEntry.IPv6PrefixLength)  GW: $(if($profileEntry.IPv6Gateway){$profileEntry.IPv6Gateway}else{'none'})" -ForegroundColor DarkGray
+            }
         }
 
         Write-Host ""
+        Write-Host "  [E] Edit a profile" -ForegroundColor Yellow
         Write-Host "  [D] Delete a profile" -ForegroundColor Yellow
         Write-Host "  [B] Back" -ForegroundColor DarkGray
         Write-Host ""
@@ -319,22 +404,25 @@ function Get-SavedIPConfig {
             return $null
         }
 
-        if ($selection -eq "d") {
-            $deleteSelection = (Read-Host "Profile number to delete").Trim()
-            $deleteIndex = 0
-            if ([int]::TryParse($deleteSelection, [ref]$deleteIndex) -and $deleteIndex -ge 1 -and $deleteIndex -le $profiles.Count) {
-                $profileToDelete = $profiles[$deleteIndex - 1]
-                if (Read-YesNo -Prompt "Delete '$($profileToDelete.Name)'?" -Default $false) {
-                    if (Remove-LocalItemSafe -Path $profileToDelete.Path -DisplayName "profile '$($profileToDelete.Name)'") {
-                        Write-LogMessage -Message "IP profile deleted: $($profileToDelete.Name)" -Level "INFO"
-                    }
-                } else {
-                    Write-Host "Delete cancelled." -ForegroundColor Yellow
+        if ($selection -eq "d" -or $selection -eq "e") {
+            $action = if ($selection -eq "d") { "delete" } else { "edit" }
+            $pickedText = (Read-Host "Profile number to $action").Trim()
+            $pickedIndex = 0
+            if (-not ([int]::TryParse($pickedText, [ref]$pickedIndex) -and $pickedIndex -ge 1 -and $pickedIndex -le $profiles.Count)) {
+                Write-Host "Invalid profile number." -ForegroundColor Red
+                continue
+            }
+            $picked = $profiles[$pickedIndex - 1]
+            if ($selection -eq "e") {
+                [void](Edit-IPProfileInteractive -IPProfile $picked)
+            } elseif (Read-YesNo -Prompt "Delete '$($picked.Name)'?" -Default $false) {
+                if (Remove-LocalItemSafe -Path $picked.Path -DisplayName "profile '$($picked.Name)'") {
+                    Write-LogMessage -Message "IP profile deleted: $($picked.Name)" -Level "INFO"
                 }
             } else {
-                Write-Host "Invalid profile number." -ForegroundColor Red
+                Write-Host "Delete cancelled." -ForegroundColor Yellow
             }
-            return $null
+            continue
         }
 
         $selectedIndex = 0
@@ -350,6 +438,12 @@ function Get-SavedIPConfig {
                 Gateway = $selectedProfile.Gateway
                 PrimaryDNS = $selectedProfile.PrimaryDNS
                 SecondaryDNS = $selectedProfile.SecondaryDNS
+                IPv6Address = $selectedProfile.IPv6Address
+                IPv6PrefixLength = $selectedProfile.IPv6PrefixLength
+                IPv6Gateway = $selectedProfile.IPv6Gateway
+                IPv6PrimaryDNS = $selectedProfile.IPv6PrimaryDNS
+                IPv6SecondaryDNS = $selectedProfile.IPv6SecondaryDNS
+                Path = $selectedProfile.Path
             }
         }
 
@@ -375,6 +469,106 @@ function Get-SavedIPConfig {
         Write-LogMessage -Message "No saved IP profile found." -Level "INFO"
         return $null
     }
+}
+
+function Edit-IPProfileInteractive {
+    <#
+    .SYNOPSIS
+        Asks for new values of a saved profile (Enter keeps a value, - clears an optional one),
+        checks them as Configure IP does and saves the profile. Returns $true when it was saved.
+    #>
+    param ([Parameter(Mandatory=$true)]$IPProfile)
+    $labels = [ordered]@{
+        Name = 'Name'; Environment = 'Group'; IPAddress = 'IP address'; SubnetMask = 'Subnet mask or prefix'
+        Gateway = 'Gateway (optional)'; PrimaryDNS = 'Preferred DNS'; SecondaryDNS = 'Alternate DNS (optional)'
+        IPv6Address = 'IPv6 address (optional)'; IPv6PrefixLength = 'IPv6 prefix length'; IPv6Gateway = 'IPv6 gateway (optional)'
+        IPv6PrimaryDNS = 'IPv6 preferred DNS (optional)'; IPv6SecondaryDNS = 'IPv6 alternate DNS (optional)'
+    }
+    $optional = @('Environment', 'Gateway', 'SecondaryDNS', 'IPv6Address', 'IPv6PrefixLength', 'IPv6Gateway', 'IPv6PrimaryDNS', 'IPv6SecondaryDNS')
+    $current = @{}
+    foreach ($key in $labels.Keys) { $current[$key] = [string]$IPProfile.$key }
+
+    Write-Host ""
+    Write-Host "=== Edit profile: $($IPProfile.Name) ===" -ForegroundColor Cyan
+    Write-Host "Press Enter to keep a value; type - to clear an optional one." -ForegroundColor DarkGray
+    while ($true) {
+        foreach ($key in $labels.Keys) {
+            # Without an IPv6 address the other IPv6 fields mean nothing, so they are not asked.
+            if ($key -like 'IPv6?*' -and $key -ne 'IPv6Address' -and -not $current.IPv6Address) { $current[$key] = ''; continue }
+            $shown = if ($current[$key]) { $current[$key] } elseif ($key -eq 'IPv6PrefixLength') { '64' } else { 'none' }
+            $answer = ([string](Read-Host "$($labels[$key]) [$shown]")).Trim()
+            if ($answer -eq '-' -and $optional -contains $key) { $current[$key] = '' }
+            elseif ($answer -and $answer -ne '-') { $current[$key] = $answer }
+        }
+        $check = Test-GuiStaticInput -IPAddress $current.IPAddress -SubnetMask $current.SubnetMask -Gateway $current.Gateway `
+            -PrimaryDNS $current.PrimaryDNS -SecondaryDNS $current.SecondaryDNS
+        $v6Check = Test-ProfileIPv6Input -IPv6Address $current.IPv6Address -IPv6PrefixLength $current.IPv6PrefixLength -IPv6Gateway $current.IPv6Gateway `
+            -IPv6PrimaryDNS $current.IPv6PrimaryDNS -IPv6SecondaryDNS $current.IPv6SecondaryDNS
+        $problems = @()
+        if ([string]::IsNullOrWhiteSpace($current.Name)) { $problems += 'Name: enter a name for the profile.' }
+        foreach ($field in $check.Errors.Keys) { $problems += "$($labels[$field]): $($check.Errors[$field])" }
+        foreach ($field in $v6Check.Errors.Keys) { $problems += "$($labels[$field]): $($v6Check.Errors[$field])" }
+        if (-not $problems.Count) { break }
+        foreach ($problem in $problems) { Write-Host "  [!] $problem" -ForegroundColor Red }
+        if (-not (Read-YesNo -Prompt "Change the values again?" -Default $true)) {
+            Write-Host "Profile not changed." -ForegroundColor Yellow
+            return $false
+        }
+    }
+
+    $settings = @{
+        Name = $current.Name.Trim(); Environment = $current.Environment.Trim()
+        IPAddress = $check.Values.IPAddress; SubnetMask = $check.Values.SubnetMask; Gateway = $check.Values.Gateway
+        PrimaryDNS = $check.Values.PrimaryDNS; SecondaryDNS = $check.Values.SecondaryDNS
+    }
+    foreach ($key in $v6Check.Values.Keys) { $settings[$key] = $v6Check.Values[$key] }
+    try {
+        $saved = Save-IPProfileEdit -Original $IPProfile -Settings $settings
+        if ($saved.Status -eq 'Exists') {
+            if (-not (Read-YesNo -Prompt "A profile '$($saved.Name)' in the group '$($saved.Environment)' already exists. Replace it?" -Default $false)) {
+                Write-Host "Profile not changed." -ForegroundColor Yellow
+                return $false
+            }
+            $saved = Save-IPProfileEdit -Original $IPProfile -Settings $settings -Replace
+        }
+    } catch {
+        Write-Host "The profile could not be saved: $_" -ForegroundColor Red
+        Write-LogMessage -Message "Edited profile could not be saved: $_" -Level "ERROR"
+        return $false
+    }
+    if ($saved.Status -eq 'NameConflict') {
+        Write-Host "A different profile already uses this file name. Choose another name or group." -ForegroundColor Yellow
+        return $false
+    }
+    Write-Host "[OK] Profile saved: $($saved.Name) ($($saved.Environment))" -ForegroundColor Green
+    return $true
+}
+
+function Read-ProfileTargetAdapter {
+    <#
+    .SYNOPSIS
+        Asks which adapter a profile is applied to: Enter for the selected adapter, a number for
+        another one. Returns the adapter name, or $null when nothing should be applied.
+    #>
+    param ([string]$CurrentName, [string]$ProfileAdapter)
+    $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Sort-Object Name)
+    Write-Host ""
+    Write-Host "Apply this profile to:" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $adapters.Count; $i++) {
+        $marks = @()
+        if ($adapters[$i].Name -eq $CurrentName) { $marks += 'selected' }
+        if ($ProfileAdapter -and $adapters[$i].Name -eq $ProfileAdapter) { $marks += 'saved from' }
+        $markText = if ($marks.Count) { "  <- $($marks -join ', ')" } else { '' }
+        Write-Host ("  [{0}] {1}  ({2}){3}" -f ($i + 1), $adapters[$i].Name, $adapters[$i].Status, $markText)
+    }
+    if ($CurrentName) { Write-Host "  [Enter] $CurrentName" -ForegroundColor DarkGray }
+    Write-Host "  [N] Do not apply" -ForegroundColor DarkGray
+    $answer = ([string](Read-Host "Adapter")).Trim()
+    if (-not $answer) { if ($CurrentName) { return $CurrentName } else { return $null } }
+    $index = 0
+    if ([int]::TryParse($answer, [ref]$index) -and $index -ge 1 -and $index -le $adapters.Count) { return [string]$adapters[$index - 1].Name }
+    if ($answer -notin @('n', 'b', 'q')) { Write-Host "Invalid adapter number." -ForegroundColor Red }
+    return $null
 }
 
 # Prompts user for IP settings with enhanced validation; used by options 1 (set) and 4 (save)
@@ -457,10 +651,17 @@ function Read-IPConfigurationSettings {
 
 
         $PrimaryDNS = $null
+        $suggestedSecondary = "1.0.0.1"
         for ($attempt = 1; $attempt -le 3; $attempt++) {
-            $PrimaryDNSInput = (Read-Host "Enter Primary DNS (default: 1.1.1.1)").Trim()
+            $PrimaryDNSInput = (Read-Host "Enter Primary DNS (default: 1.1.1.1; or $(Get-DnsServerPresetNames))").Trim()
             if ([string]::IsNullOrWhiteSpace($PrimaryDNSInput)) {
                 $PrimaryDNSInput = "1.1.1.1"
+            }
+            $dnsPreset = Get-DnsServerPreset -Name $PrimaryDNSInput
+            if ($dnsPreset) {
+                # A service name gives both of its servers; the alternate is offered next.
+                $PrimaryDNSInput = $dnsPreset.IPv4[0]
+                $suggestedSecondary = $dnsPreset.IPv4[1]
             }
             if (Test-ValidDNSServer -DNSServer $PrimaryDNSInput) {
                 $PrimaryDNS = $PrimaryDNSInput
@@ -479,7 +680,6 @@ function Read-IPConfigurationSettings {
         }
 
             # Get and validate Secondary DNS (optional)
-            $suggestedSecondary = "1.0.0.1"
             $SecondaryDNS = $null
             for ($attempt = 1; $attempt -le 3; $attempt++) {
                 $SecondaryDNSInput = (Read-Host "Enter Secondary DNS [Enter to use suggested: $suggestedSecondary, type 'none' to skip]").Trim()

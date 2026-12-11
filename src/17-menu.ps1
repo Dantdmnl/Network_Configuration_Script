@@ -81,6 +81,9 @@ function Show-MainMenu {
             @{ Key = "4"; Label = "Save IP profile"; Color = "Cyan" },
             @{ Key = "5"; Label = "IP profiles"; Color = "Cyan" },
             @{ Key = "6"; Label = "Switch adapter"; Color = "Yellow" }
+        ),
+        @(
+            @{ Key = "7"; Label = "IPv6 settings"; Color = "Cyan" }
         )
     )
 
@@ -92,7 +95,7 @@ function Show-MainMenu {
         ),
         @(
             @{ Key = "O"; Label = "TCP port check"; Color = "Magenta" },
-            @{ Key = "A"; Label = "ARP table"; Color = "White" },
+            @{ Key = "A"; Label = "Neighbor table (ARP)"; Color = "White" },
             @{ Key = "S"; Label = "Subnet calculator"; Color = "Cyan" }
         )
     )
@@ -112,6 +115,10 @@ function Show-MainMenu {
             @{ Key = "P"; Label = "Privacy"; Color = "Cyan" },
             @{ Key = "U"; Label = "Updates"; Color = "White" },
             @{ Key = "C"; Label = "Refresh"; Color = "White" }
+        ),
+        @(
+            @{ Key = "E"; Label = "Export adapters"; Color = "White" },
+            @{ Key = "W"; Label = "Wi-Fi"; Color = "Cyan" }
         )
     )
 

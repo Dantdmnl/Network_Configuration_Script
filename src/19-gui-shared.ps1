@@ -65,6 +65,14 @@ function Start-GuiRunner {
 }
 
 function Stop-GuiRunner {
+    # Runners left behind by a timeout close without waiting for their stuck work.
+    # No @() here: Windows PowerShell 5.1 cannot wrap a generic list that holds hashtables.
+    if ($script:GuiAbandonedRunners) {
+        foreach ($stuck in $script:GuiAbandonedRunners) {
+            try { [void]$stuck.Runspace.CloseAsync() } catch { Write-LogMessage -Message "Stuck runner cleanup failed: $($_.Exception.Message)" -Level "DEBUG" }
+        }
+    }
+    $script:GuiAbandonedRunners = $null
     $runner = $script:GuiRunner
     $script:GuiRunner = $null
     if (-not $runner) { return }
@@ -79,25 +87,29 @@ function Stop-GuiRunner {
 function Wait-GuiAsyncResult {
     <# .SYNOPSIS
         Waits for background work while the window keeps handling input and painting. OnPoll runs
-        about every 30 ms while it waits.
+        about every 30 ms while it waits. With TimeoutMs it stops waiting after that time; the
+        caller sees from AsyncResult.IsCompleted whether the work finished. Returns nothing.
     #>
-    param ([Parameter(Mandatory=$true)][System.IAsyncResult]$AsyncResult, [scriptblock]$OnPoll)
+    param ([Parameter(Mandatory=$true)][System.IAsyncResult]$AsyncResult, [scriptblock]$OnPoll, [int]$TimeoutMs = 0)
     if ($AsyncResult.IsCompleted) { return }
+    $deadline = if ($TimeoutMs -gt 0) { [DateTime]::UtcNow.AddMilliseconds($TimeoutMs) } else { [DateTime]::MaxValue }
     if ($script:GuiFlavor -eq 'Fluent') {
         $frame = New-Object System.Windows.Threading.DispatcherFrame
         $poll = New-Object System.Windows.Threading.DispatcherTimer
         $poll.Interval = [TimeSpan]::FromMilliseconds(30)
         $poll.Add_Tick({
             if ($OnPoll) { try { & $OnPoll } catch { Write-LogMessage -Message "Progress update failed: $($_.Exception.Message)" -Level "DEBUG" } }
-            if ($AsyncResult.IsCompleted) { $poll.Stop(); $frame.Continue = $false }
+            if ($AsyncResult.IsCompleted -or [DateTime]::UtcNow -gt $deadline) { $poll.Stop(); $frame.Continue = $false }
         }.GetNewClosure())
         $poll.Start()
         try { [System.Windows.Threading.Dispatcher]::PushFrame($frame) } finally { $poll.Stop() }
     } elseif ($script:GuiFlavor -eq 'WinForms') {
-        while (-not $AsyncResult.AsyncWaitHandle.WaitOne(25)) {
+        while (-not $AsyncResult.AsyncWaitHandle.WaitOne(25) -and [DateTime]::UtcNow -lt $deadline) {
             [System.Windows.Forms.Application]::DoEvents()
             if ($OnPoll) { try { & $OnPoll } catch { Write-LogMessage -Message "Progress update failed: $($_.Exception.Message)" -Level "DEBUG" } }
         }
+    } elseif ($TimeoutMs -gt 0) {
+        [void]$AsyncResult.AsyncWaitHandle.WaitOne($TimeoutMs)
     } else {
         [void]$AsyncResult.AsyncWaitHandle.WaitOne()
     }
@@ -126,6 +138,14 @@ function Invoke-GuiRunner {
         CaptureHost.
     .PARAMETER Background
         Quiet work, such as an automatic refresh: the window does not show itself as busy.
+    .PARAMETER Skip
+        Asked once the runner is free. When it returns $true the work is not started and nothing is
+        returned: a newer request replaced it while it waited, such as details of another adapter.
+    .PARAMETER TimeoutSeconds
+        For reads that Windows normally answers at once, such as the adapter list: when the work
+        takes longer, it is stopped and a TimeoutException is thrown, so the window does not stay
+        busy while Windows hangs (a broken WMI repository can do that). The stuck runner is left
+        behind and later work gets a new one.
     #>
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidGlobalVars', '', Justification = 'The runner runspace reports state through its own globals.')]
     param (
@@ -133,7 +153,9 @@ function Invoke-GuiRunner {
         [object[]]$ArgumentList = @(),
         [switch]$CaptureHost,
         [scriptblock]$OnLines,
-        [switch]$Background
+        [switch]$Background,
+        [scriptblock]$Skip,
+        [int]$TimeoutSeconds = 0
     )
     if ($OnLines) { $CaptureHost = [switch]$true }
     $runner = $script:GuiRunner
@@ -149,6 +171,7 @@ function Invoke-GuiRunner {
     }
     $worker = $null
     $claimed = $false
+    $abandoned = $false
     try {
         if (-not $runner.Ready) {
             Wait-GuiAsyncResult -AsyncResult $runner.Pending
@@ -170,6 +193,7 @@ function Invoke-GuiRunner {
         }
         # One pipeline at a time: a request made while another runs waits its turn.
         while ($runner.InUse) { Wait-GuiAsyncResult -AsyncResult ([System.Threading.Tasks.Task]::Delay(30)) }
+        if ($Skip -and (& $Skip)) { return }
         $runner.InUse = $true
         $claimed = $true
         $worker = [PowerShell]::Create()
@@ -207,8 +231,20 @@ function Invoke-GuiRunner {
                 if ($OnLines) { & $OnLines $newLines }
             }
         }
-        if ($OnLines) { Wait-GuiAsyncResult -AsyncResult $pending -OnPoll { & $runnerFlush $false } }
-        else { Wait-GuiAsyncResult -AsyncResult $pending }
+        $waitMs = [Math]::Max(0, $TimeoutSeconds) * 1000
+        if ($OnLines) { Wait-GuiAsyncResult -AsyncResult $pending -OnPoll { & $runnerFlush $false } -TimeoutMs $waitMs }
+        else { Wait-GuiAsyncResult -AsyncResult $pending -TimeoutMs $waitMs }
+        if (-not $pending.IsCompleted) {
+            # Windows did not answer: stop waiting, leave this runner to its stuck pipeline and
+            # give later work a new one.
+            $abandoned = $true
+            Write-LogMessage -Message "Background task did not finish within $TimeoutSeconds seconds; a new runner takes over" -Level "WARN"
+            try { [void]$worker.BeginStop($null, $null) } catch { Write-LogMessage -Message "Could not stop the background task: $($_.Exception.Message)" -Level "DEBUG" }
+            if (-not $script:GuiAbandonedRunners) { $script:GuiAbandonedRunners = New-Object System.Collections.Generic.List[object] }
+            $script:GuiAbandonedRunners.Add(@{ Runspace = $runner.Runspace; Worker = $worker })
+            if ($script:GuiRunner -eq $runner) { $script:GuiRunner = $null; Start-GuiRunner }
+            throw (New-Object System.TimeoutException("Windows did not answer within $TimeoutSeconds seconds."))
+        }
         try { $output = $worker.EndInvoke($pending) }
         catch {
             $inner = $_.Exception
@@ -233,7 +269,8 @@ function Invoke-GuiRunner {
         }
         foreach ($item in $output) { $item }
     } finally {
-        if ($worker) { $worker.Dispose() }
+        # A stopped pipeline that is still stuck would block Dispose; Stop-GuiRunner closes it.
+        if ($worker -and -not $abandoned) { $worker.Dispose() }
         if ($claimed) { $runner.InUse = $false }
         if (-not $Background) {
             $script:GuiRunnerDepth = [Math]::Max(0, [int]$script:GuiRunnerDepth - 1)
@@ -363,16 +400,21 @@ function ConvertTo-GuiAdapterRow {
     .SYNOPSIS
         Builds the display row for one adapter from what Windows reports. Pure function.
     .PARAMETER Addresses
-        The adapter's IPv4 addresses (objects with IPAddress and PrefixLength).
+        The adapter's IPv4 addresses (objects with IPAddress, PrefixLength and, from Windows,
+        AddressState: Duplicate means another device uses the address and Windows does not).
     .PARAMETER Gateways
         The adapter's default routes (objects with NextHop and RouteMetric).
+    .PARAMETER IPv6Addresses
+        The adapter's IPv6 addresses. The row keeps the global and unique local ones that are in
+        use and not temporary, for Copy IPv6 address.
     #>
     param (
         [Parameter(Mandatory=$true)]$Adapter,
         [object[]]$Addresses = @(),
         [object[]]$Gateways = @(),
         [string[]]$DnsServers = @(),
-        $IPInterface
+        $IPInterface,
+        [object[]]$IPv6Addresses = @()
     )
     $status = [string]$Adapter.Status
     $state = switch ($status) { 'Up' { 'Up' } 'Disabled' { 'Disabled' } default { 'Down' } }
@@ -383,18 +425,30 @@ function ConvertTo-GuiAdapterRow {
         default { if ($status) { $status } else { 'Unknown' } }
     }
     $description = [string]$Adapter.InterfaceDescription
+    # NdisPhysicalMedium: 8 mobile broadband (WWAN), 10 Bluetooth. Bluetooth and phone tethering
+    # adapters report Virtual, so they are checked first.
+    $medium = [int]$Adapter.NdisPhysicalMedium
     $kind = if (Test-WirelessAdapter -Adapter $Adapter) { 'Wi-Fi' }
-        elseif ($Adapter.Virtual -or $description -match 'Virtual|Hyper-V|VPN|TAP-|Tunnel|Loopback|WAN Miniport|vEthernet|VMware|VirtualBox|WireGuard|Tailscale|ZeroTier') { 'Virtual' }
+        elseif ($medium -eq 10 -or $description -match 'Bluetooth') { 'Bluetooth' }
+        elseif ($medium -eq 8 -or $description -cmatch '\b(Mobile Broadband|WWAN|Cellular|LTE|5G)\b') { 'Mobile broadband' }
+        elseif ($description -match 'Remote NDIS|RNDIS|USB Tethering|Apple Mobile Device Ethernet') { 'USB tethering' }
+        elseif ($Adapter.Virtual -or $description -match 'Virtual|Hyper-V|VPN|TAP-|Tunnel|Loopback|WAN Miniport|vEthernet|VMware|VirtualBox|WireGuard|Tailscale|ZeroTier|Wintun|OpenVPN|Npcap') { 'Virtual' }
         else { 'Ethernet' }
     $addressList = @($Addresses | Where-Object { $_ -and $_.IPAddress } | Sort-Object { $_.IPAddress -like '169.254.*' }, IPAddress |
         ForEach-Object { '{0}/{1}' -f $_.IPAddress, $_.PrefixLength })
     $isApipa = $addressList.Count -gt 0 -and @($addressList | Where-Object { $_ -notlike '169.254.*' }).Count -eq 0
+    $conflicts = @($Addresses | Where-Object { $_ -and $_.IPAddress -and [string]$_.AddressState -eq 'Duplicate' } | ForEach-Object { [string]$_.IPAddress })
     $gateway = @($Gateways | Where-Object { $_ -and $_.NextHop -and $_.NextHop -ne '0.0.0.0' } | Sort-Object RouteMetric |
         ForEach-Object { [string]$_.NextHop } | Select-Object -Unique)
     $dns = @($DnsServers | Where-Object { $_ } | Select-Object -Unique)
+    $v6List = @($IPv6Addresses | Where-Object {
+            $_ -and $_.IPAddress -and ([string]$_.IPAddress) -notmatch '^(fe[89ab][0-9a-f]:|::1$)' -and
+            [string]$_.AddressState -in @('', 'Preferred') -and
+            -not ([string]$_.PrefixOrigin -eq 'RouterAdvertisement' -and [string]$_.SuffixOrigin -eq 'Random') } |
+        Sort-Object { ([string]$_.IPAddress) -match '^f[cd]' }, IPAddress | ForEach-Object { '{0}/{1}' -f $_.IPAddress, $_.PrefixLength })
     $mode = if (-not $IPInterface) { 'IPv4 off' } elseif ([string]$IPInterface.Dhcp -eq 'Enabled') { 'DHCP' } else { 'Static' }
     $addressText = if ($addressList.Count) { $addressList -join ', ' } else { 'No IPv4 address' }
-    $summary = if ($state -ne 'Up') { $statusText } elseif ($isApipa) { "$addressText (no DHCP answer)" } else { $addressText }
+    $summary = if ($state -ne 'Up') { $statusText } elseif ($conflicts.Count) { "$addressText (address conflict)" } elseif ($isApipa) { "$addressText (no DHCP answer)" } else { $addressText }
     return [pscustomobject]@{
         Name = [string]$Adapter.Name
         Description = $description
@@ -408,12 +462,18 @@ function ConvertTo-GuiAdapterRow {
         Addresses = $addressList
         AddressText = $addressText
         IsApipa = $isApipa
+        Conflicts = $conflicts
+        HasConflict = ($state -eq 'Up' -and $conflicts.Count -gt 0)
         Gateway = if ($gateway.Count) { $gateway[0] } else { '' }
         GatewayText = if ($gateway.Count) { $gateway -join ', ' } else { 'None' }
         DnsServers = $dns
         DnsText = if ($dns.Count) { $dns -join ', ' } else { 'None' }
+        IPv6Addresses = $v6List
+        # An address from a DHCPv6 server: Renew lease renews that lease too.
+        IPv6FromDhcp = (@($IPv6Addresses | Where-Object { $_ -and [string]$_.PrefixOrigin -eq 'Dhcp' }).Count -gt 0)
         MacAddress = [string]$Adapter.MacAddress
         LinkSpeed = [string]$Adapter.LinkSpeed
+        Mtu = if ($Adapter.MtuSize) { [int]$Adapter.MtuSize } else { $null }
         Summary = $summary
         ModeText = if ($state -eq 'Up') { $mode } else { '' }
     }
@@ -448,6 +508,9 @@ function Compare-GuiAdapterRows {
             $text = if ($new.IsApipa) { "${name}: IPv4 $($old.AddressText) -> $($new.AddressText) (no DHCP answer)" }
                 else { "${name}: IPv4 $($old.AddressText) -> $($new.AddressText)" }
             & $newEvent $name $text $kind
+        }
+        foreach ($address in @($new.Conflicts | Where-Object { $_ -notin @($old.Conflicts) })) {
+            & $newEvent $name "${name}: another device uses $address (address conflict); Windows does not use it" 'Error'
         }
         if ($old.GatewayText -ne $new.GatewayText) { & $newEvent $name "${name}: gateway $($old.GatewayText) -> $($new.GatewayText)" 'Normal' }
         if ($old.DnsText -ne $new.DnsText) { & $newEvent $name "${name}: DNS $($old.DnsText) -> $($new.DnsText)" 'Normal' }
@@ -519,6 +582,168 @@ function Get-GuiAdapterSummary {
     return "$($rows.Count) $noun, $connected connected"
 }
 
+function Get-GuiEmptyListText {
+    <#
+    .SYNOPSIS
+        What the adapter list (List) and the details (Details) say when the list shows no adapter,
+        or $null when it shows some. Rows is $null until the adapters were read once; LoadError is
+        why reading them failed. Pure function.
+    #>
+    param ($Rows, [int]$VisibleCount = 0, [string]$LoadError)
+    if ($null -eq $Rows) {
+        if ($LoadError) {
+            return [pscustomobject]@{ List = 'The network adapters could not be read.'
+                Details = "Windows did not list the network adapters: $LoadError`n`nRefresh (F5) tries again. If it keeps failing, run Get-NetAdapter in PowerShell as administrator to see what Windows reports, or switch to the console menu." }
+        }
+        return [pscustomobject]@{ List = 'Reading the network adapters'; Details = 'Reading the network adapters' }
+    }
+    if (-not @($Rows | Where-Object { $_ }).Count) {
+        return [pscustomobject]@{ List = 'No network adapters found.'
+            Details = "Windows reports no network adapters. Check Device Manager for a network card without a driver, or one that is turned off in the BIOS. Refresh (F5) reads them again." }
+    }
+    if ($VisibleCount -le 0) {
+        return [pscustomobject]@{ List = 'No connected adapters. Turn off "Connected only" to see all.'; Details = 'Select an adapter to see its settings.' }
+    }
+    return $null
+}
+
+function Get-GuiDetailKey {
+    <# .SYNOPSIS
+        What the details of an adapter row depend on, as one string: when it changes, the details
+        are read again. Pure function.
+    #>
+    param ($Row)
+    if (-not $Row) { return '' }
+    return (@($Row.Name, $Row.Status, $Row.Mode, (@($Row.Addresses) -join ','), (@($Row.Conflicts) -join ','), $Row.GatewayText,
+        $Row.DnsText, $Row.MacAddress, $Row.LinkSpeed, $Row.Description, $Row.Index) -join '|')
+}
+
+function ConvertTo-GuiAdapterDetails {
+    <#
+    .SYNOPSIS
+        The details of one adapter as sections (Title, Rows of Label, Value, Kind). The row alone
+        is enough for most of them, so the window shows those at once, with Pending set while
+        Get-GuiAdapterDetails reads the rest. Pure function.
+    .PARAMETER Extra
+        What only Windows can tell: Vendor, NetworkName, NetworkCategory (Public, Private,
+        DomainAuthenticated), Connectivity (Windows' own check: Internet, LocalNetwork, Subnet,
+        NoTraffic), Lease (Server, Obtained, Expires), Wlan (ConvertFrom-NetshWlanInterfaces;
+        $null when not connected; Unavailable with Message and Hint when Windows did not say),
+        WlanDriver (ConvertFrom-NetshWlanDrivers), Stats (ReceivedBytes, SentBytes, Errors) and
+        IPv6 (ConvertTo-IPv6AdapterInfo).
+    #>
+    param ([Parameter(Mandatory=$true)]$Row, [hashtable]$Extra = @{}, [switch]$Pending)
+    $item = { param($Label, $Value, $Kind = 'Normal') [pscustomobject]@{ Label = $Label; Value = [string]$Value; Kind = $Kind } }
+    $up = $Row.State -eq 'Up'
+    $sections = New-Object System.Collections.Generic.List[object]
+
+    $statusKind = if ($up) { 'Success' } elseif ($Row.State -eq 'Disabled') { 'Muted' } else { 'Warning' }
+    $mac = [string]$Row.MacAddress
+    if ($mac -and $Extra.Vendor) { $mac = "$mac ($($Extra.Vendor))" }
+    $general = @(
+        (& $item 'Status' $Row.StatusText $statusKind),
+        (& $item 'Type' $Row.Kind),
+        (& $item 'Description' $Row.Description),
+        $(if ($mac) { & $item 'MAC address' $mac } else { & $item 'MAC address' 'None' 'Muted' })
+    )
+    if ($up -and $Row.LinkSpeed) { $general += & $item 'Link speed' $Row.LinkSpeed }
+    if ($Row.Mtu) { $general += & $item 'MTU' "$($Row.Mtu) bytes" }
+    $general += & $item 'Interface index' $Row.Index
+    if ($up -and $Extra.NetworkName) { $general += & $item 'Network' $Extra.NetworkName }
+    if ($up -and $Extra.NetworkCategory) {
+        $category = switch ([string]$Extra.NetworkCategory) { 'DomainAuthenticated' { 'Domain' } default { [string]$Extra.NetworkCategory } }
+        $general += & $item 'Network category' $category
+    }
+    if ($up -and $Extra.Connectivity) {
+        $connectivity = switch ([string]$Extra.Connectivity) {
+            'Internet' { @('Internet', 'Success') }
+            'LocalNetwork' { @('Local network only (no internet)', 'Warning') }
+            'Subnet' { @('Own subnet only (no internet)', 'Warning') }
+            'NoTraffic' { @('No traffic', 'Warning') }
+            default { @([string]$Extra.Connectivity, 'Normal') }
+        }
+        $general += & $item 'IPv4 connectivity' $connectivity[0] $connectivity[1]
+    }
+    $sections.Add([pscustomobject]@{ Title = 'Adapter'; Rows = $general })
+
+    $ipv4 = @((& $item 'Configuration' $(if ($Row.Mode -eq 'DHCP') { 'Automatic (DHCP)' } elseif ($Row.Mode -eq 'Static') { 'Manual (static)' } else { 'IPv4 is turned off' })))
+    if (@($Row.Addresses).Count) {
+        foreach ($address in $Row.Addresses) {
+            $parts = $address -split '/'
+            $kind = if ($parts[0] -in @($Row.Conflicts)) { 'Error' } elseif ($address -like '169.254.*') { 'Warning' } else { 'Normal' }
+            $ipv4 += & $item 'IPv4 address' $parts[0] $kind
+            $ipv4 += & $item 'Subnet mask' ("{0} (/{1})" -f (ConvertTo-SubnetMaskText -PrefixLength ([int]$parts[1])), $parts[1])
+        }
+        foreach ($conflict in @($Row.Conflicts)) {
+            $ipv4 += & $item 'Address conflict' "Another device on the network uses $conflict, so Windows does not use it. Choose another address, or find that device." 'Error'
+        }
+        if ($Row.IsApipa) { $ipv4 += & $item 'Note' 'No DHCP server answered; Windows chose a temporary 169.254 address.' 'Warning' }
+    } else {
+        $ipv4 += & $item 'IPv4 address' 'None' 'Muted'
+    }
+    $ipv4 += & $item 'Default gateway' $Row.GatewayText
+    $ipv4 += & $item 'DNS servers' $Row.DnsText
+    $lease = $Extra.Lease
+    if ($up -and $Row.Mode -eq 'DHCP' -and $lease) {
+        if ($lease.Server) { $ipv4 += & $item 'DHCP server' $lease.Server }
+        if ($lease.Obtained -is [datetime]) { $ipv4 += & $item 'Lease obtained' $lease.Obtained.ToString('yyyy-MM-dd HH:mm') }
+        if ($lease.Expires -is [datetime]) { $ipv4 += & $item 'Lease expires' $lease.Expires.ToString('yyyy-MM-dd HH:mm') }
+    }
+    $sections.Add([pscustomobject]@{ Title = 'IPv4'; Rows = $ipv4 })
+
+    $v6 = $Extra.IPv6
+    if ($up -and $v6) {
+        $ipv6 = @()
+        if (-not $v6.Enabled) {
+            $ipv6 += & $item 'Configuration' 'IPv6 is turned off for this adapter' 'Muted'
+        } else {
+            $ipv6 += & $item 'Configuration' $(if ($v6.Mode -eq 'Link-local only') { 'Link-local only (the network offers no IPv6)' } else { $v6.Mode })
+            foreach ($address in @($v6.Addresses | Where-Object { $_.Scope -ne 'Loopback' })) {
+                $label = if ($address.Scope -eq 'Link-local') { 'Link-local address' } elseif ($address.Scope -eq 'Unique local') { 'Unique local address' }
+                    elseif ($address.Temporary) { 'Temporary IPv6 address' } else { 'IPv6 address' }
+                $value = "$($address.Address)/$($address.PrefixLength)"
+                $kind = if ($address.Scope -eq 'Link-local') { 'Muted' } else { 'Normal' }
+                switch ($address.State) {
+                    'Duplicate' { $value += ' (in use by another device, so Windows does not use it)'; $kind = 'Error' }
+                    'Deprecated' { $value += ' (expiring, not used for new connections)'; $kind = 'Muted' }
+                    'Tentative' { $value += ' (being checked)'; $kind = 'Muted' }
+                    'Invalid' { $value += ' (invalid)'; $kind = 'Warning' }
+                }
+                $ipv6 += & $item $label $value $kind
+            }
+            $ipv6 += & $item 'Default gateway' $(if ($v6.Gateway) { $v6.Gateway } else { 'None' })
+            $ipv6 += & $item 'DNS servers' $(if (@($v6.DnsServers).Count) { @($v6.DnsServers) -join ', ' } else { 'None' })
+            if ($v6.Connectivity) {
+                $v6Connectivity = switch ([string]$v6.Connectivity) {
+                    'Internet' { @('Internet', 'Success') }
+                    'LocalNetwork' { @('Local network only', 'Normal') }
+                    'Subnet' { @('Own subnet only', 'Normal') }
+                    'NoTraffic' { @('No IPv6 traffic', 'Muted') }
+                    default { @([string]$v6.Connectivity, 'Normal') }
+                }
+                $ipv6 += & $item 'IPv6 connectivity' $v6Connectivity[0] $v6Connectivity[1]
+            }
+        }
+        $sections.Add([pscustomobject]@{ Title = 'IPv6'; Rows = $ipv6 })
+    }
+
+    if ($up -and $Row.Kind -eq 'Wi-Fi' -and $Extra.ContainsKey('Wlan')) {
+        $wifi = @(Get-WifiDetailRows -Wlan $Extra.Wlan -Driver $Extra.WlanDriver -MacAddress ([string]$Row.MacAddress) -NetworkName ([string]$Extra.NetworkName))
+        $sections.Add([pscustomobject]@{ Title = 'Wi-Fi'; Rows = $wifi })
+    }
+
+    $stats = $Extra.Stats
+    if ($up -and $stats) {
+        $errors = [long]$stats.Errors
+        $sections.Add([pscustomobject]@{ Title = 'Traffic'; Rows = @(
+            (& $item 'Received' (Format-GuiByteCount $stats.ReceivedBytes)),
+            (& $item 'Sent' (Format-GuiByteCount $stats.SentBytes)),
+            (& $item 'Packet errors' $errors $(if ($errors -gt 0) { 'Warning' } else { 'Normal' }))
+        ) })
+    }
+    return [pscustomobject]@{ Row = $Row; Sections = $sections.ToArray(); Pending = [bool]$Pending }
+}
+
 #endregion
 
 #region Actions that run on the background runner
@@ -526,17 +751,28 @@ function Get-GuiAdapterSummary {
 function Get-GuiAdapterSnapshot {
     <#
     .SYNOPSIS
-        Reads all adapters with their IPv4 settings in a few calls. Runs on the runner.
+        Reads all adapters, or one with -InterfaceName, with their IPv4 settings in a few calls.
+        Runs on the runner.
     #>
-    $adapters = @(Get-NetAdapter -ErrorAction Stop | Sort-Object @{ Expression = { $_.Status -ne 'Up' } }, Name)
-    $addresses = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)
-    $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
-    $dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)
-    $interfaces = @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+    param ([string]$InterfaceName)
+    $scope = @{}
+    if ($InterfaceName) {
+        $adapters = @(Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceName)) -ErrorAction Stop)
+        if (-not $adapters.Count) { return }
+        $scope.InterfaceIndex = $adapters[0].ifIndex
+    } else {
+        $adapters = @(Get-NetAdapter -ErrorAction Stop | Sort-Object @{ Expression = { $_.Status -ne 'Up' } }, Name)
+    }
+    $addresses = @(Get-NetIPAddress -AddressFamily IPv4 @scope -ErrorAction SilentlyContinue)
+    $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' @scope -ErrorAction SilentlyContinue)
+    $dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 @scope -ErrorAction SilentlyContinue)
+    $interfaces = @(Get-NetIPInterface -AddressFamily IPv4 @scope -ErrorAction SilentlyContinue)
+    $v6Addresses = @(Get-NetIPAddress -AddressFamily IPv6 @scope -ErrorAction SilentlyContinue)
     foreach ($adapter in $adapters) {
         $index = $adapter.ifIndex
         ConvertTo-GuiAdapterRow -Adapter $adapter `
             -Addresses @($addresses | Where-Object { $_.InterfaceIndex -eq $index }) `
+            -IPv6Addresses @($v6Addresses | Where-Object { $_.InterfaceIndex -eq $index }) `
             -Gateways @($routes | Where-Object { $_.InterfaceIndex -eq $index }) `
             -DnsServers @($dns | Where-Object { $_.InterfaceIndex -eq $index } | ForEach-Object { $_.ServerAddresses }) `
             -IPInterface ($interfaces | Where-Object { $_.InterfaceIndex -eq $index } | Select-Object -First 1)
@@ -546,82 +782,41 @@ function Get-GuiAdapterSnapshot {
 function Get-GuiAdapterDetails {
     <#
     .SYNOPSIS
-        Details of one adapter as sections (Title, Rows of Label, Value, Kind). Runs on the runner.
+        Details of one adapter (see ConvertTo-GuiAdapterDetails): the row with what only Windows
+        can tell, such as the DHCP lease, Wi-Fi signal and traffic counters. Runs on the runner.
+    .PARAMETER Row
+        The adapter row the window already has. Without it the adapter is read first.
     #>
-    param ([Parameter(Mandatory=$true)][string]$InterfaceName)
-    $adapter = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceName)) -ErrorAction Stop
-    $row = @(Get-GuiAdapterSnapshot | Where-Object { $_.Name -eq $InterfaceName })[0]
-    $item = { param($Label, $Value, $Kind = 'Normal') [pscustomobject]@{ Label = $Label; Value = [string]$Value; Kind = $Kind } }
-    $sections = New-Object System.Collections.Generic.List[object]
-
-    $statusKind = if ($row.State -eq 'Up') { 'Success' } elseif ($row.State -eq 'Disabled') { 'Muted' } else { 'Warning' }
-    $oui = ($adapter.MacAddress -replace '[^0-9A-Fa-f]', '')
+    param ([Parameter(Mandatory=$true)][string]$InterfaceName, $Row)
+    if (-not $Row) { $Row = @(Get-GuiAdapterSnapshot -InterfaceName $InterfaceName)[0] }
+    if (-not $Row) { throw "The adapter '$InterfaceName' was not found." }
+    $extra = @{}
+    $oui = ([string]$Row.MacAddress -replace '[^0-9A-Fa-f]', '')
     $oui = if ($oui.Length -ge 6) { $oui.Substring(0, 6).ToUpper() } else { '' }
-    $vendor = if ($oui -and $script:MACVendorCache -and $script:MACVendorCache.ContainsKey($oui)) { " ($($script:MACVendorCache[$oui]))" } else { '' }
-    $general = @(
-        (& $item 'Status' $row.StatusText $statusKind),
-        (& $item 'Type' $row.Kind),
-        (& $item 'Description' $adapter.InterfaceDescription),
-        (& $item 'MAC address' "$($adapter.MacAddress)$vendor")
-    )
-    if ($row.State -eq 'Up') { $general += & $item 'Link speed' $adapter.LinkSpeed }
-    $general += & $item 'Interface index' $adapter.ifIndex
-    if ($row.State -eq 'Up') { $general += & $item 'Network category' (Get-NetworkProfile -InterfaceAlias $InterfaceName) }
-    $sections.Add([pscustomobject]@{ Title = 'Adapter'; Rows = $general })
-
-    $ipv4 = @((& $item 'Configuration' $(if ($row.Mode -eq 'DHCP') { 'Automatic (DHCP)' } elseif ($row.Mode -eq 'Static') { 'Manual (static)' } else { 'IPv4 is turned off' })))
-    if ($row.Addresses.Count) {
-        foreach ($address in $row.Addresses) {
-            $parts = $address -split '/'
-            $kind = if ($address -like '169.254.*') { 'Warning' } else { 'Normal' }
-            $ipv4 += & $item 'IPv4 address' $parts[0] $kind
-            $ipv4 += & $item 'Subnet mask' ("{0} (/{1})" -f (ConvertTo-SubnetMaskText -PrefixLength ([int]$parts[1])), $parts[1])
+    if ($oui -and $script:MACVendorCache -and $script:MACVendorCache.ContainsKey($oui)) { $extra.Vendor = $script:MACVendorCache[$oui] }
+    if ($Row.State -eq 'Up') {
+        # Windows can list more than one profile for an adapter; the first is the one it shows.
+        $connectionProfile = @(Get-NetConnectionProfile -InterfaceIndex ([int]$Row.Index) -ErrorAction SilentlyContinue)[0]
+        if ($connectionProfile) {
+            $extra.NetworkName = [string]$connectionProfile.Name
+            $extra.NetworkCategory = [string]$connectionProfile.NetworkCategory
+            $extra.Connectivity = [string]$connectionProfile.IPv4Connectivity
         }
-        if ($row.IsApipa) { $ipv4 += & $item 'Note' 'No DHCP server answered; Windows chose a temporary 169.254 address.' 'Warning' }
-    } else {
-        $ipv4 += & $item 'IPv4 address' 'None' 'Muted'
-    }
-    $ipv4 += & $item 'Default gateway' $row.GatewayText
-    $ipv4 += & $item 'DNS servers' $row.DnsText
-    if ($row.Mode -eq 'DHCP' -and $row.State -eq 'Up') {
-        $lease = Get-DhcpLeaseInfo -InterfaceIndex ([uint32]$adapter.ifIndex)
-        if ($lease) {
-            if ($lease.Server) { $ipv4 += & $item 'DHCP server' $lease.Server }
-            if ($lease.Obtained -is [datetime]) { $ipv4 += & $item 'Lease obtained' $lease.Obtained.ToString('yyyy-MM-dd HH:mm') }
-            if ($lease.Expires -is [datetime]) { $ipv4 += & $item 'Lease expires' $lease.Expires.ToString('yyyy-MM-dd HH:mm') }
+        $v6Connectivity = if ($connectionProfile) { [string]$connectionProfile.IPv6Connectivity } else { '' }
+        try { $extra.IPv6 = Get-IPv6AdapterInfo -InterfaceIndex ([int]$Row.Index) -Connectivity $v6Connectivity }
+        catch { Write-LogMessage -Message "IPv6 details unavailable: $($_.Exception.Message)" -Level "DEBUG" }
+        if ($Row.Mode -eq 'DHCP') { $extra.Lease = Get-DhcpLeaseInfo -InterfaceIndex ([uint32]$Row.Index) }
+        if ($Row.Kind -eq 'Wi-Fi') {
+            $extra.Wlan = Get-WlanInterfaceInfo -InterfaceGuid ([string]$Row.Guid)
+            $extra.WlanDriver = Get-WlanDriverInfo -InterfaceName ([string]$Row.Name)
         }
-    }
-    $sections.Add([pscustomobject]@{ Title = 'IPv4'; Rows = $ipv4 })
-
-    if ($row.Kind -eq 'Wi-Fi' -and $row.State -eq 'Up') {
-        $wlan = Get-WlanInterfaceInfo -InterfaceGuid ([string]$adapter.InterfaceGuid)
-        $wifi = @()
-        if ($wlan -and $wlan.Connected) {
-            if ($wlan.SSID) { $wifi += & $item 'Network (SSID)' $wlan.SSID }
-            if ($null -ne $wlan.Signal) {
-                $signalKind = if ($wlan.Signal -ge 60) { 'Success' } elseif ($wlan.Signal -ge 35) { 'Normal' } else { 'Warning' }
-                $wifi += & $item 'Signal' "$($wlan.Signal)%" $signalKind
-            }
-            if ($wlan.RadioType) { $wifi += & $item 'Radio type' $wlan.RadioType }
-            if ($wlan.Band) { $wifi += & $item 'Band' $wlan.Band }
-        } else {
-            $wifi += & $item 'Network' 'Not connected to a Wi-Fi network' 'Muted'
-        }
-        $sections.Add([pscustomobject]@{ Title = 'Wi-Fi'; Rows = $wifi })
-    }
-
-    if ($row.State -eq 'Up') {
         $stats = Get-NetAdapterStatistics -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceName)) -ErrorAction SilentlyContinue
         if ($stats) {
-            $errors = [long]$stats.ReceivedPacketErrors + [long]$stats.OutboundPacketErrors
-            $sections.Add([pscustomobject]@{ Title = 'Traffic'; Rows = @(
-                (& $item 'Received' (Format-GuiByteCount $stats.ReceivedBytes)),
-                (& $item 'Sent' (Format-GuiByteCount $stats.SentBytes)),
-                (& $item 'Packet errors' $errors $(if ($errors -gt 0) { 'Warning' } else { 'Normal' }))
-            ) })
+            $extra.Stats = @{ ReceivedBytes = $stats.ReceivedBytes; SentBytes = $stats.SentBytes
+                Errors = [long]$stats.ReceivedPacketErrors + [long]$stats.OutboundPacketErrors }
         }
     }
-    return [pscustomobject]@{ Row = $row; Sections = $sections.ToArray() }
+    return (ConvertTo-GuiAdapterDetails -Row $Row -Extra $extra)
 }
 
 function Get-GuiToolDefinitions {
@@ -629,40 +824,52 @@ function Get-GuiToolDefinitions {
     .SYNOPSIS
         The network tools the window offers. Each has fields that the window shows as inputs; the
         window runs Invoke-GuiTool with their values. Pure function.
+
+        Direct: no inputs and a one-line result, so the menu runs it at once and reports in the
+        status bar and Activity. Live: quick and local, so the result follows the inputs without a
+        button. RunOnOpen: the dialog runs it as it opens; Run repeats it. Height: a smaller
+        dialog for a short result.
     #>
-    $field = { param($Name, $Label, $Default = '', $Kind = 'Text', $Choices = @(), $Hint = '')
-        [pscustomobject]@{ Name = $Name; Label = $Label; Default = $Default; Kind = $Kind; Choices = $Choices; Hint = $Hint } }
+    # History: the kind of tool history (see Get-ToolHistory) the field offers and adds to.
+    $field = { param($Name, $Label, $Default = '', $Kind = 'Text', $Choices = @(), $Hint = '', $History = '')
+        [pscustomobject]@{ Name = $Name; Label = $Label; Default = $Default; Kind = $Kind; Choices = $Choices; Hint = $Hint; History = $History } }
     return @(
         [pscustomobject]@{ Id = 'Ping'; Title = 'Ping'; RunText = 'Ping'; Fields = @(
-            (& $field 'Target' 'Host name or IPv4 address' '' 'Text' @() 'For example 192.168.1.1 or example.com'),
+            (& $field 'Target' 'Host name or IP address' '' 'Text' @() 'For example 192.168.1.1, 2001:db8::1 or example.com' 'Host'),
             (& $field 'Count' 'Number of pings' '4' 'Choice' @('1', '4', '10', '20')))
             Description = 'Sends ICMP echo requests and shows each reply with its response time.' },
         [pscustomobject]@{ Id = 'DnsLookup'; Title = 'DNS lookup'; RunText = 'Look up'; Fields = @(
-            (& $field 'Name' 'Host name or IPv4 address' '' 'Text' @() 'For example example.com'),
+            (& $field 'Name' 'Host name or IP address' '' 'Text' @() 'For example example.com, or an address for PTR' 'Host'),
             (& $field 'Type' 'Record type' 'A' 'Choice' @('A', 'AAAA', 'CNAME', 'MX', 'NS', 'PTR', 'SOA', 'SRV', 'TXT')),
-            (& $field 'Server' 'DNS server (optional)' '' 'Text' @() 'Empty uses the system DNS servers'))
+            (& $field 'Server' 'DNS server (optional)' '' 'Text' @() 'An IPv4 or IPv6 address; empty uses the system DNS servers' 'DnsServer'))
             Description = 'Resolves a name with the system DNS servers or one you choose.' },
         [pscustomobject]@{ Id = 'Traceroute'; Title = 'Traceroute'; RunText = 'Trace'; Fields = @(
-            (& $field 'Target' 'Host name or IPv4 address' '' 'Text' @() 'For example 1.1.1.1'),
+            (& $field 'Target' 'Host name or IP address' '' 'Text' @() 'For example 1.1.1.1 or 2606:4700:4700::1111' 'Host'),
+            (& $field 'Version' 'IP version for a host name' 'IPv4' 'Choice' @('IPv4', 'IPv6')),
             (& $field 'MaxHops' 'Maximum hops' '30' 'Choice' @('10', '20', '30', '64')),
             (& $field 'Resolve' 'Show host names of the hops (slower)' $false 'Check'))
             Description = 'Shows the routers between this PC and a destination. This can take a minute.' },
         [pscustomobject]@{ Id = 'PortCheck'; Title = 'TCP port check'; RunText = 'Check'; Fields = @(
-            (& $field 'Target' 'Host name or IPv4 address' '' 'Text' @() 'For example 192.168.1.10'),
-            (& $field 'Ports' 'Ports (comma-separated)' '22,80,443,3389'))
+            (& $field 'Target' 'Host name or IP address' '' 'Text' @() 'For example 192.168.1.10 or 2001:db8::10' 'Host'),
+            (& $field 'Ports' 'Ports (comma-separated)' '22,80,443,3389' 'Text' @() '' 'Ports'))
             Description = 'Tries to open a TCP connection to each port. Closed can also mean a firewall drops it.' },
-        [pscustomobject]@{ Id = 'Arp'; Title = 'ARP table'; RunText = 'Show'; Fields = @(
+        [pscustomobject]@{ Id = 'Arp'; Title = 'Neighbor table (ARP)'; RunText = 'Show'; Fields = @(
+            (& $field 'Family' 'Addresses' 'Both' 'Choice' @('Both', 'IPv4', 'IPv6')),
             (& $field 'SelectedOnly' 'Only the selected adapter' $true 'Check'))
-            Description = 'Lists the IPv4 neighbors Windows knows, with their MAC addresses.' },
+            Description = 'Lists the IPv4 (ARP) and IPv6 neighbors Windows knows, with their MAC addresses.' },
         [pscustomobject]@{ Id = 'Subnet'; Title = 'Subnet calculator'; RunText = 'Calculate'; Fields = @(
-            (& $field 'Address' 'IPv4 address' '192.168.1.10'),
-            (& $field 'Mask' 'Subnet mask or prefix' '24' 'Text' @() 'For example 255.255.255.0 or 24'))
-            Description = 'Shows the network, broadcast and host range of an address.' },
+            (& $field 'Address' 'IPv4 or IPv6 address' '192.168.1.10'),
+            (& $field 'Mask' 'Subnet mask or prefix' '24' 'Text' @() 'For example 255.255.255.0 or 24; for IPv6 a prefix such as 64'))
+            Description = 'Shows the network, range and size of an IPv4 or IPv6 network.'; Live = $true; Height = 440 },
         [pscustomobject]@{ Id = 'Vendor'; Title = 'MAC vendor lookup'; RunText = 'Look up'; Fields = @(
             (& $field 'Mac' 'MAC address' '' 'Text' @() 'For example 00-11-22-33-44-55'))
-            Description = 'Finds the manufacturer of a network card. Sends the first six digits of the MAC address to api.macvendors.com.' },
-        [pscustomobject]@{ Id = 'FlushDns'; Title = 'Flush DNS cache'; RunText = 'Flush'; Fields = @()
-            Description = 'Clears the Windows DNS cache, so names are looked up again.' }
+            Description = 'Finds the manufacturer of a network card. Sends the first six digits of the MAC address to api.macvendors.com.'; Height = 380 },
+        [pscustomobject]@{ Id = 'FlushDns'; Title = 'Flush DNS cache'; RunText = 'Flush'; Fields = @(); Direct = $true
+            Description = 'Clears the Windows DNS cache, so names are looked up again.' },
+        [pscustomobject]@{ Id = 'WifiNetworks'; Title = 'Wi-Fi networks'; RunText = 'Scan again'; Fields = @(); RunOnOpen = $true
+            Description = 'Scans with the Wi-Fi adapter: the signal, channel, standard and security of each access point nearby, and how busy each channel is.' },
+        [pscustomobject]@{ Id = 'WlanReport'; Title = 'Wi-Fi report'; RunText = 'Write'; Fields = @(); Direct = $true
+            Description = 'Writes the Windows Wi-Fi report of the last three days, with each connection and why it ended, and opens it in the browser.' }
     )
 }
 
@@ -681,7 +888,7 @@ function Invoke-GuiTool {
     switch ($Id) {
         'Ping' {
             $target = & $text 'Target'
-            if (-not $target) { Write-Host '[ERROR] Enter a host name or IPv4 address.' -ForegroundColor Red; return }
+            if (-not $target) { Write-Host '[ERROR] Enter a host name or IP address.' -ForegroundColor Red; return }
             $count = 4
             if (-not [int]::TryParse((& $text 'Count'), [ref]$count) -or $count -lt 1 -or $count -gt 100) { $count = 4 }
             Write-Host "Pinging $target ($count times)" -ForegroundColor Cyan
@@ -713,7 +920,7 @@ function Invoke-GuiTool {
             if ($type -notin @('A', 'AAAA', 'CNAME', 'MX', 'NS', 'PTR', 'SOA', 'SRV', 'TXT')) { $type = 'A' }
             $parameters = @{ Name = $name; Type = $type; ErrorAction = 'Stop' }
             if ($server) {
-                if (-not (Test-ValidDNSServer -DNSServer $server)) { Write-Host "[ERROR] $server is not a usable DNS server address." -ForegroundColor Red; return }
+                if (-not (Test-ValidDnsServerAddress -Address $server)) { Write-Host "[ERROR] $server is not a usable DNS server address (IPv4 or IPv6)." -ForegroundColor Red; return }
                 $parameters.Server = $server
             }
             Write-Host "Resolving $name ($type)$(if ($server) { " with $server" })" -ForegroundColor Cyan
@@ -738,11 +945,13 @@ function Invoke-GuiTool {
         }
         'Traceroute' {
             $target = & $text 'Target'
-            if (-not $target) { Write-Host '[ERROR] Enter a host name or IPv4 address.' -ForegroundColor Red; return }
-            if ($target -notmatch '^[A-Za-z0-9.\-]+$') { Write-Host '[ERROR] Use a host name or IPv4 address without spaces.' -ForegroundColor Red; return }
+            if (-not $target) { Write-Host '[ERROR] Enter a host name or IP address.' -ForegroundColor Red; return }
+            if ($target -notmatch '^[A-Za-z0-9.\-:%]+$') { Write-Host '[ERROR] Use a host name or IP address without spaces.' -ForegroundColor Red; return }
             $hops = 30
             if (-not [int]::TryParse((& $text 'MaxHops'), [ref]$hops) -or $hops -lt 1 -or $hops -gt 255) { $hops = 30 }
-            $arguments = @('-4', '-w', '1000', '-h', [string]$hops)
+            # An address decides the IP version itself; for a name, the chosen one.
+            $version = if (Test-ValidIPv6Address -IPAddress $target) { '-6' } elseif (Test-ValidIPAddress -IPAddress $target) { '-4' } elseif ((& $text 'Version') -eq 'IPv6') { '-6' } else { '-4' }
+            $arguments = @($version, '-w', '1000', '-h', [string]$hops)
             if (-not [bool]$Values['Resolve']) { $arguments += '-d' }
             Write-Host "Tracing the route to $target (at most $hops hops)" -ForegroundColor Cyan
             # Through the pipeline, so each hop shows as soon as tracert prints it.
@@ -755,7 +964,7 @@ function Invoke-GuiTool {
         }
         'PortCheck' {
             $target = & $text 'Target'
-            if (-not $target) { Write-Host '[ERROR] Enter a host name or IPv4 address.' -ForegroundColor Red; return }
+            if (-not $target) { Write-Host '[ERROR] Enter a host name or IP address.' -ForegroundColor Red; return }
             $ports = @()
             foreach ($portText in ((& $text 'Ports') -split ',')) {
                 $port = 0
@@ -771,20 +980,27 @@ function Invoke-GuiTool {
             Write-LogMessage -Message "TCP port check from the window: $target ($($ports -join ', '))" -Level "INFO"
         }
         'Arp' {
-            $neighbors = @(Get-NetNeighbor -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
-                $_.IPAddress -notlike '224.*' -and $_.IPAddress -notlike '239.*' -and $_.IPAddress -ne '255.255.255.255' -and
-                $_.LinkLayerAddress -and $_.LinkLayerAddress -notmatch '^(00-?){5}00$' -and $_.LinkLayerAddress -notmatch '^(FF-?){5}FF$' })
-            if ([bool]$Values['SelectedOnly'] -and $InterfaceName) { $neighbors = @($neighbors | Where-Object { $_.InterfaceAlias -eq $InterfaceName }) }
-            if (-not $neighbors.Count) { Write-Host '[WARN] No IPv4 neighbors found.' -ForegroundColor Yellow; return }
-            Write-Host ("{0,-22} {1,-16} {2,-18} {3}" -f 'Adapter', 'IPv4 address', 'MAC address', 'State') -ForegroundColor Cyan
-            foreach ($neighbor in ($neighbors | Sort-Object InterfaceAlias, @{ Expression = { [version]$_.IPAddress } })) {
-                Write-Host ("{0,-22} {1,-16} {2,-18} {3}" -f $neighbor.InterfaceAlias, $neighbor.IPAddress, $neighbor.LinkLayerAddress, $neighbor.State)
+            $family = & $text 'Family'
+            if ($family -notin @('IPv4', 'IPv6')) { $family = 'Both' }
+            $adapter = if ([bool]$Values['SelectedOnly']) { $InterfaceName } else { '' }
+            $neighbors = @(Get-NeighborEntries -InterfaceName $adapter -Family $family)
+            if (-not $neighbors.Count) { Write-Host "[WARN] No neighbors found." -ForegroundColor Yellow; return }
+            $width = [Math]::Max(16, (@($neighbors | ForEach-Object { ([string]$_.IPAddress).Length }) | Measure-Object -Maximum).Maximum)
+            Write-Host ("{0,-22} {1,-$width} {2,-18} {3}" -f 'Adapter', 'IP address', 'MAC address', 'State') -ForegroundColor Cyan
+            foreach ($neighbor in $neighbors) {
+                Write-Host ("{0,-22} {1,-$width} {2,-18} {3}" -f $neighbor.InterfaceAlias, $neighbor.IPAddress, $neighbor.LinkLayerAddress, $neighbor.State)
             }
         }
         'Subnet' {
             $address = & $text 'Address'
             $mask = & $text 'Mask'
-            if (-not (Test-ValidIPAddress -IPAddress $address)) { Write-Host '[ERROR] Enter a valid IPv4 address.' -ForegroundColor Red; return }
+            if (Test-ValidIPv6Address -IPAddress $address) {
+                $v6Prefix = if ($mask) { Get-IPv6PrefixLength -Text $mask } else { 64 }
+                if ($null -eq $v6Prefix) { Write-Host '[ERROR] For IPv6, use a prefix length from 0 to 128, such as 64.' -ForegroundColor Red; return }
+                Write-IPv6SubnetDetails -IPAddress $address -PrefixLength $v6Prefix
+                return
+            }
+            if (-not (Test-ValidIPAddress -IPAddress $address)) { Write-Host '[ERROR] Enter a valid IPv4 or IPv6 address.' -ForegroundColor Red; return }
             if (-not (Test-ValidSubnetMask -SubnetInput $mask)) { Write-Host '[ERROR] Use a mask such as 255.255.255.0 or a prefix such as 24.' -ForegroundColor Red; return }
             $prefix = Get-PrefixLength -SubnetInput $mask
             $details = Get-IPv4NetworkDetails -IPAddress $address -PrefixLength $prefix
@@ -803,10 +1019,24 @@ function Invoke-GuiTool {
         'Vendor' {
             $mac = & $text 'Mac'
             if (($mac -replace '[:\-\.\s]', '') -notmatch '^[0-9A-Fa-f]{12}$') { Write-Host '[ERROR] Enter a MAC address with 12 hexadecimal digits.' -ForegroundColor Red; return }
+            if (Test-LocallyAdministeredMac -MACAddress $mac) {
+                Write-Host "$mac is a locally administered address: Windows or software chose it (a random Wi-Fi address, or a virtual or VPN adapter), so no vendor is registered. Nothing was looked up online."
+                return
+            }
             Write-Host "Looking up the vendor of $mac online" -ForegroundColor Cyan
             $vendor = Get-MACVendor -MACAddress $mac
             if ($vendor -and $vendor -notmatch '^(Unknown|Invalid|Lookup failed|Error)') { Write-Host "[OK] $vendor" -ForegroundColor Green }
             else { Write-Host "[WARN] $vendor" -ForegroundColor Yellow }
+        }
+        'WifiNetworks' {
+            $adapter = Get-WifiAdapterForTool -InterfaceName $InterfaceName
+            if (-not $adapter) { Write-Host '[WARN] This PC has no Wi-Fi adapter.' -ForegroundColor Yellow; return }
+            Write-WlanNetworkList -Adapter $adapter
+        }
+        'WlanReport' {
+            $path = Invoke-WlanReport
+            Start-Process -FilePath $path
+            Write-Host "[OK] Wi-Fi report opened: $path" -ForegroundColor Green
         }
         'FlushDns' {
             Clear-DnsClientCache -ErrorAction Stop
@@ -814,6 +1044,146 @@ function Invoke-GuiTool {
             Write-LogMessage -Message 'DNS cache flushed from the window' -Level "INFO"
         }
         default { throw "Unknown tool: $Id" }
+    }
+}
+
+function Get-GuiToolHistory {
+    <# .SYNOPSIS
+        The recent values a tool field offers. None while Hide addresses is on, because the list
+        would show earlier addresses in full.
+    #>
+    param ([Parameter(Mandatory=$true)]$Field)
+    if (-not $Field.History -or $script:GuiHideAddresses) { return @() }
+    return @(Get-ToolHistory -Kind $Field.History)
+}
+
+function Save-GuiToolHistory {
+    <# .SYNOPSIS
+        Remembers the values of a tool run in the tool history (see Get-ToolHistory).
+    #>
+    param ([Parameter(Mandatory=$true)]$Tool, [hashtable]$Values = @{})
+    foreach ($field in @($Tool.Fields | Where-Object { $_.History })) {
+        $value = ([string]$Values[$field.Name]).Trim()
+        if ($value) { Add-ToolHistory -Kind $field.History -Value $value }
+    }
+}
+
+function Show-GuiSaveFileDialog {
+    <# .SYNOPSIS
+        The Save as dialog of the current window, starting in Documents. Returns the chosen path or $null.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$Title, [Parameter(Mandatory=$true)][string]$FileName, [Parameter(Mandatory=$true)][string]$Filter)
+    $saveDialog = if ($script:GuiFlavor -eq 'Fluent') { New-Object Microsoft.Win32.SaveFileDialog } else { New-Object System.Windows.Forms.SaveFileDialog }
+    try {
+        $saveDialog.Title = $Title
+        $saveDialog.FileName = $FileName
+        $saveDialog.Filter = $Filter
+        $saveDialog.AddExtension = $true
+        $saveDialog.OverwritePrompt = $true
+        $documents = [Environment]::GetFolderPath('MyDocuments')
+        if ($documents) { $saveDialog.InitialDirectory = $documents }
+        $shown = $saveDialog.ShowDialog()
+        if ([string]$shown -eq 'OK' -or ($shown -is [bool] -and $shown)) { return $saveDialog.FileName }
+        return $null
+    } finally { if ($saveDialog -is [System.IDisposable]) { $saveDialog.Dispose() } }
+}
+
+function Save-GuiToolOutput {
+    <# .SYNOPSIS
+        Saves the result of a tool as a text file the user picks. Returns the path, or $null.
+    #>
+    param ([Parameter(Mandatory=$true)]$Tool, [string[]]$Lines = @())
+    $name = '{0}_{1}' -f ($Tool.Title -replace '[^A-Za-z0-9]+', ''), (Get-Date -Format 'yyyyMMdd_HHmmss')
+    $path = Show-GuiSaveFileDialog -Title "Save the $($Tool.Title.ToLowerInvariant()) result" -FileName $name -Filter 'Text file (*.txt)|*.txt|All files (*.*)|*.*'
+    if (-not $path) { return $null }
+    try {
+        [System.IO.File]::WriteAllLines($path, $Lines, (New-Object System.Text.UTF8Encoding($true)))
+        Set-GuiStatus -Message "Result saved to $path"
+        return $path
+    } catch {
+        [void](Show-GuiMessage -Icon Error -Title 'Not saved' -Message "The result could not be saved: $($_.Exception.Message)")
+        return $null
+    }
+}
+
+function Invoke-GuiExportAdapters {
+    <# .SYNOPSIS
+        Saves the settings of all adapters as a CSV or JSON file the user picks (see Export-AdapterReport).
+    #>
+    # Read first: with no adapters there is nothing to ask a file name for.
+    $exportRows = @(Invoke-GuiRunner -ScriptBlock { Get-GuiAdapterSnapshot } | Where-Object { $_ })
+    if (-not $exportRows.Count) {
+        [void](Show-GuiMessage -Icon Warning -Title 'Nothing to export' -Message 'Windows reports no network adapters, so there is nothing to export.')
+        return
+    }
+    $path = Show-GuiSaveFileDialog -Title 'Export adapters' -FileName ('NetworkAdapters_{0}' -f (Get-Date -Format 'yyyyMMdd_HHmmss')) `
+        -Filter 'CSV file, for Excel (*.csv)|*.csv|JSON file (*.json)|*.json'
+    if (-not $path) { return }
+    $format = if ([System.IO.Path]::GetExtension($path) -ieq '.json') { 'Json' } else { 'Csv' }
+    Set-GuiStatus -Message 'Exporting the adapters' -DurationMs 0
+    try {
+        $count = Invoke-GuiRunner -ArgumentList @($exportRows, $path, $format) -ScriptBlock {
+            param($Rows, $Path, $Format) Export-AdapterReport -Rows $Rows -Path $Path -Format $Format } | Select-Object -Last 1
+    } catch {
+        Set-GuiStatus -Message 'The adapters were not exported.'
+        [void](Show-GuiMessage -Icon Error -Title 'Export failed' -Message "The adapters could not be exported: $($_.Exception.Message)")
+        return
+    }
+    Set-GuiStatus -Message "$count adapter(s) exported."
+    $answer = Show-GuiMessage -Title 'Adapters exported' -Buttons YesNo -YesText 'Show the file' -NoText 'Close' `
+        -Message "$count adapter(s) were saved, with full addresses, to:`n$path"
+    if ($answer -eq 'Yes') { Start-Process -FilePath 'explorer.exe' -ArgumentList "/select,`"$path`"" }
+}
+
+function Get-GuiDnsPresetItems {
+    <# .SYNOPSIS
+        The entries of a "Fill in public DNS servers" list: a first line to choose, then each
+        service with its first server for that IP version. Pure function.
+    #>
+    param ([ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
+    return @(@('Choose a service') + @(Get-DnsServerPresets | ForEach-Object { $servers = if ($Family -eq 'IPv6') { $_.IPv6 } else { $_.IPv4 }; "$($_.Name) ($(@($servers)[0]))" }))
+}
+
+function Get-GuiDnsPresetServers {
+    <# .SYNOPSIS
+        The two servers of the service at an index of Get-GuiDnsPresetItems (1 is the first
+        service), or $null for the first line. Pure function.
+    #>
+    param ([int]$Index, [ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
+    $presets = @(Get-DnsServerPresets)
+    if ($Index -lt 1 -or $Index -gt $presets.Count) { return $null }
+    if ($Family -eq 'IPv6') { return @($presets[$Index - 1].IPv6) }
+    return @($presets[$Index - 1].IPv4)
+}
+
+function Get-GuiToolMenuText {
+    <# .SYNOPSIS
+        A tool's menu text: '...' only when it opens a dialog that asks for input first. Pure function.
+    #>
+    param ([Parameter(Mandatory=$true)]$Tool)
+    if ($Tool.Direct -or $Tool.RunOnOpen) { return $Tool.Title }
+    return ($Tool.Title + '...')
+}
+
+function Invoke-GuiDirectTool {
+    <#
+    .SYNOPSIS
+        Runs a tool without a dialog: its lines go to Activity, the last one to the status bar.
+    #>
+    param ([Parameter(Mandatory=$true)]$Tool, $Row)
+    $interfaceName = if ($Row) { $Row.Name } else { '' }
+    Add-GuiActivity -Text $Tool.Title -Kind 'Heading'
+    try {
+        $result = Invoke-GuiRunner -CaptureHost -ArgumentList @($Tool.Id, @{}, $interfaceName) -ScriptBlock {
+            param($Id, $Values, $InterfaceName) Invoke-GuiTool -Id $Id -Values $Values -InterfaceName $InterfaceName }
+        $lines = @($result.Lines)
+        if ($lines.Count) {
+            Add-GuiActivity -Lines $lines
+            Set-GuiStatus -Message ($lines[$lines.Count - 1].Text -replace '^\s*\[[A-Z]+\]\s*', '')
+        }
+    } catch {
+        Add-GuiActivity -Text "[ERROR] $($_.Exception.Message)" -Kind 'Error'
+        Set-GuiStatus -Message "$($Tool.Title) failed: $($_.Exception.Message)" -DurationMs 6000
     }
 }
 
@@ -967,7 +1337,7 @@ function Get-GuiTrafficView {
     $peak = 0.0
     foreach ($value in $down + $up) { if ($value -gt $peak) { $peak = $value } }
     $scale = Get-GuiTrafficScale -Peak $peak
-    $summary = if ($History.Down.Count -eq 0) { 'Measuring...' } else {
+    $summary = if ($History.Down.Count -eq 0) { 'Measuring' } else {
         'Peak {0} down, {1} up. Since opened: {2} received, {3} sent.' -f (Format-GuiTrafficRate $History.PeakDown), (Format-GuiTrafficRate $History.PeakUp),
             (Format-GuiTrafficBytes $History.Received), (Format-GuiTrafficBytes $History.Sent)
     }
@@ -1063,10 +1433,11 @@ function ConvertTo-GuiProfileRow {
     #>
     param ([Parameter(Mandatory=$true)]$ipProfile)
     $dns = @($ipProfile.PrimaryDNS, $ipProfile.SecondaryDNS | Where-Object { $_ })
+    $v6Text = if ($ipProfile.IPv6Address) { ", $($ipProfile.IPv6Address)/$(if ($ipProfile.IPv6PrefixLength) { $ipProfile.IPv6PrefixLength } else { '64' })" } else { '' }
     return [pscustomobject]@{
         Name = [string]$ipProfile.Name
         Environment = if ($ipProfile.Environment) { [string]$ipProfile.Environment } else { 'General' }
-        AddressText = "$($ipProfile.IPAddress) / $($ipProfile.SubnetMask)"
+        AddressText = "$($ipProfile.IPAddress) / $($ipProfile.SubnetMask)$v6Text"
         Gateway = if ($ipProfile.Gateway) { [string]$ipProfile.Gateway } else { 'None' }
         DnsText = $dns -join ', '
         Path = [string]$ipProfile.Path
@@ -1078,12 +1449,14 @@ function New-GuiProfileRequest {
     <# .SYNOPSIS
         The Save-IPProfile parameters for checked settings. Pure function.
     #>
-    param ([string]$Name, [string]$Environment, [string]$InterfaceName, [Parameter(Mandatory=$true)]$Values)
-    return @{
+    param ([string]$Name, [string]$Environment, [string]$InterfaceName, [Parameter(Mandatory=$true)]$Values, [hashtable]$IPv6Values = @{})
+    $request = @{
         Name = $Name.Trim(); Environment = ([string]$Environment).Trim(); Description = ''; InterfaceName = $InterfaceName
         IPAddress = $Values.IPAddress; SubnetMask = $Values.SubnetMask; Gateway = $Values.Gateway
         PrimaryDNS = $Values.PrimaryDNS; SecondaryDNS = $Values.SecondaryDNS
     }
+    foreach ($key in $IPv6Values.Keys) { $request[$key] = [string]$IPv6Values[$key] }
+    return $request
 }
 
 function Get-GuiToolDefault {
@@ -1145,6 +1518,68 @@ function Save-GuiPreferences {
         }
     }
     return $restart
+}
+
+function Get-GuiIPDialogNote {
+    <# .SYNOPSIS
+        The note at the bottom of the Configure IP dialog. Pure function apart from the Remote
+        Desktop check.
+    #>
+    param ($Prefill, $Row)
+    $note = "Applying replaces the adapter's IPv4 address, gateway and DNS servers. A backup is made first and restored if something fails."
+    if ($Prefill -and $Prefill.IPv6Address) {
+        $prefix = if ($Prefill.IPv6PrefixLength) { $Prefill.IPv6PrefixLength } else { '64' }
+        $note += " This profile also sets the static IPv6 address $($Prefill.IPv6Address)/$prefix."
+    }
+    if ($Row -and $Row.Kind -eq 'Wi-Fi') { $note += ' ' + (Get-WifiStaticAddressWarning) }
+    return $note + (Get-GuiRemoteSessionWarning)
+}
+
+function Get-GuiIPv6DialogDefaults {
+    <#
+    .SYNOPSIS
+        The values the IPv6 settings dialog starts with: earlier input when given, otherwise the
+        adapter's current IPv6 settings (see Get-IPv6AdapterInfo). Pure function.
+    #>
+    param ([Parameter(Mandatory=$true)]$Info, $Prefill)
+    $fields = @('IPAddress', 'PrefixLength', 'Gateway', 'PrimaryDNS', 'SecondaryDNS')
+    $result = @{ Mode = 'Automatic'; IPAddress = ''; PrefixLength = '64'; Gateway = ''; PrimaryDNS = ''; SecondaryDNS = '' }
+    if ($Prefill) {
+        foreach ($field in $fields) {
+            $value = if ($Prefill -is [hashtable]) { $Prefill[$field] } elseif ($Prefill.PSObject.Properties[$field]) { $Prefill.$field } else { $null }
+            if ($null -ne $value) { $result[$field] = [string]$value }
+        }
+        $result.Mode = 'Static'
+        return $result
+    }
+    $manual = @($Info.Addresses | Where-Object { $_.PrefixOrigin -eq 'Manual' -and $_.Scope -ne 'Link-local' })
+    if ($manual.Count) {
+        $result.Mode = 'Static'
+        $result.IPAddress = [string]$manual[0].Address
+        $result.PrefixLength = [string]$manual[0].PrefixLength
+    }
+    $result.Gateway = [string]$Info.Gateway
+    $dns = @($Info.DnsServers)
+    if ($dns.Count) { $result.PrimaryDNS = [string]$dns[0] }
+    if ($dns.Count -gt 1) { $result.SecondaryDNS = [string]$dns[1] }
+    return $result
+}
+
+function Get-GuiIPv6StateText {
+    <# .SYNOPSIS
+        One line about an adapter's IPv6 state for the IPv6 settings dialog. Pure function.
+    #>
+    param ([Parameter(Mandatory=$true)]$Info)
+    if (-not $Info.Enabled) { return 'IPv6 is turned off.' }
+    $addresses = @($Info.Addresses | Where-Object { $_.Scope -in @('Global', 'Unique local') -and -not $_.Temporary } | ForEach-Object { "$($_.Address)/$($_.PrefixLength)" })
+    if (-not $addresses.Count) { return "Now: $($Info.Mode)" }
+    return "Now: $($Info.Mode), $($addresses -join ', ')"
+}
+
+function Show-GuiIPv6Dialog {
+    param ([Parameter(Mandatory=$true)]$Row, [Parameter(Mandatory=$true)]$Info, $Prefill)
+    if ($script:GuiFlavor -eq 'Fluent') { return (Show-FluentIPv6Dialog -Row $Row -Info $Info -Prefill $Prefill) }
+    return (Show-WinFormsIPv6Dialog -Row $Row -Info $Info -Prefill $Prefill)
 }
 
 function Show-GuiIPDialog {
@@ -1235,19 +1670,59 @@ function Get-GuiRemoteSessionWarning {
     return ''
 }
 
+function Test-GuiAdapterPresent {
+    <#
+    .SYNOPSIS
+        Whether the adapter of a row is still there, checked just before an action on it: a USB,
+        VPN or virtual adapter can disappear after the list was read. When it is gone, says so in
+        Activity and the status bar and sets $script:GuiAdapterGone, so the window reads the list
+        again. When Windows cannot be asked, the action goes ahead and reports its own error.
+    #>
+    param ($Row)
+    if (-not $Row -or -not [string]$Row.Name) {
+        Set-GuiStatus -Message 'Select an adapter first.' -DurationMs 4000
+        return $false
+    }
+    try {
+        $found = Invoke-GuiRunner -Background -ArgumentList @([string]$Row.Name) -ScriptBlock {
+            param($Name) [bool](Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($Name)) -ErrorAction SilentlyContinue) } | Select-Object -Last 1
+    } catch {
+        Write-LogMessage -Message "Could not check the adapter before an action: $($_.Exception.Message)" -Level "DEBUG"
+        return $true
+    }
+    if ($found) { return $true }
+    $script:GuiAdapterGone = $true
+    Add-GuiActivity -Text "The adapter '$($Row.Name)' is no longer there: unplugged, turned off in Device Manager or removed. Nothing was changed." -Kind 'Warning'
+    Set-GuiStatus -Message "The adapter '$($Row.Name)' is no longer there." -DurationMs 6000
+    Write-LogMessage -Message "Action skipped: adapter '$($Row.Name)' is gone" -Level "WARN"
+    return $false
+}
+
+function Test-GuiAdapterNameUsable {
+    <# .SYNOPSIS
+        Says why an adapter's settings cannot be changed under its current name, if so. Returns $true when they can.
+    #>
+    param ([Parameter(Mandatory=$true)]$Row)
+    $problem = Get-AdapterNameProblem -Name $Row.Name
+    if (-not $problem) { return $true }
+    [void](Show-GuiMessage -Icon Warning -Title 'Rename the adapter first' -Message "$problem`n`nRight-click the adapter and choose Rename, or press F2.")
+    return $false
+}
+
 function Invoke-GuiEnableDhcp {
     <# .SYNOPSIS
         Asks, then switches an adapter to DHCP. Returns $true when it worked.
     #>
     param ([Parameter(Mandatory=$true)]$Row, [switch]$Confirmed)
     $name = $Row.Name
+    if (-not (Test-GuiAdapterNameUsable -Row $Row)) { return $false }
     if (-not $Confirmed) {
         $answer = Show-GuiMessage -Title 'Use automatic settings (DHCP)' -Icon Question -Buttons YesNo -DefaultButton Second `
             -YesText 'Use DHCP' -NoText 'Cancel' -Message ("'$name' then gets its IPv4 address, gateway and DNS servers from the network. " +
             "Its current settings are replaced; a backup is made first. Getting an address can take up to 30 seconds." + (Get-GuiRemoteSessionWarning))
         if ($answer -ne 'Yes') { return $false }
     }
-    Set-GuiStatus -Message "Switching $name to DHCP..." -DurationMs 0
+    Set-GuiStatus -Message "Switching $name to DHCP" -DurationMs 0
     Add-GuiActivity -Text "Switching $name to DHCP" -Kind 'Heading'
     $result = Invoke-GuiRunner -OnLines { param($Lines) Add-GuiActivity -Lines $Lines } -ArgumentList @($name) -ScriptBlock {
         param($Name) Set-DHCP -InterfaceName $Name -Confirm:$false }
@@ -1272,7 +1747,7 @@ function Invoke-GuiApplyStatic {
     $warnings = @($Check.Warnings)
     $currentAddresses = @($Row.Addresses | ForEach-Object { ($_ -split '/')[0] })
     if ($values.IPAddress -notin $currentAddresses) {
-        Set-GuiStatus -Message "Checking whether $($values.IPAddress) is in use..." -DurationMs 0
+        Set-GuiStatus -Message "Checking whether $($values.IPAddress) is in use" -DurationMs 0
         $conflict = Invoke-GuiRunner -ArgumentList @($values.IPAddress, $name) -ScriptBlock {
             param($Address, $Name) Test-IPConflict -IPAddress $Address -InterfaceName $Name }
         if (@($conflict | Where-Object { $_ -eq $true }).Count) { $warnings += "Another device seems to use $($values.IPAddress) already." }
@@ -1284,7 +1759,7 @@ function Invoke-GuiApplyStatic {
     }
 
     $summary = "$($values.IPAddress)/$($values.PrefixLength)"
-    Set-GuiStatus -Message "Applying $summary to $name..." -DurationMs 0
+    Set-GuiStatus -Message "Applying $summary to $name" -DurationMs 0
     Add-GuiActivity -Text "Applying static IPv4 $summary to $name" -Kind 'Heading'
     $gateway = if ($values.Gateway) { $values.Gateway } else { $null }
     $secondary = if ($values.SecondaryDNS) { $values.SecondaryDNS } else { $null }
@@ -1306,27 +1781,138 @@ function Invoke-GuiApplyStatic {
 function Save-GuiProfile {
     <#
     .SYNOPSIS
-        Saves settings as a profile, asking before it replaces one. Returns $true when saved.
+        Saves settings as a profile, asking before it replaces one. With Original (a saved profile),
+        the settings replace that profile, also when its name or group changed. Returns $true when saved,
+        or with PassThru the saved file's path (or $null).
     #>
-    param ([Parameter(Mandatory=$true)][hashtable]$ipProfile)
+    param ([Parameter(Mandatory=$true)][hashtable]$ipProfile, $Original, [switch]$PassThru)
     try {
-        $saved = Save-IPProfile @ipProfile
+        $saved = if ($Original) { Save-IPProfileEdit -Original $Original -Settings $ipProfile } else { Save-IPProfile @ipProfile }
         if ($saved.Status -eq 'Exists') {
             $answer = Show-GuiMessage -Title 'Replace profile?' -Icon Question -Buttons YesNo -DefaultButton Second -YesText 'Replace' -NoText 'Keep the old one' `
                 -Message "A profile named '$($saved.Name)' in the group '$($saved.Environment)' already exists. Replace it?"
-            if ($answer -ne 'Yes') { return $false }
-            $saved = Save-IPProfile @ipProfile -Replace
+            if ($answer -ne 'Yes') { if ($PassThru) { return $null }; return $false }
+            $saved = if ($Original) { Save-IPProfileEdit -Original $Original -Settings $ipProfile -Replace } else { Save-IPProfile @ipProfile -Replace }
         }
         if ($saved.Status -eq 'NameConflict') {
             [void](Show-GuiMessage -Icon Warning -Title 'Profile not saved' -Message 'Another profile already uses this file name. Choose a different name or group.')
+            if ($PassThru) { return $null }
             return $false
         }
         Add-GuiActivity -Text "Profile saved: $($saved.Name) ($($saved.Environment))" -Kind 'Success'
+        if ($PassThru) { return [string]$saved.Path }
         return $true
     } catch {
         [void](Show-GuiMessage -Icon Error -Title 'Profile not saved' -Message "The profile could not be saved: $($_.Exception.Message)")
+        if ($PassThru) { return $null }
         return $false
     }
+}
+
+function Test-GuiProfileInput {
+    <#
+    .SYNOPSIS
+        Checks a profile in the profile editor: a name, and settings as Test-GuiStaticInput checks
+        them. Returns Errors, Values, IsValid and Request (the Save-IPProfile parameters when valid).
+        Pure function apart from the validators.
+    #>
+    param ([string]$Name, [string]$Environment, [string]$IPAddress, [string]$SubnetMask, [string]$Gateway, [string]$PrimaryDNS, [string]$SecondaryDNS,
+        [string]$IPv6Address, [string]$IPv6PrefixLength, [string]$IPv6Gateway, [string]$IPv6PrimaryDNS, [string]$IPv6SecondaryDNS)
+    $check = Test-GuiStaticInput -IPAddress $IPAddress -SubnetMask $SubnetMask -Gateway $Gateway -PrimaryDNS $PrimaryDNS -SecondaryDNS $SecondaryDNS
+    $v6Check = Test-ProfileIPv6Input -IPv6Address $IPv6Address -IPv6PrefixLength $IPv6PrefixLength -IPv6Gateway $IPv6Gateway -IPv6PrimaryDNS $IPv6PrimaryDNS -IPv6SecondaryDNS $IPv6SecondaryDNS
+    $errors = [ordered]@{}
+    if ([string]::IsNullOrWhiteSpace($Name)) { $errors.ProfileName = 'Enter a name for the profile.' }
+    foreach ($field in $check.Errors.Keys) { $errors[$field] = $check.Errors[$field] }
+    foreach ($field in $v6Check.Errors.Keys) { $errors[$field] = $v6Check.Errors[$field] }
+    $valid = $errors.Count -eq 0
+    $request = if ($valid) { New-GuiProfileRequest -Name $Name -Environment $Environment -Values $check.Values -IPv6Values $v6Check.Values } else { $null }
+    return [pscustomobject]@{ Errors = $errors; Values = $check.Values; IsValid = $valid; Request = $request }
+}
+
+function Get-GuiProfileEditorDefaults {
+    <#
+    .SYNOPSIS
+        What the profile editor starts with: the profile's values, or for a new profile the
+        adapter's current settings and a name made from them. Pure function.
+    #>
+    param ($IPProfile, $Row)
+    $profileV6Fields = @('IPv6Address', 'IPv6PrefixLength', 'IPv6Gateway', 'IPv6PrimaryDNS', 'IPv6SecondaryDNS')
+    if ($IPProfile) {
+        $values = Get-GuiIPDialogDefaults -Row ([pscustomobject]@{}) -Prefill $IPProfile
+        $values.Name = [string]$IPProfile.Name
+        $values.Environment = if ([string]$IPProfile.Environment -eq 'General') { '' } else { [string]$IPProfile.Environment }
+        foreach ($field in $profileV6Fields) { $values[$field] = if ($IPProfile.PSObject.Properties[$field] -or $IPProfile -is [hashtable]) { [string]$IPProfile.$field } else { '' } }
+        return $values
+    }
+    if ($Row) {
+        $values = Get-GuiIPDialogDefaults -Row $Row
+        $values.Name = "$($Row.Name) $($values.IPAddress)".Trim()
+    } else {
+        $values = @{ IPAddress = ''; SubnetMask = '255.255.255.0'; Gateway = ''; PrimaryDNS = ''; SecondaryDNS = ''; Name = '' }
+    }
+    $values.Environment = ''
+    foreach ($field in $profileV6Fields) { $values[$field] = '' }
+    return $values
+}
+
+function Get-GuiAdapterChoiceLabel {
+    <# .SYNOPSIS
+        An adapter as an entry in an adapter list: its name and what it shows now. Pure function.
+    #>
+    param ([Parameter(Mandatory=$true)]$Row)
+    $summary = if ($Row.State -eq 'Up' -and $Row.Mode) { "$($Row.Mode), $($Row.Summary)" } else { [string]$Row.Summary }
+    if (-not $summary) { return [string]$Row.Name }
+    return "$($Row.Name)  -  $summary"
+}
+
+function Show-GuiProfileEditor {
+    <# .SYNOPSIS
+        The profile editor of the current window. Returns the Save-IPProfile parameters, or $null.
+    #>
+    param ($IPProfile, $Row, $Values, $Owner)
+    $initial = if ($Values) { $Values } else { Get-GuiProfileEditorDefaults -IPProfile $IPProfile -Row $Row }
+    $title = if ($IPProfile) { "Edit profile '$($IPProfile.Name)'" } else { 'New profile' }
+    if ($script:GuiFlavor -eq 'Fluent') { return (Show-FluentProfileEditor -Title $title -Values $initial -Owner $Owner) }
+    return (Show-WinFormsProfileEditor -Title $title -Values $initial -Owner $Owner)
+}
+
+function Invoke-GuiEditProfile {
+    <#
+    .SYNOPSIS
+        Edits a saved profile, or makes a new one when IPProfile is not given. Opens the editor
+        again with the typed values when saving is declined or refused. Returns the saved file's
+        path, or $null when nothing was saved.
+    #>
+    param ($IPProfile, $Row, $Owner)
+    $values = $null
+    while ($true) {
+        $request = Show-GuiProfileEditor -IPProfile $IPProfile -Row $Row -Values $values -Owner $Owner
+        if (-not $request) { return $null }
+        $path = Save-GuiProfile -IPProfile $request -Original $IPProfile -PassThru
+        if ($path) { return $path }
+        $values = @{}
+        foreach ($key in @('Name', 'Environment', 'IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS',
+                'IPv6Address', 'IPv6PrefixLength', 'IPv6Gateway', 'IPv6PrimaryDNS', 'IPv6SecondaryDNS')) { $values[$key] = [string]$request[$key] }
+    }
+}
+
+function Invoke-GuiProfiles {
+    <#
+    .SYNOPSIS
+        The IP profiles window, then Configure IP for the chosen profile on the chosen adapter.
+        Returns $null when no profile was chosen, otherwise $true when settings were changed.
+    #>
+    param ([object[]]$Rows = @(), $Selected, [string]$Theme)
+    $adapters = @($Rows | Where-Object { $_ })
+    $choice = if ($script:GuiFlavor -eq 'Fluent') { Show-FluentProfilesDialog -Rows $adapters -Selected $Selected }
+        else { Show-WinFormsProfilesDialog -Rows $adapters -Selected $Selected -Theme $Theme }
+    if (-not $choice) { return $null }
+    $target = @($adapters | Where-Object { $_.Name -eq $choice.AdapterName } | Select-Object -First 1)
+    if (-not $target.Count) {
+        [void](Show-GuiMessage -Icon Warning -Title 'Adapter not found' -Message "The adapter '$($choice.AdapterName)' is no longer there. Refresh and try again.")
+        return $false
+    }
+    return (Invoke-GuiConfigureAdapter -Row $target[0] -Prefill $choice.Profile)
 }
 
 function Invoke-GuiConfigureAdapter {
@@ -1336,50 +1922,168 @@ function Invoke-GuiConfigureAdapter {
         when something was changed.
     #>
     param ([Parameter(Mandatory=$true)]$Row, $Prefill)
+    if (-not (Test-GuiAdapterNameUsable -Row $Row)) { return $false }
     $initial = $Prefill
+    # The profile whose IPv6 part goes with the static settings: the one Configure IP was opened
+    # with, or the one last chosen in the dialog's profile list.
+    $v6Profile = $Prefill
     while ($true) {
         $choice = Show-GuiIPDialog -Row $Row -Prefill $initial
         if (-not $choice) { return $false }
         if ($choice.SaveProfile) { [void](Save-GuiProfile -IPProfile $choice.SaveProfile) }
+        if ($choice.Mode -eq 'IPv6') { return (Invoke-GuiIPv6Settings -Row $Row) }
         if ($choice.Mode -eq 'DHCP') { return (Invoke-GuiEnableDhcp -Row $Row -Confirmed) }
+        if ($choice.PSObject.Properties['Profile'] -and $choice.Profile) { $v6Profile = $choice.Profile }
         $outcome = Invoke-GuiApplyStatic -Row $Row -Check $choice.Check
+        if ($outcome -eq 'Applied' -and $v6Profile -and $v6Profile.IPv6Address) {
+            # A profile with IPv6 sets that too, once IPv4 worked.
+            $v6 = Test-IPv6StaticInput -IPAddress $v6Profile.IPv6Address -PrefixLength $v6Profile.IPv6PrefixLength -Gateway $v6Profile.IPv6Gateway `
+                -PrimaryDNS $v6Profile.IPv6PrimaryDNS -SecondaryDNS $v6Profile.IPv6SecondaryDNS
+            if ($v6.IsValid) { [void](Invoke-GuiIPv6Change -Row $Row -Action Static -Values $v6.Values) }
+            else { [void](Show-GuiMessage -Icon Warning -Title 'IPv6 not applied' -Message ("The profile's IPv6 settings are not valid: " + (@($v6.Errors.Values) -join ' '))) }
+            return $true
+        }
         if ($outcome -ne 'Back') { return ($outcome -eq 'Applied') }
         $initial = $choice.Check.Values
     }
 }
 
-function Invoke-GuiRenewLease {
+function Invoke-GuiIPv6Change {
+    <#
+    .SYNOPSIS
+        Runs one IPv6 change on the runner and reports it. Action is Static (with Values),
+        Automatic, On or Off. Returns $true when it worked.
+    #>
+    param ([Parameter(Mandatory=$true)]$Row, [ValidateSet('Static', 'Automatic', 'On', 'Off')][string]$Action, $Values)
+    $name = $Row.Name
+    $text = switch ($Action) {
+        'Static' { @("Applying static IPv6 $($Values.IPAddress)/$($Values.PrefixLength) to $name", "$name now uses $($Values.IPAddress)/$($Values.PrefixLength).") }
+        'Automatic' { @("Switching IPv6 on $name to automatic", "$name gets its IPv6 settings from the network.") }
+        'On' { @("Turning IPv6 on for $name", "IPv6 is on for $name.") }
+        default { @("Turning IPv6 off for $name", "IPv6 is off for $name.") }
+    }
+    Set-GuiStatus -Message "$($text[0])" -DurationMs 0
+    Add-GuiActivity -Text $text[0] -Kind 'Heading'
+    $settings = if ($Values) { @($Values.IPAddress, [string]$Values.PrefixLength, $Values.Gateway, $Values.PrimaryDNS, $Values.SecondaryDNS) } else { @('', '', '', '', '') }
+    $result = Invoke-GuiRunner -OnLines { param($Lines) Add-GuiActivity -Lines $Lines } -ArgumentList (@($name, $Action) + $settings) -ScriptBlock {
+        param($Name, $Action, $Address, $Prefix, $Gateway, $Primary, $Secondary)
+        switch ($Action) {
+            'Static' { Set-StaticIPv6 -InterfaceName $Name -IPAddress $Address -PrefixLength $Prefix -Gateway $Gateway -PrimaryDNS $Primary -SecondaryDNS $Secondary -AcceptWarnings -Confirm:$false }
+            'Automatic' { Set-IPv6Automatic -InterfaceName $Name -Confirm:$false }
+            'On' { Set-IPv6Enabled -InterfaceName $Name -Enabled $true -Confirm:$false }
+            default { Set-IPv6Enabled -InterfaceName $Name -Enabled $false -Confirm:$false }
+        }
+    }
+    if (Get-GuiLastResult -Output $result.Output) {
+        Set-GuiStatus -Message $text[1]
+        return $true
+    }
+    Set-GuiStatus -Message "The IPv6 settings of $name were not changed."
+    [void](Show-GuiMessage -Icon Error -Title 'IPv6 not changed' -Message ("The IPv6 settings of '$name' could not be changed. " +
+        "The script tried to restore the previous settings.`n`n" + (Get-GuiFailureText -Lines $result.Lines)))
+    return $false
+}
+
+function Invoke-GuiIPv6Settings {
+    <#
+    .SYNOPSIS
+        The IPv6 settings flow: reads the adapter's IPv6 state, shows the dialog, confirms, then
+        applies static or automatic IPv6, or turns IPv6 on or off. Returns $true when something
+        was changed.
+    #>
     param ([Parameter(Mandatory=$true)]$Row)
     $name = $Row.Name
-    if ($Row.Mode -ne 'DHCP') {
-        [void](Show-GuiMessage -Title 'Renew lease' -Message "'$name' uses static settings. Renewing a lease only applies to adapters that use DHCP.")
+    if (-not (Test-GuiAdapterNameUsable -Row $Row)) { return $false }
+    Set-GuiStatus -Message "Reading the IPv6 settings of $name" -DurationMs 0
+    $info = @(Invoke-GuiRunner -ArgumentList @([int]$Row.Index) -ScriptBlock { param($Index) Get-IPv6AdapterInfo -InterfaceIndex $Index -Connectivity '' })[0]
+    Set-GuiStatus -Message ''
+    if (-not $info) { return $false }
+    if (-not $info.Enabled) {
+        $answer = Show-GuiMessage -Title 'IPv6 settings' -Icon Question -Buttons YesNo -DefaultButton First -YesText 'Turn on' -NoText 'Cancel' `
+            -Message "IPv6 is turned off for '$name'. Turn it on? The adapter then gets its IPv6 settings from the network."
+        if ($answer -ne 'Yes') { return $false }
+        return (Invoke-GuiIPv6Change -Row $Row -Action On)
+    }
+    $initial = $null
+    while ($true) {
+        $choice = Show-GuiIPv6Dialog -Row $Row -Info $info -Prefill $initial
+        if (-not $choice) { return $false }
+        switch ($choice.Mode) {
+            'Off' {
+                $answer = Show-GuiMessage -Title 'Turn IPv6 off' -Icon Warning -Buttons YesNo -DefaultButton Second -YesText 'Turn off' -NoText 'Cancel' `
+                    -Message ("IPv4 keeps working. Microsoft advises against turning IPv6 off: Windows prefers it and some features expect it. " +
+                    "Do it only when IPv6 on this network causes problems." + (Get-GuiRemoteSessionWarning))
+                if ($answer -ne 'Yes') { return $false }
+                return (Invoke-GuiIPv6Change -Row $Row -Action Off)
+            }
+            'Automatic' { return (Invoke-GuiIPv6Change -Row $Row -Action Automatic) }
+            default {
+                $back = $false
+                foreach ($warning in @($choice.Check.Warnings)) {
+                    $answer = Show-GuiMessage -Title 'Check the settings' -Icon Warning -Buttons YesNo -DefaultButton Second `
+                        -YesText 'Apply anyway' -NoText 'Go back' -Message "$warning`n`nApply these settings anyway?"
+                    if ($answer -ne 'Yes') { $back = $true; break }
+                }
+                if (-not $back) { return (Invoke-GuiIPv6Change -Row $Row -Action Static -Values $choice.Check.Values) }
+                Set-GuiStatus -Message 'Nothing was changed.'
+                $initial = $choice.Check.Values
+            }
+        }
+    }
+}
+
+function Invoke-GuiRenewLease {
+    <#
+    .SYNOPSIS
+        Renews the DHCP lease of an adapter that uses DHCP, and the DHCPv6 lease when it has an IPv6
+        address from a DHCPv6 server. Returns $true when a lease was renewed.
+    #>
+    param ([Parameter(Mandatory=$true)]$Row)
+    $name = $Row.Name
+    $leases = @()
+    if ($Row.Mode -eq 'DHCP') { $leases += 'IPv4' }
+    if ($Row.IPv6FromDhcp) { $leases += 'IPv6' }
+    if (-not $leases.Count) {
+        [void](Show-GuiMessage -Title 'Renew lease' -Message "'$name' uses static settings. Renewing a lease only applies to adapters that use DHCP or DHCPv6.")
         return $false
     }
-    Set-GuiStatus -Message "Renewing the DHCP lease of $name..." -DurationMs 0
-    Add-GuiActivity -Text "Renewing the DHCP lease of $name" -Kind 'Heading'
-    try {
-        Invoke-GuiRunner -ArgumentList @($name) -ScriptBlock { param($Name) Invoke-InterfaceDHCPRenewal -InterfaceName $Name }
-        Add-GuiActivity -Text "[OK] Lease renewed on $name" -Kind 'Success'
-        Write-LogMessage -Message "DHCP lease renewed on $name from the window" -Level "INFO"
-        Set-GuiStatus -Message "Lease renewed on $name."
-        return $true
-    } catch {
-        Add-GuiActivity -Text "[FAIL] $($_.Exception.Message)" -Kind 'Error'
-        Set-GuiStatus -Message "The lease of $name was not renewed."
-        [void](Show-GuiMessage -Icon Warning -Title 'Lease not renewed' -Message "The DHCP lease could not be renewed: $($_.Exception.Message)")
-        return $false
+    Set-GuiStatus -Message "Renewing the lease of $name" -DurationMs 0
+    Add-GuiActivity -Text "Renewing the lease of $name" -Kind 'Heading'
+    $renewed = @()
+    $failures = @()
+    foreach ($family in $leases) {
+        $label = if ($family -eq 'IPv6') { 'DHCPv6' } else { 'DHCP' }
+        try {
+            [void](Invoke-GuiRunner -ArgumentList @($name, $family) -ScriptBlock {
+                param($Name, $Family)
+                if ($Family -eq 'IPv6') { Invoke-IPv6DhcpRenewal -InterfaceName $Name } else { Invoke-InterfaceDHCPRenewal -InterfaceName $Name } })
+            Add-GuiActivity -Text "[OK] $label lease renewed on $name" -Kind 'Success'
+            Write-LogMessage -Message "$label lease renewed on $name from the window" -Level "INFO"
+            $renewed += $label
+        } catch {
+            Add-GuiActivity -Text "[FAIL] ${label}: $($_.Exception.Message)" -Kind 'Error'
+            $failures += "The $label lease could not be renewed: $($_.Exception.Message)"
+        }
     }
+    if ($failures.Count) {
+        Set-GuiStatus -Message $(if ($renewed.Count) { "The $($renewed -join ' and ') lease of $name was renewed; see Activity." } else { "The lease of $name was not renewed." })
+        [void](Show-GuiMessage -Icon Warning -Title 'Lease not renewed' -Message ($failures -join "`n`n"))
+    } else {
+        Set-GuiStatus -Message "$($renewed -join ' and ') lease renewed on $name."
+    }
+    return ($renewed.Count -gt 0)
 }
 
 function Invoke-GuiConnectivityTest {
     param ([Parameter(Mandatory=$true)]$Row, [switch]$Quick)
     $name = $Row.Name
-    Set-GuiStatus -Message "Testing the connection of $name..." -DurationMs 0
+    Set-GuiStatus -Message "Testing the connection of $name" -DurationMs 0
     Add-GuiActivity -Text "Connection test for $name" -Kind 'Heading'
-    # The function prints a title line first; the activity list already has one.
+    # The function prints a title line first (the activity list already has one) and ===== rules,
+    # which only make sense in the console.
     $result = Invoke-GuiRunner -ArgumentList @($name, [bool]$Quick) -ScriptBlock {
         param($Name, $QuickTest) Test-NetworkConnectivity -InterfaceName $Name -QuickTest $QuickTest } -OnLines {
-        param($Lines) Add-GuiActivity -Lines @($Lines | Where-Object { $_.Text -notlike 'Performing network connectivity test*' }) }
+        param($Lines) Add-GuiActivity -Lines @($Lines | Where-Object { $_.Text -notlike 'Performing network connectivity test*' -and $_.Text -notmatch '^\s*=+\s*$' }) }
     $passed = Get-GuiLastResult -Output $result.Output
     Set-GuiStatus -Message $(if ($passed) { "The connection of $name works." } else { "The test found problems on $name; see Activity." })
     return $passed
@@ -1391,7 +2095,7 @@ function Invoke-GuiCheckUpdates {
         Checks for a newer release and installs it after asking. Returns Restart when the window
         should restart with the new version.
     #>
-    Set-GuiStatus -Message 'Checking for updates...' -DurationMs 0
+    Set-GuiStatus -Message 'Checking for updates' -DurationMs 0
     $repository = Get-NetworkScriptUpdateRepository
     $source = if (Test-NetworkScriptOfficialRepository -Repository $repository) { 'the GitHub release' } else { "the GitHub release of $repository, which is not the official repository" }
     try { $state = Invoke-GuiRunner -ArgumentList @($repository) -ScriptBlock { param($Repository) Get-GuiUpdateState -Repository $Repository } | Select-Object -Last 1 }
@@ -1410,7 +2114,7 @@ function Invoke-GuiCheckUpdates {
         "against its SHA-256 digest before it replaces this script. The current script is backed up first.")
     if ($answer -eq 'No') { try { Start-Process -FilePath $state.Release.ReleaseUrl } catch { Write-LogMessage -Message "Could not open the release notes: $_" -Level "DEBUG" }; return $null }
     if ($answer -ne 'Yes') { return $null }
-    Set-GuiStatus -Message "Installing version $($state.Latest)..." -DurationMs 0
+    Set-GuiStatus -Message "Installing version $($state.Latest)" -DurationMs 0
     try {
         $backup = Invoke-GuiRunner -ArgumentList @($state.Release, $script:ApplicationPath) -ScriptBlock {
             param($Release, $Path) Install-NetworkScriptRelease -Release $Release -CurrentScriptPath $Path } | Select-Object -Last 1
@@ -1483,12 +2187,23 @@ function Show-GuiAbout {
 function Hide-GuiAddressText {
     <#
     .SYNOPSIS
-        Hides the last part of IPv4 addresses (192.168.1.xxx, as in the log) and the device part of
-        MAC addresses (00-11-22-xx-xx-xx) in a text. Subnet masks stay readable. Pure function.
+        Hides the last part of IPv4 addresses (192.168.1.xxx, as in the log), the interface part of
+        IPv6 addresses (2001:db8:1:2:xxxx:xxxx:xxxx:xxxx, as in the log) and the device part of MAC
+        addresses (00-11-22-xx-xx-xx) in a text. Subnet masks stay readable. Pure function.
     #>
     param ([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
-    $masked = [regex]::Replace($Text, '(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.)(\d{1,3})(?![\d.])', {
+    # IPv6 first: an IPv4-mapped IPv6 address would otherwise be cut in two.
+    $masked = [regex]::Replace($Text, '(?<![0-9A-Za-z:.%])(?=[0-9A-Fa-f:.%]*:)[0-9A-Fa-f:.]+(%[0-9A-Za-z]+)?(?![0-9A-Za-z:.%])', {
+        param($match)
+        $parsed = $null
+        if ($match.Value.Length -lt 3 -or -not [System.Net.IPAddress]::TryParse($match.Value, [ref]$parsed) -or
+            $parsed.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetworkV6) { return $match.Value }
+        $bytes = $parsed.GetAddressBytes()
+        $network = for ($i = 0; $i -lt 8; $i += 2) { '{0:x}' -f (([int]$bytes[$i] -shl 8) -bor [int]$bytes[$i + 1]) }
+        return (($network -join ':') + ':xxxx:xxxx:xxxx:xxxx')
+    })
+    $masked = [regex]::Replace($masked, '(?<![\d.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.)(\d{1,3})(?![\d.])', {
         param($match)
         if ($match.Value -match '^255\.' -or $match.Value -eq '0.0.0.0') { return $match.Value }
         return $match.Groups[1].Value + 'xxx'
@@ -1522,12 +2237,13 @@ function Set-GuiHideAddresses {
 
 function Get-GuiAdapterCopyText {
     <# .SYNOPSIS
-        What Copy puts on the clipboard for an adapter: its IPv4 addresses, MAC address or name.
-        Pure function.
+        What Copy puts on the clipboard for an adapter: its IPv4 or IPv6 addresses, MAC address or
+        name. Pure function.
     #>
-    param ([Parameter(Mandatory=$true)]$Row, [ValidateSet('IPv4', 'MAC', 'Name')][string]$What)
+    param ([Parameter(Mandatory=$true)]$Row, [ValidateSet('IPv4', 'IPv6', 'MAC', 'Name')][string]$What)
     switch ($What) {
         'IPv4' { return (@($Row.Addresses | ForEach-Object { ($_ -split '/')[0] }) -join [Environment]::NewLine) }
+        'IPv6' { return (@($Row.IPv6Addresses | ForEach-Object { ($_ -split '/')[0] }) -join [Environment]::NewLine) }
         'MAC' { return [string]$Row.MacAddress }
         default { return [string]$Row.Name }
     }
@@ -1566,7 +2282,7 @@ function Invoke-GuiRenameAdapter {
     if ($null -eq $newName) { return $false }
     $newName = $newName.Trim()
     if ($newName -ceq $oldName) { return $false }
-    Set-GuiStatus -Message "Renaming $oldName..." -DurationMs 0
+    Set-GuiStatus -Message "Renaming $oldName" -DurationMs 0
     try {
         Invoke-GuiRunner -ArgumentList @($oldName, $newName) -ScriptBlock { param($Name, $NewName) Rename-NetworkAdapterSafe -Name $Name -NewName $NewName }
         Add-GuiActivity -Text "[OK] Adapter renamed: $oldName -> $newName" -Kind 'Success'

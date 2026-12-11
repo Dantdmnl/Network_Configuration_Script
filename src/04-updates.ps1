@@ -259,11 +259,11 @@ function Update-NetworkScript {
     }
 
     $updateRepository = Get-NetworkScriptUpdateRepository
-    Write-Host "Checking for script updates from github.com/$updateRepository..." -ForegroundColor Yellow
+    Write-Host "Checking for script updates from github.com/$updateRepository" -ForegroundColor Yellow
     if (-not (Test-NetworkScriptOfficialRepository -Repository $updateRepository)) {
         Write-Host "This is not the official repository. Change it with [S] in the Updates menu." -ForegroundColor Yellow
     }
-    Write-LogMessage -Message "Checking for script updates from $updateRepository..." -Level "INFO"
+    Write-LogMessage -Message "Checking for script updates from $updateRepository" -Level "INFO"
 
     # Ensure the version file exists
     if (-not (Test-Path $versionFilePath)) {
@@ -317,7 +317,7 @@ function Update-NetworkScript {
     }
 
     try {
-        Write-Host "Downloading and verifying the release..." -ForegroundColor Yellow
+        Write-Host "Downloading and verifying the release" -ForegroundColor Yellow
         # Back up the current script in the managed backup folder.
         $BackupPath = Install-NetworkScriptRelease -Release $release -CurrentScriptPath $CurrentScriptPath
     } catch {

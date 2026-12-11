@@ -1,6 +1,6 @@
 [project]
 site_name = "Network Configuration Script"
-site_description = "Change IPv4 settings, run network diagnostics and watch adapters on Windows, from a window or the console."
+site_description = "Change IPv4 and IPv6 settings, check Wi-Fi, run network diagnostics and watch adapters on Windows, from a window or the console."
 site_url = "https://dantdmnl.github.io/Network_Configuration_Script/"
 repo_url = "https://github.com/Dantdmnl/Network_Configuration_Script"
 repo_name = "Dantdmnl/Network_Configuration_Script"
@@ -44,6 +44,7 @@ font = false
 features = ["navigation.tabs", "navigation.sections", "navigation.top", "navigation.footer", "content.code.copy", "search.highlight"]
 
 [[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
 scheme = "default"
 primary = "teal"
 accent = "teal"
@@ -51,6 +52,7 @@ toggle.icon = "lucide/moon"
 toggle.name = "Dark mode"
 
 [[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
 scheme = "slate"
 primary = "teal"
 accent = "teal"

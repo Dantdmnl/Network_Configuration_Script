@@ -80,8 +80,8 @@ function Set-WinFormsDialogFit {
 }
 
 function Show-WinFormsDialog {
-    param ([Parameter(Mandatory=$true)][System.Windows.Forms.Form]$Form)
-    $owner = $script:WinFormsMainWindow
+    param ([Parameter(Mandatory=$true)][System.Windows.Forms.Form]$Form, $Owner)
+    $owner = if ($Owner -is [System.Windows.Forms.Form]) { $Owner } else { $script:WinFormsMainWindow }
     if ($owner -and -not $owner.IsDisposed -and $owner.Visible) { return $Form.ShowDialog($owner) }
     return $Form.ShowDialog()
 }
@@ -122,6 +122,28 @@ function New-WinFormsButtonBar {
     return $bar
 }
 
+function New-WinFormsDnsPresetBox {
+    <# .SYNOPSIS
+        The "Fill in public DNS servers" list; choosing a service fills in both DNS server boxes.
+    #>
+    param ([Parameter(Mandatory=$true)]$Primary, [Parameter(Mandatory=$true)]$Secondary, [ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
+    $presetBox = New-Object System.Windows.Forms.ComboBox
+    $presetBox.DropDownStyle = 'DropDownList'
+    $presetBox.Width = 290
+    foreach ($item in @(Get-GuiDnsPresetItems -Family $Family)) { [void]$presetBox.Items.Add($item) }
+    $presetBox.SelectedIndex = 0
+    # The handler runs after this function returned, so it finds its boxes through the sender.
+    $presetBox.Tag = @{ Primary = $Primary; Secondary = $Secondary; Family = $Family }
+    $presetBox.Add_SelectedIndexChanged({
+        $presetSender = $args[0]
+        $presetServers = Get-GuiDnsPresetServers -Index $presetSender.SelectedIndex -Family $presetSender.Tag.Family
+        if (-not $presetServers) { return }
+        $presetSender.Tag.Primary.Text = $presetServers[0]
+        $presetSender.Tag.Secondary.Text = $presetServers[1]
+    })
+    return $presetBox
+}
+
 function Show-WinFormsIPDialog {
     <#
     .SYNOPSIS
@@ -130,7 +152,7 @@ function Show-WinFormsIPDialog {
     param ([Parameter(Mandatory=$true)]$Row, $Prefill, [object[]]$Profiles = @())
     $ipProfiles = $Profiles
     $ipRow = $Row
-    $ipForm = New-WinFormsDialog -Title "IP settings for $($ipRow.Name)" -Width 560 -Height 560
+    $ipForm = New-WinFormsDialog -Title "IP settings for $($ipRow.Name)" -Width 560 -Height 596
     $ipErrors = New-Object System.Windows.Forms.ErrorProvider
     $ipErrors.BlinkStyle = 'NeverBlink'
 
@@ -161,7 +183,7 @@ function Show-WinFormsIPDialog {
     $profileBox.DropDownStyle = 'DropDownList'
     $profileBox.Width = 290
     if ($ipProfiles.Count) {
-        [void]$profileBox.Items.Add('Choose a profile...')
+        [void]$profileBox.Items.Add('Choose a profile')
         foreach ($ipProfile in $ipProfiles) { [void]$profileBox.Items.Add((Get-GuiProfileLabel -IPProfile $ipProfile)) }
         $profileBox.SelectedIndex = 0
         & $addRow (New-WinFormsLabel -Text 'Fill in from a profile') $profileBox
@@ -174,6 +196,8 @@ function Show-WinFormsIPDialog {
         $boxes[$field] = $box
         & $addRow (New-WinFormsLabel -Text $fieldLabels[$field]) $box
     }
+    $ipDnsPreset = New-WinFormsDnsPresetBox -Primary $boxes.PrimaryDNS -Secondary $boxes.SecondaryDNS
+    & $addRow (New-WinFormsLabel -Text 'Fill in public DNS servers') $ipDnsPreset
     $saveCheck = New-Object System.Windows.Forms.CheckBox
     $saveCheck.Text = 'Also save these settings as a profile'
     $saveCheck.AutoSize = $true
@@ -187,7 +211,7 @@ function Show-WinFormsIPDialog {
     $groupLabel = New-WinFormsLabel -Text 'Group (optional)'
     & $addRow $nameLabel $nameBox
     & $addRow $groupLabel $groupBox
-    $note = New-WinFormsLabel -Text ("Applying replaces the adapter's IPv4 address, gateway and DNS servers. A backup is made first and restored if something fails." + (Get-GuiRemoteSessionWarning)) -Muted -Width 480
+    $note = New-WinFormsLabel -Text (Get-GuiIPDialogNote -Prefill $Prefill -Row $ipRow) -Muted -Width 480
     $note.Margin = New-Object System.Windows.Forms.Padding(0, 10, 0, 0)
     $ipLayout.Controls.Add($note)
     $ipLayout.SetColumnSpan($note, 2)
@@ -199,6 +223,7 @@ function Show-WinFormsIPDialog {
     $syncMode = {
         $enabled = $static.Checked
         foreach ($box in $boxes.Values) { $box.Enabled = $enabled }
+        $ipDnsPreset.Enabled = $enabled
         $profileBox.Enabled = $enabled
         $saveCheck.Enabled = $enabled
         $showSave = $enabled -and $saveCheck.Checked
@@ -208,10 +233,13 @@ function Show-WinFormsIPDialog {
     $static.Add_CheckedChanged($syncMode)
     $saveCheck.Add_CheckedChanged($syncMode)
     & $syncMode
+    $ipPickedProfile = @{ Profile = $null }
     $profileBox.Add_SelectedIndexChanged({
         $index = $profileBox.SelectedIndex - 1
         if ($index -lt 0) { return }
         foreach ($field in $fieldLabels.Keys) { $boxes[$field].Text = [string]$ipProfiles[$index].$field }
+        # Its IPv6 part is applied after IPv4 (see Invoke-GuiConfigureAdapter).
+        $ipPickedProfile.Profile = $ipProfiles[$index]
     })
 
     $apply = New-WinFormsButton -Text 'Apply'
@@ -248,16 +276,109 @@ function Show-WinFormsIPDialog {
             if ($check.Errors.Count) { [void](Show-GuiMessage -Icon Warning -Title 'Check the settings' -Message (@($check.Errors.Values) -join "`n")) }
             return
         }
-        $script:WinFormsIPDialogResult = [pscustomobject]@{ Mode = 'Static'; Check = $check; SaveProfile = $save }
+        $script:WinFormsIPDialogResult = [pscustomobject]@{ Mode = 'Static'; Check = $check; SaveProfile = $save; Profile = $ipPickedProfile.Profile }
+        $ipForm.DialogResult = 'OK'
+    })
+    $ipv6Button = New-WinFormsButton -Text 'IPv6 settings...'
+    $ipv6Button.Add_Click({
+        $script:WinFormsIPDialogResult = [pscustomobject]@{ Mode = 'IPv6'; Check = $null; SaveProfile = $null }
         $ipForm.DialogResult = 'OK'
     })
     $ipForm.Controls.Add($ipLayout)
-    $ipForm.Controls.Add((New-WinFormsButtonBar -Buttons @($cancel, $apply)))
+    $ipForm.Controls.Add((New-WinFormsButtonBar -Buttons @($cancel, $apply, $ipv6Button)))
     $ipForm.Add_Shown({ if ($static.Checked) { [void]$boxes.IPAddress.Focus(); $boxes.IPAddress.SelectAll() } })
     Set-WinFormsDialogFit -Form $ipForm
     try { $answer = Show-WinFormsDialog -Form $ipForm } finally { $ipErrors.Dispose(); $ipForm.Dispose() }
     if ($answer -ne 'OK') { return $null }
     return $script:WinFormsIPDialogResult
+}
+
+function Show-WinFormsIPv6Dialog {
+    <#
+    .SYNOPSIS
+        The IPv6 settings dialog. Returns Mode (Automatic, Static or Off) and Check, or $null when
+        cancelled.
+    #>
+    param ([Parameter(Mandatory=$true)]$Row, [Parameter(Mandatory=$true)]$Info, $Prefill)
+    $v6Form = New-WinFormsDialog -Title "IPv6 settings for $($Row.Name)" -Width 560 -Height 516
+    $v6Errors = New-Object System.Windows.Forms.ErrorProvider
+    $v6Errors.BlinkStyle = 'NeverBlink'
+    $v6Layout = New-Object System.Windows.Forms.TableLayoutPanel
+    $v6Layout.ColumnCount = 2
+    $v6Layout.AutoSize = $true
+    $v6Layout.Dock = 'Top'
+    $v6Layout.Padding = New-Object System.Windows.Forms.Padding(16, 14, 28, 4)
+    [void]$v6Layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 190)))
+    [void]$v6Layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 300)))
+    $addWide = { param($Control) $v6Layout.Controls.Add($Control); $v6Layout.SetColumnSpan($Control, 2) }
+    & $addWide (New-WinFormsLabel -Text (Get-GuiIPv6StateText -Info $Info) -Muted -Width 480)
+    $v6Auto = New-Object System.Windows.Forms.RadioButton
+    $v6Auto.Text = 'Get IPv6 settings automatically'
+    $v6Static = New-Object System.Windows.Forms.RadioButton
+    $v6Static.Text = 'Use these settings:'
+    $v6Off = New-Object System.Windows.Forms.RadioButton
+    $v6Off.Text = 'Turn IPv6 off for this adapter'
+    foreach ($radio in @($v6Auto, $v6Static)) { $radio.AutoSize = $true; & $addWide $radio }
+    $v6Boxes = [ordered]@{}
+    $v6Labels = [ordered]@{ IPAddress = 'IPv6 address'; PrefixLength = 'Prefix length'; Gateway = 'Default gateway (optional)'; PrimaryDNS = 'Preferred DNS server (optional)'; SecondaryDNS = 'Alternate DNS server (optional)' }
+    foreach ($field in $v6Labels.Keys) {
+        $box = New-Object System.Windows.Forms.TextBox
+        $box.Width = if ($field -eq 'PrefixLength') { 60 } else { 290 }
+        $v6Boxes[$field] = $box
+        $v6Layout.Controls.Add((New-WinFormsLabel -Text $v6Labels[$field]))
+        $v6Layout.Controls.Add($box)
+    }
+    $v6DnsPreset = New-WinFormsDnsPresetBox -Primary $v6Boxes.PrimaryDNS -Secondary $v6Boxes.SecondaryDNS -Family IPv6
+    $v6Layout.Controls.Add((New-WinFormsLabel -Text 'Fill in public DNS servers'))
+    $v6Layout.Controls.Add($v6DnsPreset)
+    $v6Off.AutoSize = $true
+    & $addWide $v6Off
+    $note = New-WinFormsLabel -Text ("IPv4 does not change. Static settings replace the automatic IPv6 addresses; the link-local address (fe80::) stays. A backup is made first and restored if something fails." + (Get-GuiRemoteSessionWarning)) -Muted -Width 480
+    $note.Margin = New-Object System.Windows.Forms.Padding(0, 10, 0, 0)
+    & $addWide $note
+
+    $initial = Get-GuiIPv6DialogDefaults -Info $Info -Prefill $Prefill
+    foreach ($field in $v6Labels.Keys) { $v6Boxes[$field].Text = [string]$initial[$field] }
+    if ($initial.Mode -eq 'Static') { $v6Static.Checked = $true } else { $v6Auto.Checked = $true }
+    $v6Sync = { foreach ($box in $v6Boxes.Values) { $box.Enabled = $v6Static.Checked }; $v6DnsPreset.Enabled = $v6Static.Checked }
+    foreach ($radio in @($v6Auto, $v6Static, $v6Off)) { $radio.Add_CheckedChanged($v6Sync) }
+    & $v6Sync
+
+    $v6Apply = New-WinFormsButton -Text 'Apply'
+    $cancel = New-WinFormsButton -Text 'Cancel'
+    $cancel.DialogResult = 'Cancel'
+    $v6Form.AcceptButton = $v6Apply
+    $v6Form.CancelButton = $cancel
+    $script:WinFormsIPv6DialogResult = $null
+    $v6Apply.Add_Click({
+        foreach ($box in $v6Boxes.Values) { $v6Errors.SetError($box, '') }
+        if (-not $v6Static.Checked) {
+            $script:WinFormsIPv6DialogResult = [pscustomobject]@{ Mode = $(if ($v6Off.Checked) { 'Off' } else { 'Automatic' }); Check = $null }
+            $v6Form.DialogResult = 'OK'
+            return
+        }
+        $check = Test-IPv6StaticInput -IPAddress $v6Boxes.IPAddress.Text -PrefixLength $v6Boxes.PrefixLength.Text -Gateway $v6Boxes.Gateway.Text `
+            -PrimaryDNS $v6Boxes.PrimaryDNS.Text -SecondaryDNS $v6Boxes.SecondaryDNS.Text
+        if (-not $check.IsValid) {
+            $first = $null
+            foreach ($field in $check.Errors.Keys) {
+                $v6Errors.SetError($v6Boxes[$field], $check.Errors[$field])
+                if (-not $first) { $first = $v6Boxes[$field] }
+            }
+            [void]$first.Focus(); $first.SelectAll()
+            [void](Show-GuiMessage -Icon Warning -Title 'Check the settings' -Message (@($check.Errors.Values) -join "`n"))
+            return
+        }
+        $script:WinFormsIPv6DialogResult = [pscustomobject]@{ Mode = 'Static'; Check = $check }
+        $v6Form.DialogResult = 'OK'
+    })
+    $v6Form.Controls.Add($v6Layout)
+    $v6Form.Controls.Add((New-WinFormsButtonBar -Buttons @($cancel, $v6Apply)))
+    $v6Form.Add_Shown({ if ($v6Static.Checked) { [void]$v6Boxes.IPAddress.Focus(); $v6Boxes.IPAddress.SelectAll() } })
+    Set-WinFormsDialogFit -Form $v6Form
+    try { $answer = Show-WinFormsDialog -Form $v6Form } finally { $v6Errors.Dispose(); $v6Form.Dispose() }
+    if ($answer -ne 'OK') { return $null }
+    return $script:WinFormsIPv6DialogResult
 }
 
 function Add-WinFormsOutputLine {
@@ -277,7 +398,7 @@ function Show-WinFormsToolDialog {
     param ([Parameter(Mandatory=$true)]$Tool, $Row)
     $toolRow = $Row
     $toolDefinition = $Tool
-    $form = New-WinFormsDialog -Title $toolDefinition.Title -Width 720 -Height 520 -Resizable
+    $form = New-WinFormsDialog -Title $toolDefinition.Title -Width 720 -Height $(if ($toolDefinition.Height) { [int]$toolDefinition.Height - 40 } else { 520 }) -Resizable
     $description = New-WinFormsLabel -Text $toolDefinition.Description -Muted -Width 680
     $description.Dock = 'Top'
     $description.Padding = New-Object System.Windows.Forms.Padding(12, 10, 12, 6)
@@ -306,6 +427,14 @@ function Show-WinFormsToolDialog {
                 $control.Width = 120
                 foreach ($choice in $field.Choices) { [void]$control.Items.Add($choice) }
                 $control.Text = [string]$default
+            } elseif ($field.History) {
+                # Typed like a text box; the list holds what was used before.
+                $control = New-Object System.Windows.Forms.ComboBox
+                $control.DropDownStyle = 'DropDown'
+                $control.Width = 240
+                foreach ($recent in @(Get-GuiToolHistory -Field $field)) { [void]$control.Items.Add($recent) }
+                $control.Text = [string]$default
+                if (-not $toolFirstInput) { $toolFirstInput = $control }
             } else {
                 $control = New-Object System.Windows.Forms.TextBox
                 $control.Width = 240
@@ -340,15 +469,39 @@ function Show-WinFormsToolDialog {
     $toolClose.DialogResult = 'Cancel'
     $toolCopy = New-WinFormsButton -Text 'Copy result'
     $toolCopy.Enabled = $false
+    $toolSave = New-WinFormsButton -Text 'Save...'
+    $toolSave.Enabled = $false
     $form.AcceptButton = $run
     $form.CancelButton = $toolClose
-    $run.Add_Click({
-        if (Test-GuiBusy) { return }
+    $toolReadValues = {
         $values = @{}
         foreach ($field in $toolDefinition.Fields) {
             $control = $toolControls[$field.Name]
             $values[$field.Name] = if ($field.Kind -eq 'Check') { [bool]$control.Checked } else { [string]$control.Text }
         }
+        $values
+    }
+    # Live: the tool is quick and local, so it runs here on every change.
+    $toolLiveRun = {
+        $result = Invoke-GuiInline -CaptureHost -ArgumentList @($toolDefinition.Id, (& $toolReadValues)) -ScriptBlock {
+            param($Id, $Values) Invoke-GuiTool -Id $Id -Values $Values }
+        $toolOutput.Clear()
+        # Half-typed input is not a failure: its message is shown quietly.
+        foreach ($line in @($result.Lines)) { Add-WinFormsOutputLine -Box $toolOutput -Text $line.Text -Kind $(if ($line.Kind -eq 'Error') { 'Muted' } else { $line.Kind }) }
+        $toolCopy.Enabled = $toolOutput.TextLength -gt 0
+        $toolSave.Enabled = $toolCopy.Enabled
+    }
+    if ($toolDefinition.Live) {
+        $run.Visible = $false
+        foreach ($control in $toolControls.Values) {
+            if ($control -is [System.Windows.Forms.CheckBox]) { $control.Add_CheckedChanged({ & $toolLiveRun }) }
+            else { $control.Add_TextChanged({ & $toolLiveRun }) }
+        }
+    }
+    $run.Add_Click({
+        if (Test-GuiBusy) { return }
+        $values = & $toolReadValues
+        Save-GuiToolHistory -Tool $toolDefinition -Values $values
         $toolOutput.Clear()
         $run.Enabled = $false
         $toolClose.Enabled = $false
@@ -370,9 +523,11 @@ function Show-WinFormsToolDialog {
             $run.Enabled = $true
             $toolClose.Enabled = $true
             $toolCopy.Enabled = $true
+            $toolSave.Enabled = $true
         }
     })
     $toolCopy.Add_Click({ [void](Set-GuiClipboardText -What 'Result' -Text $toolOutput.Text) })
+    $toolSave.Add_Click({ [void](Save-GuiToolOutput -Tool $toolDefinition -Lines @($toolOutput.Lines)) })
     # One result, or a few: select text, then Ctrl+C or right-click.
     $outputMenu = New-Object System.Windows.Forms.ContextMenuStrip
     $outputCopy = $outputMenu.Items.Add('Copy')
@@ -387,22 +542,108 @@ function Show-WinFormsToolDialog {
     $copyHost.AutoSize = $true
     $copyHost.Dock = 'Left'
     [void]$copyHost.Controls.Add($toolCopy)
+    [void]$copyHost.Controls.Add($toolSave)
     $bar.Controls.Add($copyHost)
     $form.Controls.Add($outputPanel)
     $form.Controls.Add($inputs)
     $form.Controls.Add($description)
     $form.Controls.Add($bar)
-    $form.Add_Shown({ if ($toolFirstInput) { [void]$toolFirstInput.Focus(); $toolFirstInput.SelectAll() } else { [void]$run.Focus() } })
+    if ($toolDefinition.Live) { $form.AcceptButton = $null }
+    $form.Add_Shown({
+        if ($toolDefinition.Live) { & $toolLiveRun }
+        if ($toolDefinition.RunOnOpen) { $run.PerformClick() }
+        if ($toolFirstInput) { [void]$toolFirstInput.Focus(); $toolFirstInput.SelectAll() } else { [void]$run.Focus() }
+    })
     try { [void](Show-WinFormsDialog -Form $form) } finally { $form.Dispose() }
 }
 
-function Show-WinFormsProfilesDialog {
-    <# .SYNOPSIS
-        Lists saved IP profiles. Returns the profile to apply, or $null.
+function Show-WinFormsProfileEditor {
+    <#
+    .SYNOPSIS
+        Edits a profile's name, group and settings. Returns the Save-IPProfile parameters, or $null
+        when cancelled.
     #>
-    param ([string]$Theme)
-    $profForm = New-WinFormsDialog -Title 'IP profiles' -Width 720 -Height 420 -Resizable
-    $intro = New-WinFormsLabel -Text 'Saved static IPv4 settings. Apply one to the selected adapter, or save new ones from Configure IP.' -Muted -Width 680
+    param ([string]$Title, [Parameter(Mandatory=$true)][hashtable]$Values, $Owner)
+    $profEdForm = New-WinFormsDialog -Title $Title -Width 540 -Height 400
+    $profEdErrors = New-Object System.Windows.Forms.ErrorProvider
+    $profEdErrors.BlinkStyle = 'NeverBlink'
+    $profEdLayout = New-Object System.Windows.Forms.TableLayoutPanel
+    $profEdLayout.ColumnCount = 2
+    $profEdLayout.AutoSize = $true
+    $profEdLayout.Dock = 'Top'
+    $profEdLayout.Padding = New-Object System.Windows.Forms.Padding(16, 14, 28, 4)
+    [void]$profEdLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 190)))
+    [void]$profEdLayout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 300)))
+    $intro = New-WinFormsLabel -Text 'Saving changes only the profile. Apply it to an adapter from the IP profiles list.' -Muted -Width 480
+    $intro.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+    $profEdLayout.Controls.Add($intro)
+    $profEdLayout.SetColumnSpan($intro, 2)
+    $labels = [ordered]@{ ProfileName = 'Profile name'; ProfileGroup = 'Group (optional)'; IPAddress = 'IPv4 address'; SubnetMask = 'Subnet mask or prefix'
+        Gateway = 'Default gateway (optional)'; PrimaryDNS = 'Preferred DNS server'; SecondaryDNS = 'Alternate DNS server (optional)'
+        IPv6Address = 'IPv6 address (optional)'; IPv6PrefixLength = 'IPv6 prefix length'; IPv6Gateway = 'IPv6 gateway (optional)'
+        IPv6PrimaryDNS = 'IPv6 preferred DNS (optional)'; IPv6SecondaryDNS = 'IPv6 alternate DNS (optional)' }
+    $profEdBoxes = @{}
+    foreach ($field in $labels.Keys) {
+        if ($field -eq 'IPv6Address') {
+            $v6Intro = New-WinFormsLabel -Text 'IPv6 is optional: leave the address empty to keep the adapter''s IPv6 as it is.' -Muted -Width 480
+            $v6Intro.Margin = New-Object System.Windows.Forms.Padding(0, 10, 0, 4)
+            $profEdLayout.Controls.Add($v6Intro)
+            $profEdLayout.SetColumnSpan($v6Intro, 2)
+        }
+        $box = New-Object System.Windows.Forms.TextBox
+        $box.Width = if ($field -eq 'IPv6PrefixLength') { 60 } else { 290 }
+        $profEdBoxes[$field] = $box
+        $profEdLayout.Controls.Add((New-WinFormsLabel -Text $labels[$field]))
+        $profEdLayout.Controls.Add($box)
+    }
+    $profEdBoxes.ProfileName.Text = [string]$Values.Name
+    $profEdBoxes.ProfileGroup.Text = [string]$Values.Environment
+    foreach ($field in @($labels.Keys | Select-Object -Skip 2)) { $profEdBoxes[$field].Text = [string]$Values[$field] }
+
+    $save = New-WinFormsButton -Text 'Save'
+    $cancel = New-WinFormsButton -Text 'Cancel'
+    $cancel.DialogResult = 'Cancel'
+    $profEdForm.AcceptButton = $save
+    $profEdForm.CancelButton = $cancel
+    $script:WinFormsProfileEditorResult = $null
+    $save.Add_Click({
+        foreach ($profEdBox in $profEdBoxes.Values) { $profEdErrors.SetError($profEdBox, '') }
+        $profEdCheck = Test-GuiProfileInput -Name $profEdBoxes.ProfileName.Text -Environment $profEdBoxes.ProfileGroup.Text `
+            -IPAddress $profEdBoxes.IPAddress.Text -SubnetMask $profEdBoxes.SubnetMask.Text -Gateway $profEdBoxes.Gateway.Text `
+            -PrimaryDNS $profEdBoxes.PrimaryDNS.Text -SecondaryDNS $profEdBoxes.SecondaryDNS.Text `
+            -IPv6Address $profEdBoxes.IPv6Address.Text -IPv6PrefixLength $profEdBoxes.IPv6PrefixLength.Text -IPv6Gateway $profEdBoxes.IPv6Gateway.Text `
+            -IPv6PrimaryDNS $profEdBoxes.IPv6PrimaryDNS.Text -IPv6SecondaryDNS $profEdBoxes.IPv6SecondaryDNS.Text
+        if (-not $profEdCheck.IsValid) {
+            $profEdFirst = $null
+            foreach ($profEdField in $profEdCheck.Errors.Keys) {
+                $profEdErrors.SetError($profEdBoxes[$profEdField], $profEdCheck.Errors[$profEdField])
+                if (-not $profEdFirst) { $profEdFirst = $profEdBoxes[$profEdField] }
+            }
+            [void]$profEdFirst.Focus(); $profEdFirst.SelectAll()
+            [void](Show-GuiMessage -Icon Warning -Title 'Check the profile' -Message (@($profEdCheck.Errors.Values) -join "`n"))
+            return
+        }
+        $script:WinFormsProfileEditorResult = $profEdCheck.Request
+        $profEdForm.DialogResult = 'OK'
+    })
+    $profEdForm.Controls.Add($profEdLayout)
+    $profEdForm.Controls.Add((New-WinFormsButtonBar -Buttons @($cancel, $save)))
+    $profEdForm.Add_Shown({ [void]$profEdBoxes.ProfileName.Focus(); $profEdBoxes.ProfileName.SelectAll() })
+    Set-WinFormsDialogFit -Form $profEdForm
+    try { $answer = Show-WinFormsDialog -Form $profEdForm -Owner $Owner } finally { $profEdErrors.Dispose(); $profEdForm.Dispose() }
+    if ($answer -ne 'OK') { return $null }
+    return $script:WinFormsProfileEditorResult
+}
+
+function Show-WinFormsProfilesDialog {
+    <#
+    .SYNOPSIS
+        Lists saved IP profiles to apply, make, edit or delete. Returns the profile and the name of
+        the adapter to apply it to, or $null.
+    #>
+    param ([object[]]$Rows = @(), $Selected, [string]$Theme)
+    $profForm = New-WinFormsDialog -Title 'IP profiles' -Width 760 -Height 460 -Resizable
+    $intro = New-WinFormsLabel -Text 'Saved static IPv4 settings. Choose a profile and an adapter, then Apply: the settings are shown before anything changes.' -Muted -Width 720
     $intro.Dock = 'Top'
     $intro.Padding = New-Object System.Windows.Forms.Padding(12, 10, 12, 8)
     $profList = New-Object System.Windows.Forms.ListView
@@ -412,51 +653,106 @@ function Show-WinFormsProfilesDialog {
     $profList.HideSelection = $false
     $profList.GridLines = ($Theme -eq 'Classic')
     $profList.Dock = 'Fill'
-    foreach ($column in @(@('Group', 100), @('Name', 170), @('Address', 150), @('Gateway', 110), @('DNS', 150))) { [void]$profList.Columns.Add($column[0], $column[1]) }
+    foreach ($column in @(@('Group', 100), @('Name', 170), @('Address', 160), @('Gateway', 110), @('DNS', 160))) { [void]$profList.Columns.Add($column[0], $column[1]) }
     $listHost = New-Object System.Windows.Forms.Panel
     $listHost.Dock = 'Fill'
     $listHost.Padding = New-Object System.Windows.Forms.Padding(12, 0, 12, 0)
     $listHost.Controls.Add($profList)
-    $profReload = {
-        $profList.Items.Clear()
-        foreach ($ipProfile in @(Get-IPProfiles)) {
-            $row = ConvertTo-GuiProfileRow -IPProfile $ipProfile
-            $item = New-Object System.Windows.Forms.ListViewItem($row.Environment)
-            foreach ($value in @($row.Name, $row.AddressText, $row.Gateway, $row.DnsText)) { [void]$item.SubItems.Add([string]$value) }
-            $item.Tag = $row
-            [void]$profList.Items.Add($item)
+
+    $adapterPanel = New-Object System.Windows.Forms.TableLayoutPanel
+    $adapterPanel.ColumnCount = 2
+    $adapterPanel.Dock = 'Bottom'
+    $adapterPanel.AutoSize = $true
+    $adapterPanel.Padding = New-Object System.Windows.Forms.Padding(12, 10, 12, 0)
+    [void]$adapterPanel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$adapterPanel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    $adapterLabel = New-WinFormsLabel -Text 'Apply to'
+    $adapterLabel.Anchor = 'Left'
+    $adapterLabel.Margin = New-Object System.Windows.Forms.Padding(0, 3, 12, 3)
+    $profAdapterBox = New-Object System.Windows.Forms.ComboBox
+    $profAdapterBox.DropDownStyle = 'DropDownList'
+    $profAdapterBox.Dock = 'Fill'
+    $adapterPanel.Controls.Add($adapterLabel)
+    $adapterPanel.Controls.Add($profAdapterBox)
+    $profRows = @($Rows | Where-Object { $_ })
+    $profSelectedRow = $Selected
+    foreach ($adapterRow in $profRows) { [void]$profAdapterBox.Items.Add((Get-GuiAdapterChoiceLabel -Row $adapterRow)) }
+    if ($profRows.Count) {
+        $profAdapterBox.SelectedIndex = 0
+        for ($index = 0; $index -lt $profRows.Count; $index++) {
+            if ($Selected -and $profRows[$index].Name -eq $Selected.Name) { $profAdapterBox.SelectedIndex = $index; break }
         }
+    } else {
+        $profAdapterBox.Enabled = $false
     }
-    & $profReload
-    $profApply = New-WinFormsButton -Text 'Apply to adapter...'
-    $profApply.Enabled = $false
+
+    $profApply = New-WinFormsButton -Text 'Apply...'
+    $profNew = New-WinFormsButton -Text 'New...'
+    $profEdit = New-WinFormsButton -Text 'Edit...'
     $profDelete = New-WinFormsButton -Text 'Delete'
-    $profDelete.Enabled = $false
     $folder = New-WinFormsButton -Text 'Open folder'
     $close = New-WinFormsButton -Text 'Close'
     $close.DialogResult = 'Cancel'
     $profForm.CancelButton = $close
-    $profList.Add_SelectedIndexChanged({
-        $has = $profList.SelectedItems.Count -gt 0
-        $profApply.Enabled = $has -and $null -ne $Row
-        $profDelete.Enabled = $has
-    })
+    $profUpdateButtons = {
+        $profHas = $profList.SelectedItems.Count -gt 0
+        $profApply.Enabled = $profHas -and $profAdapterBox.SelectedIndex -ge 0
+        $profEdit.Enabled = $profHas
+        $profDelete.Enabled = $profHas
+    }
+    $profReload = {
+        param([string]$SelectPath)
+        $profList.BeginUpdate()
+        $profList.Items.Clear()
+        foreach ($profEntry in @(Get-IPProfiles)) {
+            $profRowItem = ConvertTo-GuiProfileRow -IPProfile $profEntry
+            $profItem = New-Object System.Windows.Forms.ListViewItem($profRowItem.Environment)
+            foreach ($profValue in @($profRowItem.Name, $profRowItem.AddressText, $profRowItem.Gateway, $profRowItem.DnsText)) { [void]$profItem.SubItems.Add([string]$profValue) }
+            $profItem.Tag = $profRowItem
+            [void]$profList.Items.Add($profItem)
+            if ($SelectPath -and $profRowItem.Path -eq $SelectPath) { $profItem.Selected = $true; $profItem.Focused = $true; $profItem.EnsureVisible() }
+        }
+        $profList.EndUpdate()
+        & $profUpdateButtons
+    }
+    & $profReload
+    $profList.Add_SelectedIndexChanged($profUpdateButtons)
+    $profAdapterBox.Add_SelectedIndexChanged($profUpdateButtons)
     $script:WinFormsProfileChoice = $null
-    $choose = { if ($profList.SelectedItems.Count -and $Row) { $script:WinFormsProfileChoice = $profList.SelectedItems[0].Tag.Profile; $profForm.DialogResult = 'OK' } }
-    $profApply.Add_Click($choose)
-    $profList.Add_DoubleClick($choose)
-    $profDelete.Add_Click({
-        if (-not $profList.SelectedItems.Count) { return }
-        $row = $profList.SelectedItems[0].Tag
-        $answer = Show-GuiMessage -Title 'Delete profile' -Icon Warning -Buttons YesNo -DefaultButton Second -Message "Delete the profile '$($row.Name)' ($($row.Environment))?"
-        if ($answer -ne 'Yes') { return }
-        try { [void](Remove-IPProfile -Path $row.Path 6>$null) } catch { [void](Show-GuiMessage -Icon Error -Title 'Profile' -Message $_.Exception.Message) }
-        & $profReload
+    $profChoose = {
+        if (-not $profList.SelectedItems.Count -or $profAdapterBox.SelectedIndex -lt 0) { return }
+        $script:WinFormsProfileChoice = [pscustomobject]@{ Profile = $profList.SelectedItems[0].Tag.Profile; AdapterName = $profRows[$profAdapterBox.SelectedIndex].Name }
+        $profForm.DialogResult = 'OK'
+    }
+    $profApply.Add_Click($profChoose)
+    $profList.Add_ItemActivate($profChoose)
+    $profNew.Add_Click({
+        $profSaved = Invoke-GuiEditProfile -Row $profSelectedRow -Owner $profForm
+        if ($profSaved) { & $profReload $profSaved }
     })
-    $folder.Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
-    $bar = New-WinFormsButtonBar -Buttons @($close, $profApply, $profDelete, $folder)
+    $profEdit.Add_Click({
+        if (-not $profList.SelectedItems.Count) { return }
+        $profSaved = Invoke-GuiEditProfile -IPProfile $profList.SelectedItems[0].Tag.Profile -Owner $profForm
+        if ($profSaved) { & $profReload $profSaved }
+    })
+    $profRemove = {
+        if (-not $profList.SelectedItems.Count) { return }
+        $profTarget = $profList.SelectedItems[0].Tag
+        $answer = Show-GuiMessage -Title 'Delete profile' -Icon Warning -Buttons YesNo -DefaultButton Second -YesText 'Delete' -NoText 'Cancel' `
+            -Message "Delete the profile '$($profTarget.Name)' ($($profTarget.Environment))?"
+        if ($answer -ne 'Yes') { return }
+        try { [void](Remove-IPProfile -Path $profTarget.Path 6>$null) } catch { [void](Show-GuiMessage -Icon Error -Title 'Profile' -Message $_.Exception.Message) }
+        & $profReload
+    }
+    $profDelete.Add_Click($profRemove)
+    $profList.Add_KeyDown({ if ($args[1].KeyCode -eq 'Delete') { $args[1].Handled = $true; & $profRemove } })
+    $folder.Add_Click({
+        if (-not (Test-Path -LiteralPath $script:ProfilesPath)) { New-Item -Path $script:ProfilesPath -ItemType Directory -Force | Out-Null }
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
+    $bar = New-WinFormsButtonBar -Buttons @($close, $profApply, $folder, $profDelete, $profEdit, $profNew)
     $profForm.Controls.Add($listHost)
     $profForm.Controls.Add($intro)
+    $profForm.Controls.Add($adapterPanel)
     $profForm.Controls.Add($bar)
     if ($Theme -ne 'Classic') { $profForm.Add_Shown({ Set-ExplorerControlTheme -Control $profList }) }
     try { [void](Show-WinFormsDialog -Form $profForm) } finally { $profForm.Dispose() }
@@ -976,12 +1272,13 @@ function Show-WinFormsGUI {
     #>
     param ([string]$Theme = 'Modern')
     $mainTheme = $Theme
+    Write-StartupStep -Text 'Building the window'
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $classicLook = $mainTheme -eq 'Classic'
     $script:WinFormsFont = if ($classicLook) { New-Object System.Drawing.Font('Tahoma', 8.25) } else { New-Object System.Drawing.Font('Segoe UI', 9) }
     $script:GuiExitResult = 'Closed'
     $mainPreferences = Get-NetworkPreferences
-    $mainState = @{ Rows = $null; Selected = $null; Generation = 0; DetailGeneration = 0; DetailKey = ''; StatusSummary = 'Ready'; Rendering = $false; Details = $null }
+    $mainState = @{ Rows = $null; Selected = $null; Generation = 0; DetailGeneration = 0; DetailKey = ''; DetailCache = @{}; StatusSummary = 'Ready'; Rendering = $false; Details = $null; LoadError = '' }
     $script:GuiHideAddresses = [bool]$mainPreferences.HideAddresses
 
     $mainForm = New-Object System.Windows.Forms.Form
@@ -1063,6 +1360,27 @@ function Show-WinFormsGUI {
     [void]$mainDetails.Columns.Add('Value', 420)
     # Value fills the rest, with room for a vertical scroll bar, so no horizontal one appears.
     $mainDetails.Add_Resize({ $mainDetails.Columns[1].Width = [Math]::Max(160, $mainDetails.ClientSize.Width - $mainDetails.Columns[0].Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth - 4) })
+    # A note over an empty list (why it is empty), wrapped instead of cut off by a column.
+    $mainNoteBounds = {
+        param($List, $Label)
+        $top = [int]($List.Font.Height * 1.8) + 8
+        $Label.SetBounds(12, $top, [Math]::Max(60, $List.ClientSize.Width - 24), [Math]::Max(40, $List.ClientSize.Height - $top - 8))
+    }
+    $listNote = New-Object System.Windows.Forms.Label
+    $listNote.AutoSize = $false
+    $listNote.TextAlign = 'TopCenter'
+    $listNote.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $listNote.BackColor = [System.Drawing.SystemColors]::Window
+    $listNote.Visible = $false
+    $adapterList.Controls.Add($listNote)
+    $adapterList.Add_Resize({ & $mainNoteBounds $adapterList $listNote })
+    $detailsNote = New-Object System.Windows.Forms.Label
+    $detailsNote.AutoSize = $false
+    $detailsNote.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $detailsNote.BackColor = [System.Drawing.SystemColors]::Window
+    $detailsNote.Visible = $false
+    $mainDetails.Controls.Add($detailsNote)
+    $mainDetails.Add_Resize({ & $mainNoteBounds $mainDetails $detailsNote })
     $detailsMenu = New-Object System.Windows.Forms.ContextMenuStrip
     $copyValue = $detailsMenu.Items.Add('Copy value')
     $copyAll = $detailsMenu.Items.Add('Copy all details')
@@ -1153,8 +1471,9 @@ function Show-WinFormsGUI {
         $usable = $row -and $row.State -ne 'Disabled'
         $flags = @{
             Configure = -not $busy -and $usable
+            IPv6 = -not $busy -and $usable
             Dhcp = -not $busy -and $usable -and $row.Mode -ne 'DHCP'
-            Renew = -not $busy -and $usable -and $row.Mode -eq 'DHCP' -and $row.State -eq 'Up'
+            Renew = -not $busy -and $usable -and ($row.Mode -eq 'DHCP' -or $row.IPv6FromDhcp) -and $row.State -eq 'Up'
             Test = -not $busy -and $row -and $row.State -eq 'Up'
             Refresh = -not $busy
             Rename = -not $busy -and [bool]$row
@@ -1172,7 +1491,7 @@ function Show-WinFormsGUI {
     }
 
     $mainShowRows = {
-        $rows = @($mainState.Rows)
+        $rows = @($mainState.Rows | Where-Object { $_ })
         $visible = @(if ($connectedOnly.Checked) { $rows | Where-Object { $_.State -eq 'Up' -or ($mainState.Selected -and $_.Name -eq $mainState.Selected.Name) } } else { $rows })
         $mainState.Rendering = $true
         $adapterList.BeginUpdate()
@@ -1185,32 +1504,39 @@ function Show-WinFormsGUI {
                 [void]$item.SubItems.Add($row.ModeText)
                 $item.Tag = $row
                 $item.ToolTipText = "$($row.Description)`n$($row.Kind)"
-                $kind = if ($row.State -eq 'Up' -and $row.IsApipa) { 'Warning' } elseif ($row.State -eq 'Up') { 'Success' } elseif ($row.State -eq 'Disabled') { 'Muted' } else { 'Normal' }
+                $kind = if ($row.HasConflict) { 'Error' } elseif ($row.State -eq 'Up' -and $row.IsApipa) { 'Warning' } elseif ($row.State -eq 'Up') { 'Success' } elseif ($row.State -eq 'Disabled') { 'Muted' } else { 'Normal' }
                 $item.UseItemStyleForSubItems = $classicLook
                 $item.ForeColor = Get-WinFormsKindColor -Kind $kind
                 if ($classicLook -and $row.State -ne 'Up') { $item.BackColor = [System.Drawing.SystemColors]::Control }
                 [void]$adapterList.Items.Add($item)
                 if ($mainState.Selected -and $row.Name -eq $mainState.Selected.Name) { $item.Selected = $true; $item.Focused = $true }
             }
+            # Nothing to show: a note says why.
+            $empty = Get-GuiEmptyListText -Rows $mainState.Rows -VisibleCount $visible.Count -LoadError $mainState.LoadError
+            if ($empty) { $listNote.Text = $empty.List; & $mainNoteBounds $adapterList $listNote }
+            $listNote.Visible = [bool]$empty
         } finally {
             $adapterList.EndUpdate()
             $mainState.Rendering = $false
         }
         $adapterList.ShowItemToolTips = $true
-        $mainState.StatusSummary = Get-GuiAdapterSummary -Rows $rows
+        $mainState.StatusSummary = if ($null -eq $mainState.Rows -and $mainState.LoadError) { 'Adapters not read' } else { Get-GuiAdapterSummary -Rows $rows }
         $mainForm.Text = "Network Configuration - $($mainState.StatusSummary)"
         if (-not $mainStatusTimer.Enabled -and -not (Test-GuiBusy)) { $statusLabel.Text = $mainState.StatusSummary }
     }
     $mainRenderDetails = {
         param($Data, [string]$Message)
+        $previous = $mainState.Details
+        $sameAdapter = $Data -and $previous -and $previous.Row.Name -eq $Data.Row.Name
+        $topIndex = if ($sameAdapter -and $mainDetails.TopItem) { $mainDetails.TopItem.Index } else { 0 }
         $mainState.Details = $Data
         $mainDetails.BeginUpdate()
         try {
             $mainDetails.Items.Clear()
+            $detailsNote.Visible = -not $Data
             if (-not $Data) {
-                $item = New-Object System.Windows.Forms.ListViewItem($(if ($Message) { $Message } else { 'Select an adapter to see its settings.' }))
-                $item.ForeColor = [System.Drawing.SystemColors]::GrayText
-                [void]$mainDetails.Items.Add($item)
+                $detailsNote.Text = if ($Message) { $Message } else { 'Select an adapter to see its settings.' }
+                & $mainNoteBounds $mainDetails $detailsNote
                 return
             }
             $bold = New-Object System.Drawing.Font($script:WinFormsFont, [System.Drawing.FontStyle]::Bold)
@@ -1234,24 +1560,49 @@ function Show-WinFormsGUI {
                     [void]$mainDetails.Items.Add($item)
                 }
             }
+            if ($Data.Pending) {
+                [void]$mainDetails.Items.Add((New-Object System.Windows.Forms.ListViewItem('')))
+                $note = New-Object System.Windows.Forms.ListViewItem('Reading the lease, network and traffic details')
+                $note.ForeColor = [System.Drawing.SystemColors]::GrayText
+                [void]$mainDetails.Items.Add($note)
+            }
+            # The same adapter again (newer values): keep the scroll position.
+            if ($sameAdapter -and $topIndex -gt 0 -and $topIndex -lt $mainDetails.Items.Count) { $mainDetails.TopItem = $mainDetails.Items[$topIndex] }
         } finally { $mainDetails.EndUpdate() }
     }
+    # What the list already knows shows at once (or the last full details of this adapter); the
+    # rest is read in the background. A newer selection skips reads that are still waiting.
     $mainLoadDetails = {
         param([switch]$Force)
         $row = $mainState.Selected
-        if (-not $row) { & $mainRenderDetails $null; return }
-        $key = ($row | ConvertTo-Json -Compress -Depth 3)
+        if (-not $row) {
+            $empty = Get-GuiEmptyListText -Rows $mainState.Rows -LoadError $mainState.LoadError
+            & $mainRenderDetails $null $(if ($empty) { $empty.Details } else { '' })
+            $mainState.DetailKey = ''
+            return
+        }
+        $key = Get-GuiDetailKey -Row $row
         if (-not $Force -and $key -eq $mainState.DetailKey) { return }
         $mainState.DetailKey = $key
         $mainState.DetailGeneration++
         $generation = $mainState.DetailGeneration
+        $cached = $mainState.DetailCache[$row.Name]
+        $shown = $mainState.Details
+        if ($cached -and $cached.Key -eq $key) { & $mainRenderDetails $cached.Details }
+        elseif (-not ($shown -and -not $shown.Pending -and $shown.Row.Name -eq $row.Name -and (Get-GuiDetailKey -Row $shown.Row) -eq $key)) {
+            & $mainRenderDetails (ConvertTo-GuiAdapterDetails -Row $row -Pending)
+        }
+        $stale = { $generation -ne $mainState.DetailGeneration }.GetNewClosure()
         try {
-            $data = Invoke-GuiRunner -Background -ArgumentList @($row.Name) -ScriptBlock { param($Name) Get-GuiAdapterDetails -InterfaceName $Name } | Select-Object -Last 1
+            $data = Invoke-GuiRunner -Background -Skip $stale -ArgumentList @($row.Name, $row) -ScriptBlock {
+                param($Name, $Row) Get-GuiAdapterDetails -InterfaceName $Name -Row $Row } | Select-Object -Last 1
         } catch {
-            if ($generation -eq $mainState.DetailGeneration) { & $mainRenderDetails $null "The details could not be read: $($_.Exception.Message)"; $mainState.DetailKey = '' }
+            if ($generation -eq $mainState.DetailGeneration -and -not $mainForm.IsDisposed) { & $mainRenderDetails $null "The details could not be read: $($_.Exception.Message)"; $mainState.DetailKey = '' }
             return
         }
-        if ($generation -eq $mainState.DetailGeneration) { & $mainRenderDetails $data }
+        if ($generation -ne $mainState.DetailGeneration -or -not $data -or $mainForm.IsDisposed) { return }
+        $mainState.DetailCache[$row.Name] = @{ Key = $key; Details = $data }
+        & $mainRenderDetails $data
     }
     $mainRefresh = {
         param([switch]$Quiet, [switch]$ForceDetails)
@@ -1261,13 +1612,21 @@ function Show-WinFormsGUI {
         $generation = $mainState.Generation
         try {
             $mainState.Refreshing = $true
-            $rows = @(Invoke-GuiRunner -Background:$Quiet -ScriptBlock { Get-GuiAdapterSnapshot })
+            $rows = @(Invoke-GuiRunner -Background:$Quiet -TimeoutSeconds 30 -ScriptBlock { Get-GuiAdapterSnapshot })
         } catch {
-            if (-not $Quiet) { Set-GuiStatus -Message "The adapters could not be read: $($_.Exception.Message)" -DurationMs 8000 }
-            Write-LogMessage -Message "Adapter refresh failed: $($_.Exception.Message)" -Level "WARN"
+            $reason = $_.Exception.Message
+            if (-not $Quiet) { Set-GuiStatus -Message "The adapters could not be read: $reason" -DurationMs 8000 }
+            Write-LogMessage -Message "Adapter refresh failed: $reason" -Level "WARN"
+            # Report a new failure once, not at every automatic refresh.
+            if ($mainState.LoadError -ne $reason) { Add-GuiActivity -Text "[ERROR] The network adapters could not be read: $reason" -Kind 'Error' }
+            $mainState.LoadError = $reason
+            # Never read: the list and details say why, instead of staying empty.
+            if ($null -eq $mainState.Rows -and -not $mainForm.IsDisposed) { & $mainShowRows; & $mainUpdateCommands; & $mainLoadDetails -Force }
             return
         } finally { $mainState.Refreshing = $false }
         if ($generation -ne $mainState.Generation -or $mainForm.IsDisposed) { return }
+        if ($mainState.LoadError) { Add-GuiActivity -Text 'The network adapters were read again.' -Kind 'Success' }
+        $mainState.LoadError = ''
         if ($null -ne $mainState.Rows) {
             foreach ($change in @(Compare-GuiAdapterRows -Previous $mainState.Rows -Current $rows)) {
                 Add-GuiActivity -Text $change.Text -Kind $change.Kind
@@ -1298,16 +1657,25 @@ function Show-WinFormsGUI {
             Add-GuiActivity -Text "[ERROR] $($_.Exception.Message)" -Kind 'Error'
             [void](Show-GuiMessage -Icon Error -Title 'Something went wrong' -Message $_.Exception.Message)
         }
+        # The adapter disappeared before the action: show the list as it is now.
+        if ($script:GuiAdapterGone -and -not $mainForm.IsDisposed) { $script:GuiAdapterGone = $false; & $mainRefresh -ForceDetails }
         if (-not $mainForm.IsDisposed) { & $mainUpdateCommands }
     }
-    $doConfigure = { & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiConfigureAdapter -Row $mainState.Selected); & $mainAfterChange } } }
-    $doDhcp = { & $mainRunAction { if ($mainState.Selected -and (Invoke-GuiEnableDhcp -Row $mainState.Selected)) { & $mainAfterChange } } }
-    $doRenew = { & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiRenewLease -Row $mainState.Selected); & $mainAfterChange } } }
-    $doTest = { & $mainRunAction { if ($mainState.Selected -and $mainState.Selected.State -eq 'Up') { [void](Invoke-GuiConnectivityTest -Row $mainState.Selected) } } }
+    # An action on the selected adapter runs only while that adapter is still there.
+    $mainAdapterAction = {
+        param([scriptblock]$AdapterAction)
+        # A name of its own: inside mainRunAction, $Action is the block below.
+        $adapterWork = $AdapterAction
+        & $mainRunAction { if (Test-GuiAdapterPresent -Row $mainState.Selected) { & $adapterWork } }
+    }
+    $doConfigure = { & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiConfigureAdapter -Row $mainState.Selected); & $mainAfterChange } } }
+    $doDhcp = { & $mainAdapterAction { if ($mainState.Selected -and (Invoke-GuiEnableDhcp -Row $mainState.Selected)) { & $mainAfterChange } } }
+    $doIPv6 = { & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiIPv6Settings -Row $mainState.Selected); & $mainAfterChange } } }
+    $doRenew = { & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiRenewLease -Row $mainState.Selected); & $mainAfterChange } } }
+    $doTest = { & $mainAdapterAction { if ($mainState.Selected -and $mainState.Selected.State -eq 'Up') { [void](Invoke-GuiConnectivityTest -Row $mainState.Selected) } } }
     $doRefresh = { & $mainRunAction { & $mainRefresh -ForceDetails; Set-GuiStatus -Message 'Refreshed.' -DurationMs 2000 } }
     $doProfiles = { & $mainRunAction {
-        $ipProfile = Show-WinFormsProfilesDialog -Theme $mainTheme
-        if ($ipProfile -and $mainState.Selected) { [void](Invoke-GuiConfigureAdapter -Row $mainState.Selected -Prefill $ipProfile); & $mainAfterChange }
+        if ($null -ne (Invoke-GuiProfiles -Rows $mainState.Rows -Selected $mainState.Selected -Theme $mainTheme)) { & $mainAfterChange }
     } }
     $doPreferences = { & $mainRunAction {
         if (Show-WinFormsPreferencesDialog) {
@@ -1319,7 +1687,7 @@ function Show-WinFormsGUI {
         if ([bool]$mainSaved.HideAddresses -ne [bool]$script:GuiHideAddresses) { & $doToggleHide }
     } }
     $doSwitchCli = { if (-not (Test-GuiBusy)) { $script:GuiExitResult = 'SwitchToCli'; $mainForm.Close() } }
-    $doRename = { & $mainRunAction { if ($mainState.Selected -and (Invoke-GuiRenameAdapter -Row $mainState.Selected)) { $mainState.Selected = $null; & $mainAfterChange } } }
+    $doRename = { & $mainAdapterAction { if ($mainState.Selected -and (Invoke-GuiRenameAdapter -Row $mainState.Selected)) { $mainState.Selected = $null; & $mainAfterChange } } }
     # Hide addresses: for screen sharing and screenshots. Copy still gives the full values.
     $doToggleHide = {
         Set-GuiHideAddresses -Hidden (-not $script:GuiHideAddresses)
@@ -1337,6 +1705,7 @@ function Show-WinFormsGUI {
     $connectedOnly.Add_Click({ & $mainShowRows })
 
     [void](& $addMenu $fileMenu 'IP &profiles...' $doProfiles)
+    [void](& $addMenu $fileMenu 'Export &adapters...' { & $mainRunAction { Invoke-GuiExportAdapters } })
     [void](& $addMenu $fileMenu '&Preferences...' $doPreferences $null 'Ctrl+,')
     $shortcutItem = & $addMenu $fileMenu 'Add desktop &shortcut' { Set-GuiStatus -Message (Invoke-DesktopShortcutAction) -DurationMs 5000 }
     $fileMenu.Add_DropDownOpening({ $shortcutItem.Text = (Get-DesktopShortcutAction -State (Get-DesktopShortcutStatus)).Label })
@@ -1344,6 +1713,7 @@ function Show-WinFormsGUI {
     [void](& $addMenu $fileMenu 'Switch to the &console menu' $doSwitchCli ([System.Windows.Forms.Keys]'Control, L'))
     [void](& $addMenu $fileMenu 'E&xit' { $mainForm.Close() })
     $menuItems.Configure = & $addMenu $adapterMenu '&Configure IP...' $doConfigure ([System.Windows.Forms.Keys]'Control, E')
+    $menuItems.IPv6 = & $addMenu $adapterMenu 'IPv&6 settings...' $doIPv6
     $menuItems.Dhcp = & $addMenu $adapterMenu 'Use &DHCP' $doDhcp
     $menuItems.Renew = & $addMenu $adapterMenu '&Renew lease' $doRenew
     $menuItems.Test = & $addMenu $adapterMenu '&Test connection' $doTest ([System.Windows.Forms.Keys]'Control, T')
@@ -1356,12 +1726,13 @@ function Show-WinFormsGUI {
     $hideItem.Checked = $script:GuiHideAddresses
     $connectedItem = & $addMenu $viewMenu '&Connected adapters only' { $connectedOnly.Checked = -not $connectedOnly.Checked; & $mainShowRows }
     $viewMenu.Add_DropDownOpening({ $connectedItem.Checked = $connectedOnly.Checked })
-    [void](& $addMenu $toolsMenu '&Traffic monitor...' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
+    [void](& $addMenu $toolsMenu '&Traffic monitor' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
     [void]$toolsMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     foreach ($tool in @(Get-GuiToolDefinitions)) {
-        $item = & $addMenu $toolsMenu ($tool.Title + '...') $null
+        $item = & $addMenu $toolsMenu (Get-GuiToolMenuText -Tool $tool) $null
         $item.Tag = $tool
-        $item.Add_Click({ param($itemSender) $chosen = $itemSender.Tag; & $mainRunAction { Show-WinFormsToolDialog -Tool $chosen -Row $mainState.Selected } })
+        $item.Add_Click({ param($itemSender) $chosen = $itemSender.Tag; & $mainRunAction {
+            if ($chosen.Direct) { Invoke-GuiDirectTool -Tool $chosen -Row $mainState.Selected } else { Show-WinFormsToolDialog -Tool $chosen -Row $mainState.Selected } } })
     }
     [void](& $addMenu $helpMenu '&Documentation' { Show-GuiDocumentation })
     [void](& $addMenu $helpMenu '&Keyboard shortcuts' { Show-WinFormsShortcuts } ([System.Windows.Forms.Keys]'F1'))
@@ -1388,6 +1759,7 @@ function Show-WinFormsGUI {
             return
         }
         $row = $adapterList.SelectedItems[0].Tag
+        if (-not $row) { return }
         if ($mainState.Selected -and $row.Name -eq $mainState.Selected.Name) { return }
         $mainState.Selected = $row
         try { Save-SelectedInterface -InterfaceName $row.Name } catch { Write-LogMessage -Message "Could not remember the adapter: $($_.Exception.Message)" -Level "DEBUG" }
@@ -1435,14 +1807,16 @@ function Show-WinFormsGUI {
     $newContextItem = { param($Text, $Action, $Keys) $entry = New-Object System.Windows.Forms.ToolStripMenuItem($Text); if ($Action) { $entry.Add_Click($Action) }; if ($Keys) { $entry.ShortcutKeyDisplayString = $Keys }; [void]$adapterContext.Items.Add($entry); return $entry }
     $contextItems = @{}
     $contextItems.Configure = & $newContextItem 'Configure IP...' $doConfigure 'Ctrl+E'
+    $contextItems.IPv6 = & $newContextItem 'IPv6 settings...' $doIPv6
     $contextItems.Dhcp = & $newContextItem 'Use DHCP' $doDhcp
     $contextItems.Renew = & $newContextItem 'Renew lease' $doRenew
     $contextItems.Test = & $newContextItem 'Test connection' $doTest 'Ctrl+T'
-    $contextItems.Traffic = & $newContextItem 'Traffic monitor...' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } }
+    $contextItems.Traffic = & $newContextItem 'Traffic monitor' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } }
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $contextItems.Rename = & $newContextItem 'Rename...' $doRename 'F2'
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $contextItems.CopyIp = & $newContextItem 'Copy IPv4 address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } }
+    $contextItems.CopyIPv6 = & $newContextItem 'Copy IPv6 address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv6 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv6)) } }
     $contextItems.CopyMac = & $newContextItem 'Copy MAC address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'MAC address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What MAC)) } }
     $contextItems.CopyName = & $newContextItem 'Copy name' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'Name' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What Name)) } }
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
@@ -1450,6 +1824,8 @@ function Show-WinFormsGUI {
     $adapterContext.Add_Opening({
         $row = $mainState.Selected
         $contextItems.Configure.Enabled = $configureButton.Enabled
+        $contextItems.IPv6.Enabled = $configureButton.Enabled
+        $contextItems.CopyIPv6.Enabled = $row -and @($row.IPv6Addresses).Count -gt 0
         $contextItems.Dhcp.Enabled = $dhcpButton.Enabled
         $contextItems.Renew.Enabled = $renewButton.Enabled
         $contextItems.Test.Enabled = $testButton.Enabled
@@ -1510,10 +1886,10 @@ function Show-WinFormsGUI {
         & $mainUpdateLayout
         if (-not $classicLook) { Set-ExplorerControlTheme -Control $adapterList; Set-ExplorerControlTheme -Control $mainDetails }
         $adapterList.Columns[2].Width = [Math]::Max(120, $mainInner.Panel1.ClientSize.Width - 330)
-        & $mainRenderDetails $null
+        & $mainRenderDetails $null 'Reading the network adapters'
         Complete-StartupSplash
         if (-not (Set-GuiForeground -Handle $mainForm.Handle)) { $mainForm.Activate() }
-        Set-GuiStatus -Message 'Reading adapters...' -DurationMs 0
+        Set-GuiStatus -Message 'Reading the network adapters' -DurationMs 0
         & $mainRefresh -ForceDetails
         Set-GuiStatus -Message $mainState.StatusSummary -DurationMs 1
         if ($mainPreferences.AutoRefresh) { $mainWatchTimer.Start() }
@@ -1521,6 +1897,7 @@ function Show-WinFormsGUI {
     })
 
     Write-LogMessage -Message "Entering window mode ($mainTheme)" -Level "INFO"
+    Write-StartupStep -Text 'Drawing the window'
     try { [void]$mainForm.ShowDialog() }
     finally {
         $mainWatchTimer.Dispose()

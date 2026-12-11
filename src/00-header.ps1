@@ -1,4 +1,4 @@
-# Version: 3.1
+# Version: 3.2
 #Requires -Version 5.1
 # Network Configuration Script
 #
@@ -73,6 +73,7 @@ $script:ConsentPath = Join-Path $script:AppDataDir $script:ConsentFile
 $script:ProfilesPath = Join-Path $script:AppDataDir $script:ProfilesDirName
 $script:BackupsPath = Join-Path $script:AppDataDir $script:BackupsDirName
 $script:PreferencesPath = Join-Path $script:AppDataDir 'preferences.json'
+$script:ToolHistoryPath = Join-Path $script:AppDataDir 'tool_history.json'
 $script:ApplicationPath = $MyInvocation.MyCommand.Path
 $script:DocumentationUrl = 'https://dantdmnl.github.io/Network_Configuration_Script/'
 foreach ($directory in @($script:ProfilesPath, $script:BackupsPath)) {

@@ -35,6 +35,7 @@ function Start-LiveInterfaceMonitor {
         DHCP = $null
         Gateway = $null
         DNS = $null
+        IPv6 = $null
         Speed = $null
         WiFiSignal = $null
         WiFiSSID = $null
@@ -47,7 +48,7 @@ function Start-LiveInterfaceMonitor {
     $lastEventTime = Get-Date
     $lastHeartbeat = Get-Date
     
-    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Monitoring started..." -ForegroundColor Green
+    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Monitoring started" -ForegroundColor Green
     Write-Host ""
     Write-LogMessage -Message "Started live monitoring for interface '$InterfaceName'" -Level "INFO"
     
@@ -60,6 +61,11 @@ function Start-LiveInterfaceMonitor {
                 $ipIf = Get-NetIPInterface -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction SilentlyContinue
                 $gw = (Get-NetRoute -InterfaceAlias $InterfaceName -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
                 $dns = (Get-DnsClientServerAddress -InterfaceAlias $InterfaceName -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses -join ", "
+                # Stable IPv6 addresses only: link-local ones never change and temporary ones rotate by design.
+                $ip6 = @(Get-NetIPAddress -InterfaceAlias $InterfaceName -AddressFamily IPv6 -ErrorAction SilentlyContinue | Where-Object {
+                        [string]$_.IPAddress -notmatch '^fe[89ab][0-9a-f]:' -and [string]$_.AddressState -eq 'Preferred' -and
+                        -not ([string]$_.PrefixOrigin -eq 'RouterAdvertisement' -and [string]$_.SuffixOrigin -eq 'Random') } |
+                    ForEach-Object { [string]$_.IPAddress } | Sort-Object) -join ', '
                 
                 # Wi-Fi info (netsh output is read language-independently)
                 $wifi = $null
@@ -86,6 +92,7 @@ function Start-LiveInterfaceMonitor {
                     $ip = $null
                     $gw = $null
                     $dns = $null
+                    $ip6 = ''
                 }
                 
                 $curr = @{
@@ -94,6 +101,7 @@ function Start-LiveInterfaceMonitor {
                     DHCP = $ipIf.Dhcp
                     Gateway = $gw
                     DNS = $dns
+                    IPv6 = $ip6
                     Speed = $adapter.LinkSpeed
                     WiFiSignal = $wifi.Signal
                     WiFiSSID = $wifi.SSID
@@ -127,7 +135,7 @@ function Start-LiveInterfaceMonitor {
                         if ($ipIf.Dhcp -eq "Enabled") {
                             Write-Host "[$ts] " -NoNewline -ForegroundColor Gray
                             Write-Host "DHCP REQUEST" -NoNewline -ForegroundColor Yellow
-                            Write-Host " - Requesting IP address..." -ForegroundColor Yellow
+                            Write-Host " - Requesting IP address" -ForegroundColor Yellow
                         }
                     } elseif ($curr.Status -eq 'Disconnected') {
                         # Check if this is a WiFi adapter
@@ -261,6 +269,24 @@ function Start-LiveInterfaceMonitor {
                     }
                 }
                 
+                if ($prev.IPv6 -ne $curr.IPv6 -and $null -ne $prev.Status) {
+                    Write-Host "[$ts] " -NoNewline -ForegroundColor Gray
+                    if (-not $curr.IPv6) {
+                        Write-Host "IPv6 ADDRESS REMOVED" -NoNewline -ForegroundColor Red
+                        Write-Host " - Was $($prev.IPv6)" -ForegroundColor Red
+                    } elseif (-not $prev.IPv6) {
+                        Write-Host "IPv6 ADDRESS: " -NoNewline -ForegroundColor Green
+                        Write-Host $curr.IPv6 -ForegroundColor Green
+                    } else {
+                        Write-Host "IPv6 ADDRESS CHANGED: " -NoNewline -ForegroundColor Yellow
+                        Write-Host "$($prev.IPv6) -> $($curr.IPv6)" -ForegroundColor Yellow
+                    }
+                    $eventCount++
+                    $lastEventTime = Get-Date
+                    $maskedV6 = @($curr.IPv6 -split ', ' | Where-Object { $_ } | ForEach-Object { Hide-IPAddress $_ }) -join ', '
+                    Write-LogMessage -Message "Interface '$InterfaceName' IPv6 addresses now: $(if ($maskedV6) { $maskedV6 } else { 'none' })" -Level "INFO"
+                }
+
                 if ($prev.Gateway -ne $curr.Gateway -and $null -ne $prev.Status) {
                     if ($null -eq $curr.Gateway -and $null -ne $prev.Gateway) {
                         Write-Host "[$ts] " -NoNewline -ForegroundColor Gray
@@ -564,7 +590,7 @@ function Start-LiveInterfaceMonitor {
                         Write-Host "                  LIVE NETWORK MONITORING                                 " -ForegroundColor Cyan
                         Write-Host "===========================================================================" -ForegroundColor Cyan
                         Write-Host ""
-                        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Log cleared - monitoring continues..." -ForegroundColor Yellow
+                        Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Log cleared - monitoring continues" -ForegroundColor Yellow
                         Write-Host ""
                         $eventCount = 0
                     }

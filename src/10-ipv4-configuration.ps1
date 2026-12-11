@@ -1,4 +1,4 @@
-#region Static IP and DHCP configuration
+#region Static IPv4 and DHCP configuration
 
 # Function to set static IP
 function Set-StaticIP {
@@ -78,7 +78,7 @@ function Set-StaticIP {
         [switch]$AcceptWarnings
     )
 
-    Write-Host "Configuring static IP..." -ForegroundColor Cyan
+    Write-Host "Configuring static IP" -ForegroundColor Cyan
     Write-LogMessage -Message "Setting static IP configuration for interface: $InterfaceName" -Level "INFO"
     
     # Backup current configuration for rollback capability
@@ -87,7 +87,7 @@ function Set-StaticIP {
 
     try {
         # === PRE-FLIGHT VALIDATION ===
-        Write-Host "  Running pre-flight checks..." -ForegroundColor Gray
+        Write-Host "  Running pre-flight checks" -ForegroundColor Gray
         
         # 1. Parameter validation
         if ([string]::IsNullOrWhiteSpace($InterfaceName)) {
@@ -128,6 +128,8 @@ function Set-StaticIP {
         if (-not $adapter) {
             throw "Interface '$InterfaceName' not found"
         }
+        $nameProblem = Get-AdapterNameProblem -Name $InterfaceName
+        if ($nameProblem) { throw $nameProblem }
         Write-LogMessage -Message "Interface verification successful: $InterfaceName" -Level "INFO"
         
         # 6. Check adapter status
@@ -144,7 +146,7 @@ function Set-StaticIP {
         }
         
         # 7. Check for IP conflicts
-        Write-Host "  Checking for IP conflicts..." -ForegroundColor Gray
+        Write-Host "  Checking for IP conflicts" -ForegroundColor Gray
         if (Test-IPConflict -IPAddress $IPAddress -InterfaceName $InterfaceName) {
             Write-Host "  [WARNING] IP address $IPAddress may already be in use." -ForegroundColor Yellow
             if (-not $AcceptWarnings -and -not (Read-YesNo -Prompt "Continue anyway?" -Default $false)) {
@@ -155,7 +157,7 @@ function Set-StaticIP {
         }
         
         # Backup current configuration for potential rollback
-        Write-Host "  Creating configuration backup..." -ForegroundColor Gray
+        Write-Host "  Creating configuration backup" -ForegroundColor Gray
         $backupConfig = Backup-NetworkConfiguration -InterfaceName $InterfaceName
         if ($backupConfig) {
             Write-LogMessage -Message "Current configuration backed up successfully" -Level "DEBUG"
@@ -170,7 +172,7 @@ function Set-StaticIP {
         # 7. Validate Gateway is in same subnet as IP (critical check!)
         $ipDetails = Get-IPv4NetworkDetails -IPAddress $IPAddress -PrefixLength $prefixLength
         if ($Gateway) {
-            Write-Host "  Validating gateway subnet..." -ForegroundColor Gray
+            Write-Host "  Validating gateway subnet" -ForegroundColor Gray
             
             $gwDetails = Get-IPv4NetworkDetails -IPAddress $Gateway -PrefixLength $prefixLength
             
@@ -190,7 +192,7 @@ function Set-StaticIP {
         }
 
         # Validate IP is not gateway, broadcast, or network address
-        Write-Host "  Validating IP configuration..." -ForegroundColor Gray
+        Write-Host "  Validating IP configuration" -ForegroundColor Gray
         
         $ipOctets = $IPAddress -split '\.'
         $base = ($ipOctets[0..2] -join '.')
@@ -234,7 +236,7 @@ function Set-StaticIP {
             throw 'DHCP did not become disabled'
         }
 
-        Write-Host "  Applying IP configuration..." -ForegroundColor Gray
+        Write-Host "  Applying IP configuration" -ForegroundColor Gray
         # Manage the route independently. Never pass DefaultGateway to New-NetIPAddress.
         # Re-read on retry: a CIM error can occur after an address was created.
         $ipConfigured = $false
@@ -270,7 +272,7 @@ function Set-StaticIP {
         }
         if (-not $ipConfigured) { throw 'Static address did not become usable' }
 
-        Write-Host "  Managing gateway route..." -ForegroundColor Gray
+        Write-Host "  Managing gateway route" -ForegroundColor Gray
         if (-not (Set-IPv4DefaultGatewaySafe -InterfaceName $InterfaceName -Gateway $Gateway)) {
             throw 'Failed to configure the default gateway'
         }
@@ -284,7 +286,7 @@ function Set-StaticIP {
         }
 
         # CRITICAL STEP 3: Configure DNS with retry mechanism
-        Write-Host "  Configuring DNS..." -ForegroundColor Gray
+        Write-Host "  Configuring DNS" -ForegroundColor Gray
         $dnsServers = @()
         if ($PrimaryDNS) { $dnsServers += $PrimaryDNS }
         if ($SecondaryDNS) { $dnsServers += $SecondaryDNS }
@@ -322,7 +324,7 @@ function Set-StaticIP {
         }
 
         # Clear DNS cache for immediate effect
-        Write-Host "  Clearing DNS cache..." -ForegroundColor Gray
+        Write-Host "  Clearing DNS cache" -ForegroundColor Gray
         try {
             Clear-DnsClientCache -ErrorAction SilentlyContinue
             Write-LogMessage -Message "DNS cache cleared successfully" -Level "DEBUG"
@@ -331,7 +333,7 @@ function Set-StaticIP {
         }
         
         # === FINAL STATE VERIFICATION ===
-        Write-Host "  Performing final state verification..." -ForegroundColor Gray
+        Write-Host "  Performing final state verification" -ForegroundColor Gray
         Start-Sleep -Milliseconds 1500  # Give Windows time to settle (increased from 1000ms)
         Wait-IPv4AddressReady -InterfaceName $InterfaceName -IPAddress $IPAddress -PrefixLength $prefixLength
         
@@ -431,7 +433,7 @@ function Set-StaticIP {
         Write-LogMessage -Message $errorMessage -Level "CRITICAL"
         
         if ($configurationChanged -and $backupConfig) {
-            Write-Host "`nRestoring previous network configuration..." -ForegroundColor Yellow
+            Write-Host "`nRestoring previous network configuration" -ForegroundColor Yellow
             if (Restore-NetworkConfiguration -Backup $backupConfig) {
                 Write-Host "[OK] Previous network settings restored" -ForegroundColor Green
             } else {
@@ -496,6 +498,13 @@ function Set-DHCP {
 
     Write-LogMessage -Message "Switching to DHCP for interface: $InterfaceName" -Level "INFO"
 
+    $nameProblem = Get-AdapterNameProblem -Name $InterfaceName
+    if ($nameProblem) {
+        Write-Host "[ERROR] $nameProblem" -ForegroundColor Red
+        Write-LogMessage -Message "DHCP not enabled: the adapter name contains pattern characters" -Level "ERROR"
+        return $false
+    }
+
     # Validate interface exists and is operational
     try {
         $interface = Get-NetworkAdapterSafe -InterfaceName $InterfaceName
@@ -527,13 +536,13 @@ function Set-DHCP {
     for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
         try {
             if ($MaxRetries -gt 1) {
-                Write-Host "Configuring DHCP (attempt $attempt/$MaxRetries)..." -ForegroundColor Cyan
+                Write-Host "Configuring DHCP (attempt $attempt/$MaxRetries)" -ForegroundColor Cyan
             } else {
-                Write-Host "Configuring DHCP..." -ForegroundColor Cyan
+                Write-Host "Configuring DHCP" -ForegroundColor Cyan
             }
             
             # Step 1: Clear existing IP configuration (parallel operations where possible)
-            Write-Host "  Releasing existing configuration..." -ForegroundColor Gray
+            Write-Host "  Releasing existing configuration" -ForegroundColor Gray
             Set-NetIPInterface -InterfaceAlias $InterfaceName -AddressFamily IPv4 -Dhcp Disabled -ErrorAction Stop
             if (-not (Set-IPv4DefaultGatewaySafe -InterfaceName $InterfaceName)) { throw 'Could not clear static default routes' }
             
@@ -549,7 +558,7 @@ function Set-DHCP {
             }
 
             # Step 2: Enable DHCP and reset DNS
-            Write-Host "  Enabling DHCP..." -ForegroundColor Gray
+            Write-Host "  Enabling DHCP" -ForegroundColor Gray
 
             Set-NetIPInterface -InterfaceAlias $InterfaceName -AddressFamily IPv4 -Dhcp Enabled -ErrorAction Stop
             if (-not (Reset-IPv4DnsServersSafe -InterfaceName $InterfaceName)) {
@@ -563,7 +572,7 @@ function Set-DHCP {
             }
 
             # Step 3: Trigger DHCP renewal without disconnecting (important for Wi-Fi)
-            Write-Host "  Renewing DHCP lease..." -ForegroundColor Gray
+            Write-Host "  Renewing DHCP lease" -ForegroundColor Gray
             
             # DHCP is already enabled, so the Windows DHCP client keeps trying on its own. A renewal
             # that fails early (for example while a switch port is still blocking) is not final:
@@ -648,7 +657,7 @@ function Set-DHCP {
                 }
 
                 if ($attempt -lt $MaxRetries) {
-                    Write-Host "Retrying in $RetryDelaySeconds seconds..." -ForegroundColor Yellow
+                    Write-Host "Retrying in $RetryDelaySeconds seconds" -ForegroundColor Yellow
                     Start-Sleep -Seconds $RetryDelaySeconds
                 }
             }
@@ -659,7 +668,7 @@ function Set-DHCP {
             Write-LogMessage -Message $errorMessage -Level "ERROR"
             
             if ($attempt -lt $MaxRetries) {
-                Write-Host "Retrying in $RetryDelaySeconds seconds..." -ForegroundColor Yellow
+                Write-Host "Retrying in $RetryDelaySeconds seconds" -ForegroundColor Yellow
                 Start-Sleep -Seconds $RetryDelaySeconds
             }
         }

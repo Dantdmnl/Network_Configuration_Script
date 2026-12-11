@@ -9,7 +9,7 @@ if ($errors) { throw ($errors | Out-String) }
 $names = @('Set-StaticIP', 'Set-DHCP', 'Get-IPv4StoreState', 'Restore-NetworkConfiguration', 'Wait-IPv4AddressReady', 'Invoke-InterfaceDHCPRenewal',
     'Set-IPv4DefaultGatewaySafe', 'Remove-IPv4AddressSafe', 'Set-IPv4DnsServersSafe', 'Reset-IPv4DnsServersSafe',
     'Test-ValidIPAddress', 'Test-ValidDNSServer', 'Test-ValidSubnetMask', 'Get-PrefixLength',
-    'ConvertTo-IPv4UInt32', 'ConvertFrom-IPv4UInt32', 'Get-IPv4NetworkDetails', 'Test-IPConflict', 'Select-NetworkInterface')
+    'ConvertTo-IPv4UInt32', 'ConvertFrom-IPv4UInt32', 'Get-IPv4NetworkDetails', 'Test-IPConflict', 'Select-NetworkInterface', 'Get-AdapterNameProblem')
 if ($TestLibraryPath) { . $TestLibraryPath }
 else { foreach ($name in $names) {
     $definition = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |

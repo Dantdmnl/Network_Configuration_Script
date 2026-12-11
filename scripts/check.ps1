@@ -10,12 +10,18 @@
 .PARAMETER Only
     Runs only the named checks: build, regression.
 
+.PARAMETER Coverage
+    Also measures command coverage in the Pester suites, as CI does. That makes the check several
+    minutes slower; without it the suites run at the same time and finish in a few minutes.
+
 .EXAMPLE
     .\scripts\check.ps1
 .EXAMPLE
     .\scripts\check.ps1 -Only build
+.EXAMPLE
+    .\scripts\check.ps1 -Coverage
 #>
-param([string[]]$Only)
+param([string[]]$Only, [switch]$Coverage)
 
 $root = Split-Path -Parent $PSScriptRoot
 $allChecks = @('build', 'regression')
@@ -41,7 +47,11 @@ foreach ($check in $checks) {
             Invoke-Check 'Version is the same everywhere' @((Join-Path $root 'scripts\set-version.ps1'), '-Check')
         }
         # The regression runner also runs Debug/test_syntax.ps1 with the analyzer required.
-        'regression' { Invoke-Check 'Regression tests and static checks (Windows PowerShell 5.1)' @(Join-Path $root 'Debug\test_regression.ps1') }
+        'regression' {
+            $regression = @(Join-Path $root 'Debug\test_regression.ps1')
+            if ($Coverage) { $regression += '-Coverage' }
+            Invoke-Check 'Regression tests and static checks (Windows PowerShell 5.1)' $regression
+        }
     }
 }
 

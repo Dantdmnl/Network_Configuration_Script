@@ -6,6 +6,51 @@ This project follows a practical changelog format for a single-file Windows Powe
 
 ## [Unreleased]
 
+## [3.2] - 2026-12-11
+
+### Added
+
+- IPv6 settings for an adapter: a static IPv6 address with prefix length, gateway and DNS servers; back to automatic (router advertisements and DHCPv6); or IPv6 on or off. In the window: right-click an adapter > **IPv6 settings...**, **Configure IP** > **IPv6 settings...**, or the **Adapter** menu. In the console: `7`. IPv4 is not touched. The IPv6 settings go into the backup first and are restored when a change fails.
+- IP profiles can hold an optional static IPv6 address, gateway and DNS servers. Applying such a profile sets IPv6 after IPv4; **Save IP profile** (`4`) includes a static IPv6 address the adapter has.
+- Adapter details (window, console `3` and `I`) have an IPv6 section: how the adapter gets IPv6, its addresses (temporary, unique local and link-local marked, duplicates in red), gateway, DNS servers and Windows' IPv6 connectivity. Windows' `fec0:0:0:ffff::` placeholder DNS servers are left out.
+- The connection test checks IPv6 from the adapter's own addresses and adds an IPv6 line to the summary. It does not change the overall result; an adapter with only IPv6 is tested over IPv6 and can pass.
+- The tools work with IPv6: ping, traceroute (choose IPv4 or IPv6 for a name), TCP port check (tries the IPv6 and IPv4 addresses of a name), DNS lookup (IPv6 DNS servers, SOA and SRV records), the neighbor table (IPv4 and IPv6 neighbors) and the subnet calculator (IPv6 network, range, number of /64 networks and address type).
+- **Copy IPv6 address** in the adapter's right-click menu. The live monitor reports changes of the adapter's IPv6 addresses. **Hide addresses** also hides the interface part of IPv6 addresses.
+- Edit IP profiles: the name, group and settings, checked as in Configure IP. In the window: **...** > **IP profiles** > **Edit...**, or **New...** for a new profile that starts from the selected adapter. In the console: `5`, then `E`. A renamed profile moves to its new file; a profile that already has the new name and group is only replaced after you confirm.
+- Apply an IP profile to any adapter. The IP profiles window has an **Apply to** list (the selected adapter at first); the console asks for the adapter after you choose a profile. The Delete key deletes the selected profile.
+- Adapter details show the network name, its category (Public, Private or Domain) and whether it reaches the internet, the MTU, traffic errors and address conflicts (an address Windows marked as a duplicate and does not use). The adapter list marks an adapter with a conflict in red, and Activity reports a new conflict.
+- Bluetooth, mobile broadband and USB tethering adapters are recognized and get their own icon. Wintun, OpenVPN and Npcap adapters count as virtual.
+- The subnet calculator updates while you type. **Flush DNS cache** runs at once and reports in Activity and the status bar, without a dialog.
+- Renew a DHCPv6 lease. **Renew lease** in the window also renews the DHCPv6 lease of an adapter with an IPv6 address from a DHCPv6 server, and works for such an adapter when its IPv4 settings are static. In the console: `7`, then `4`.
+- Export the settings of all adapters to a CSV file (for Excel) or a JSON file, with full addresses. In the window: **...** > **Export adapters...** (standard window: **File** > **Export adapters...**). In the console: `E`, which saves to Documents.
+- **Save...** in the tool dialogs saves a result as a text file.
+- Fill in public DNS servers (Cloudflare, Google, Quad9 or OpenDNS) with one choice in Configure IP and in the IPv6 settings. In the console, type the service's name at the DNS prompt.
+- The tools remember the last 10 host names or addresses, DNS servers and port lists you used, and offer them in a list. In the console, a number picks one of the recent values. The history stays on this PC (`tool_history.json`), is not shown while **Hide addresses** is on, and is removed with the other local data.
+- Wi-Fi details: the access point (BSSID), channel, Wi-Fi generation (Wi-Fi 4 to 7, 6E), security, receive and send rate, the signal in dBm, the Windows profile, whether a random hardware address is used, and what the adapter supports (generations, bands, WPA3). The labels netsh prints are read in any display language.
+- **Wi-Fi networks** (window: **Tools**; console: `W`, then `1`) scans first and lists the access points nearby with signal, band, channel, generation and security, marks the one in use, and counts the access points per channel, with a tip when a 2.4 GHz network uses an overlapping channel.
+- **Wi-Fi report** (window: **Tools**; console: `W`, then `2`) has Windows write its report of the last three days, with each connection and why it ended, and opens it.
+- Console key `W`: the Wi-Fi connection, nearby networks, the Wi-Fi report and the adapter's driver and capabilities.
+- The startup window lists each step while the window loads, with a check mark and the time it took, including the steps of the other PowerShell when the script moves to PowerShell 7 or back. The log records the time of each step.
+- Configure IP warns, for a Wi-Fi adapter, that a static address applies on every network the adapter joins.
+- Safety nets for an empty or changing adapter list. The window says why its list is empty: still reading, Windows could not list the adapters (with its message and what to try), no adapters at all, or **Connected only** hides them all. A failed read is reported once in Activity, and again when it works. Before an action on an adapter, the window and the console check that it is still there; an adapter that was unplugged or removed is reported, nothing is changed, and the list is read again. Exporting with no adapters says there is nothing to export instead of writing an empty file. When Windows does not answer within 30 seconds, the window stops waiting for the adapter list and says so, instead of staying busy.
+
+### Changed
+
+- The details pane shows the adapter's own values at once and fills in the lease, network and traffic when they are read, instead of staying empty. The adapter list says *Reading the network adapters* while it loads. Refreshing the same adapter keeps the scroll position.
+- Progress texts in the window, Activity and the console no longer end in *...*, and menu items have *...* only when a dialog asks for something first: **Traffic monitor**, **Wi-Fi networks** and **Flush DNS cache** run at once.
+- The connection test is about the chosen adapter: pings leave from its address, so another adapter can no longer make a disconnected one look fine, the gateway with the lowest metric is used, and names are resolved through the adapter's own DNS servers. A DNS server that answers names but not pings is a warning, not a failure. The window leaves out the console's `====` lines.
+- The MAC vendor lookup does not go online for locally administered addresses (random Wi-Fi addresses, virtual and VPN adapters); it says what they are instead.
+- **ARP table** is now **Neighbor table (ARP)**, and leaves out multicast, broadcast and unreachable entries.
+
+### Fixed
+
+- Settings are no longer changed on an adapter whose name contains `[`, `]`, `*`, `?` or a backtick. Windows reads such names as patterns, so a change could reach other adapters. The script asks to rename the adapter first, and renaming refuses these characters.
+- Wi-Fi Direct and Mobile hotspot virtual adapters (*Local Area Connection\* N*, *Microsoft Wi-Fi Direct Virtual Adapter*) no longer show as extra Wi-Fi adapters next to the real one; they count as virtual.
+- Wi-Fi details explain why they are missing when Windows refuses access (location permission on Windows 11 24H2 and later) or the WLAN AutoConfig service is stopped.
+- The first launch setup stayed invisible when the script started without a console window: with `-StartupMode GUI` from a normal PowerShell (the copy that runs as administrator starts hidden) or from the desktop shortcut. The script then seemed to do nothing.
+- The **Apply to adapter** button in the window's IP profiles list was never enabled.
+- The connection test summary counted the reachable DNS servers wrong in Windows PowerShell 5.1 when only one was tested or answered.
+
 ## [3.1] - 2026-12-09
 
 ### Added
