@@ -587,7 +587,13 @@ function Invoke-WifiMenu {
         $adapter = Get-WifiAdapterForTool -InterfaceName $InterfaceName
         Write-Host ""
         Write-Host "=== Wi-Fi ===" -ForegroundColor Cyan
-        if (-not $adapter) { Write-Host "This PC has no Wi-Fi adapter." -ForegroundColor Yellow; return }
+        if (-not $adapter) {
+            # The main menu redraws when this returns: wait, or the message is gone at once.
+            Write-Host "[WARN] This PC has no Wi-Fi adapter, so there is nothing to show." -ForegroundColor Yellow
+            Write-Host "A Wi-Fi adapter without a driver, or one turned off in the BIOS, is not listed; check Device Manager." -ForegroundColor Gray
+            Read-Host "`nPress Enter to continue" | Out-Null
+            return
+        }
         Write-WifiConnectionSummary -Adapter $adapter
         Write-Host ""
         Write-Host "  [1] Nearby networks and channels"

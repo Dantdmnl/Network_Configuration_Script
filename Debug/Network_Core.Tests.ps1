@@ -752,6 +752,16 @@ Er is 1 interface op het systeem:
             (Get-GuiIPDialogNote -Row ([pscustomobject]@{ Kind = 'Ethernet' })) | Should Not Match 'every other network'
         }
     }
+    Context 'Wi-Fi menu without a Wi-Fi adapter' {
+        It 'says so and waits for Enter, so the main menu does not wipe the message at once' {
+            Mock Get-WifiAdapterForTool { $null }
+            Mock Read-Host { '' }
+            Mock Write-Host { }
+            Invoke-WifiMenu -InterfaceName 'Ethernet'
+            Assert-MockCalled Write-Host -Scope It -ParameterFilter { [string]$Object -like '*no Wi-Fi adapter*' }
+            Assert-MockCalled Read-Host -Times 1 -Exactly -Scope It -ParameterFilter { [string]$Prompt -like '*Press Enter*' }
+        }
+    }
     Context 'Nearby Wi-Fi networks' {
         $english = @"
 Interface name : Wi-Fi
@@ -2015,6 +2025,58 @@ Er is 1 interface op het systeem:
             $script:streamed[0].Kind | Should Be 'Success'
             @($result.Lines).Count | Should Be 2
             @($result.Output)[0] | Should Be 42
+        }
+        It 'uses a spare runner instead of waiting for a busy one, which could never finish' {
+            # The window asks from one thread: a busy runner belongs to an outer request that waits
+            # for this one to return.
+            $main = [runspacefactory]::CreateRunspace(); $main.Open()
+            $other = [runspacefactory]::CreateRunspace(); $other.Open()
+            $savedFlavor = $script:GuiFlavor
+            $script:GuiFlavor = $null
+            $script:GuiRunner = @{ Runspace = $main; Ready = $true; InUse = $true; Stopped = $false }
+            $spare = @{ Runspace = $other; Ready = $true; InUse = $false; Stopped = $false }
+            $script:GuiRunnerSpares = [object[]]@(, $spare)
+            try {
+                Invoke-GuiRunner -Background -TimeoutSeconds 5 -ScriptBlock { 'from the spare' } | Should Be 'from the spare'
+                $script:GuiRunner.InUse | Should Be $true
+                $spare.InUse | Should Be $false
+            } finally {
+                $script:GuiRunner.InUse = $false
+                Stop-GuiRunner
+                $script:GuiFlavor = $savedFlavor
+            }
+            $spare.Stopped | Should Be $true
+            $script:GuiRunnerSpares | Should BeNullOrEmpty
+        }
+        It 'closes only over variables of its own scope (GetNewClosure copies no others)' {
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $sourcePath), [ref]$null, [ref]$null)
+            $closures = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                [string]$n.Member.Value -eq 'GetNewClosure' -and $n.Expression -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)
+            $automatic = @('_', 'true', 'false', 'null', 'this', 'args', 'input', 'PSItem', 'Matches', 'LASTEXITCODE', 'PSVersionTable', 'env', 'Error')
+            $problems = @()
+            foreach ($closure in $closures) {
+                $body = $closure.Expression.ScriptBlock
+                # The scope the closure is made in: the nearest enclosing script block.
+                $scope = $closure.Parent
+                while ($scope -and $scope -isnot [System.Management.Automation.Language.ScriptBlockAst]) { $scope = $scope.Parent }
+                $known = @{}
+                foreach ($assignment in $scope.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -or $n -is [System.Management.Automation.Language.ParameterAst] -or $n -is [System.Management.Automation.Language.ForEachStatementAst] }, $true)) {
+                    $owner = $assignment.Parent
+                    while ($owner -and $owner -isnot [System.Management.Automation.Language.ScriptBlockAst]) { $owner = $owner.Parent }
+                    $target = switch ($assignment.GetType().Name) { 'AssignmentStatementAst' { $assignment.Left } 'ParameterAst' { $assignment.Name } default { $assignment.Variable } }
+                    if ($target -is [System.Management.Automation.Language.ConvertExpressionAst]) { $target = $target.Child }
+                    if ($target -is [System.Management.Automation.Language.VariableExpressionAst] -and ($owner -eq $scope -or $owner -eq $body -or ($owner.Parent -and $owner.Parent.Parent -eq $scope -and $owner.Parent -is [System.Management.Automation.Language.FunctionDefinitionAst]))) {
+                        $known[$target.VariablePath.UserPath] = $true
+                    }
+                }
+                foreach ($used in $body.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)) {
+                    $name = $used.VariablePath.UserPath
+                    if ($used.VariablePath.IsScript -or $used.VariablePath.IsGlobal -or $used.VariablePath.DriveName -or $name -in $automatic -or $known.ContainsKey($name)) { continue }
+                    $problems += "line $($used.Extent.StartLineNumber): `$$name"
+                }
+            }
+            @($closures).Count | Should BeGreaterThan 2
+            ($problems | Select-Object -Unique) -join '; ' | Should Be ''
         }
         It 'gives up on work that Windows does not answer and leaves the stuck runner behind' {
             $runspace = [runspacefactory]::CreateRunspace()

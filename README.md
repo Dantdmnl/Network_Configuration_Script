@@ -8,7 +8,7 @@ when it fails. It is a single PowerShell script with no installation.
 ![The window in the Windows 11 style](docs/assets/gui-dark.png#gh-dark-mode-only)
 ![The console menu](docs/assets/cli.png)
 
-- **Version**: 3.2
+- **Version**: 3.2.1
 - **Documentation:** [dantdmnl.github.io/Network_Configuration_Script](https://dantdmnl.github.io/Network_Configuration_Script/)
   (also readable in [`docs/`](docs/index.md))
 - **Release history:** [CHANGELOG.md](CHANGELOG.md)

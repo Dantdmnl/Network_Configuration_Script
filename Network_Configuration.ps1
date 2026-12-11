@@ -1,4 +1,4 @@
-# Version: 3.2
+# Version: 3.2.1
 #Requires -Version 5.1
 # Network Configuration Script
 #
@@ -7419,7 +7419,13 @@ function Invoke-WifiMenu {
         $adapter = Get-WifiAdapterForTool -InterfaceName $InterfaceName
         Write-Host ""
         Write-Host "=== Wi-Fi ===" -ForegroundColor Cyan
-        if (-not $adapter) { Write-Host "This PC has no Wi-Fi adapter." -ForegroundColor Yellow; return }
+        if (-not $adapter) {
+            # The main menu redraws when this returns: wait, or the message is gone at once.
+            Write-Host "[WARN] This PC has no Wi-Fi adapter, so there is nothing to show." -ForegroundColor Yellow
+            Write-Host "A Wi-Fi adapter without a driver, or one turned off in the BIOS, is not listed; check Device Manager." -ForegroundColor Gray
+            Read-Host "`nPress Enter to continue" | Out-Null
+            return
+        }
         Write-WifiConnectionSummary -Adapter $adapter
         Write-Host ""
         Write-Host "  [1] Nearby networks and channels"
@@ -9585,6 +9591,21 @@ function Show-GuiMessage {
 
 #region Background runner
 
+function New-GuiRunnerInstance {
+    <# .SYNOPSIS
+        A runspace that starts loading this script's functions. Returns at once; Invoke-GuiRunner
+        waits for the loader the first time it uses the runner. Throws when no runspace can be made.
+    #>
+    $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    try { $sessionState.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { $null = $_ }
+    $runspace = [runspacefactory]::CreateRunspace($sessionState)
+    $runspace.Open()
+    $loader = [PowerShell]::Create()
+    $loader.Runspace = $runspace
+    [void]$loader.AddScript('param($Path) $NetworkConfigLibraryMode = $true; . $Path').AddArgument($script:ApplicationPath)
+    return @{ Runspace = $runspace; Loader = $loader; Pending = $loader.BeginInvoke(); Ready = $false; InUse = $false; Stopped = $false }
+}
+
 function Start-GuiRunner {
     <# .SYNOPSIS
         Starts loading the background runner. Returns at once; the first Invoke-GuiRunner waits for it.
@@ -9592,17 +9613,49 @@ function Start-GuiRunner {
     if ($script:GuiRunnerMode -eq 'Inline' -or $script:GuiRunner) { return }
     if (-not $script:ApplicationPath -or -not (Test-Path -LiteralPath $script:ApplicationPath)) { return }
     try {
-        $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
-        try { $sessionState.ExecutionPolicy = [Microsoft.PowerShell.ExecutionPolicy]::Bypass } catch { $null = $_ }
-        $runspace = [runspacefactory]::CreateRunspace($sessionState)
-        $runspace.Open()
-        $loader = [PowerShell]::Create()
-        $loader.Runspace = $runspace
-        [void]$loader.AddScript('param($Path) $NetworkConfigLibraryMode = $true; . $Path').AddArgument($script:ApplicationPath)
-        $script:GuiRunner = @{ Runspace = $runspace; Loader = $loader; Pending = $loader.BeginInvoke(); Ready = $false; InUse = $false }
+        $script:GuiRunner = New-GuiRunnerInstance
     } catch {
         Write-LogMessage -Message "Background runner unavailable; window work runs inline: $($_.Exception.Message)" -Level "WARN"
         $script:GuiRunner = $null
+    }
+}
+
+function Close-GuiRunnerInstance {
+    <# .SYNOPSIS
+        Disposes one runner, and takes a spare out of the spares. Returns nothing.
+    #>
+    param ($Runner)
+    if (-not $Runner) { return }
+    $Runner.Stopped = $true
+    if ($script:GuiRunnerSpares) { $script:GuiRunnerSpares = [object[]]@($script:GuiRunnerSpares | Where-Object { $_ -ne $Runner }) }
+    try {
+        if ($Runner.Loader) { $Runner.Loader.Dispose() }
+        $Runner.Runspace.Dispose()
+    } catch {
+        Write-LogMessage -Message "Background runner cleanup failed: $($_.Exception.Message)" -Level "DEBUG"
+    }
+}
+
+function Get-GuiFreeRunner {
+    <# .SYNOPSIS
+        The runner for new work: the main one, or a spare when the main one is busy. A spare is
+        loaded when none is free. $null when none can be made (the work then runs inline).
+    #>
+    $runner = $script:GuiRunner
+    if (-not $runner -or -not $runner.InUse) { return $runner }
+    # Every request comes from the window's thread, so a runner in use belongs to an outer request
+    # that can only finish after this one returns: waiting for it would never end.
+    if ($script:GuiRunnerSpares) {
+        foreach ($spare in $script:GuiRunnerSpares) { if (-not $spare.InUse -and -not $spare.Stopped) { return $spare } }
+    }
+    try {
+        $spare = New-GuiRunnerInstance
+        $script:GuiRunnerSpares = [object[]]@($script:GuiRunnerSpares | Where-Object { $_ }) + [object[]]@(, $spare)
+        Write-LogMessage -Message "Background runner busy; another one is loaded ($(@($script:GuiRunnerSpares).Count) spare)" -Level "DEBUG"
+        return $spare
+    } catch {
+        Write-LogMessage -Message "No spare background runner: $($_.Exception.Message)" -Level "DEBUG"
+        return $null
     }
 }
 
@@ -9615,15 +9668,13 @@ function Stop-GuiRunner {
         }
     }
     $script:GuiAbandonedRunners = $null
+    if ($script:GuiRunnerSpares) {
+        foreach ($spare in [object[]]$script:GuiRunnerSpares) { Close-GuiRunnerInstance -Runner $spare }
+    }
+    $script:GuiRunnerSpares = $null
     $runner = $script:GuiRunner
     $script:GuiRunner = $null
-    if (-not $runner) { return }
-    try {
-        if ($runner.Loader) { $runner.Loader.Dispose() }
-        $runner.Runspace.Dispose()
-    } catch {
-        Write-LogMessage -Message "Background runner cleanup failed: $($_.Exception.Message)" -Level "DEBUG"
-    }
+    Close-GuiRunnerInstance -Runner $runner
 }
 
 function Wait-GuiAsyncResult {
@@ -9700,8 +9751,8 @@ function Invoke-GuiRunner {
         [int]$TimeoutSeconds = 0
     )
     if ($OnLines) { $CaptureHost = [switch]$true }
-    $runner = $script:GuiRunner
-    if (-not $runner -or $script:GuiRunnerMode -eq 'Inline') {
+    $runner = if ($script:GuiRunnerMode -eq 'Inline') { $null } else { Get-GuiFreeRunner }
+    if (-not $runner) {
         $inlineResult = Invoke-GuiInline -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -CaptureHost:$CaptureHost
         if ($OnLines -and @($inlineResult.Lines).Count) { & $OnLines @($inlineResult.Lines) }
         return $inlineResult
@@ -9717,7 +9768,7 @@ function Invoke-GuiRunner {
     try {
         if (-not $runner.Ready) {
             Wait-GuiAsyncResult -AsyncResult $runner.Pending
-            if (-not $script:GuiRunner) { return (Invoke-GuiInline -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -CaptureHost:$CaptureHost) }
+            if (-not $script:GuiRunner -or $runner.Stopped) { return (Invoke-GuiInline -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -CaptureHost:$CaptureHost) }
             if (-not $runner.Ready) {
                 try {
                     [void]$runner.Loader.EndInvoke($runner.Pending)
@@ -9726,15 +9777,32 @@ function Invoke-GuiRunner {
                     $runner.Loader.Dispose()
                     $runner.Loader = $null
                     Write-LogMessage -Message 'Background runner ready' -Level "DEBUG"
+                    # A click while a read runs needs a second runner (see Get-GuiFreeRunner):
+                    # load one now, so it is ready by then.
+                    if ($runner -eq $script:GuiRunner -and -not $script:GuiRunnerSpares) {
+                        try { $script:GuiRunnerSpares = [object[]]@(, (New-GuiRunnerInstance)) }
+                        catch { Write-LogMessage -Message "No spare background runner: $($_.Exception.Message)" -Level "DEBUG" }
+                    }
                 } catch {
                     Write-LogMessage -Message "Background runner failed to load; window work runs inline: $($_.Exception.Message)" -Level "WARN"
-                    Stop-GuiRunner
+                    if ($runner -eq $script:GuiRunner) { Stop-GuiRunner } else { Close-GuiRunnerInstance -Runner $runner }
                     return (Invoke-GuiInline -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -CaptureHost:$CaptureHost)
                 }
             }
         }
-        # One pipeline at a time: a request made while another runs waits its turn.
-        while ($runner.InUse) { Wait-GuiAsyncResult -AsyncResult ([System.Threading.Tasks.Task]::Delay(30)) }
+        # A runner runs one pipeline at a time. Get-GuiFreeRunner chose a free one, but the wait
+        # for its loader let other requests run.
+        if ($runner.InUse) {
+            $runner = Get-GuiFreeRunner
+            if (-not $runner) { return (Invoke-GuiInline -ScriptBlock $ScriptBlock -ArgumentList $ArgumentList -CaptureHost:$CaptureHost) }
+            if (-not $runner.Ready) {
+                Wait-GuiAsyncResult -AsyncResult $runner.Pending
+                [void]$runner.Loader.EndInvoke($runner.Pending)
+                $runner.Ready = $true
+                $runner.Loader.Dispose()
+                $runner.Loader = $null
+            }
+        }
         if ($Skip -and (& $Skip)) { return }
         $runner.InUse = $true
         $claimed = $true
@@ -9785,6 +9853,7 @@ function Invoke-GuiRunner {
             if (-not $script:GuiAbandonedRunners) { $script:GuiAbandonedRunners = New-Object System.Collections.Generic.List[object] }
             $script:GuiAbandonedRunners.Add(@{ Runspace = $runner.Runspace; Worker = $worker })
             if ($script:GuiRunner -eq $runner) { $script:GuiRunner = $null; Start-GuiRunner }
+            elseif ($script:GuiRunnerSpares) { $script:GuiRunnerSpares = [object[]]@($script:GuiRunnerSpares | Where-Object { $_ -ne $runner }) }
             throw (New-Object System.TimeoutException("Windows did not answer within $TimeoutSeconds seconds."))
         }
         try { $output = $worker.EndInvoke($pending) }
@@ -13574,7 +13643,10 @@ function Show-FluentGUI {
         elseif (-not ($shown -and -not $shown.Pending -and $shown.Row.Name -eq $row.Name -and (Get-GuiDetailKey -Row $shown.Row) -eq $key)) {
             & $mainRenderDetails (ConvertTo-GuiAdapterDetails -Row $row -Pending)
         }
-        $stale = { $generation -ne $mainState.DetailGeneration }.GetNewClosure()
+        # GetNewClosure copies only this scope's variables, so $mainState gets a local name first;
+        # without it the check saw no state and skipped every read.
+        $detailState = $mainState
+        $stale = { $generation -ne $detailState.DetailGeneration }.GetNewClosure()
         try {
             $details = Invoke-GuiRunner -Background -Skip $stale -ArgumentList @($row.Name, $row) -ScriptBlock {
                 param($Name, $Row) Get-GuiAdapterDetails -InterfaceName $Name -Row $Row } | Select-Object -Last 1
@@ -15501,7 +15573,10 @@ function Show-WinFormsGUI {
         elseif (-not ($shown -and -not $shown.Pending -and $shown.Row.Name -eq $row.Name -and (Get-GuiDetailKey -Row $shown.Row) -eq $key)) {
             & $mainRenderDetails (ConvertTo-GuiAdapterDetails -Row $row -Pending)
         }
-        $stale = { $generation -ne $mainState.DetailGeneration }.GetNewClosure()
+        # GetNewClosure copies only this scope's variables, so $mainState gets a local name first;
+        # without it the check saw no state and skipped every read.
+        $detailState = $mainState
+        $stale = { $generation -ne $detailState.DetailGeneration }.GetNewClosure()
         try {
             $data = Invoke-GuiRunner -Background -Skip $stale -ArgumentList @($row.Name, $row) -ScriptBlock {
                 param($Name, $Row) Get-GuiAdapterDetails -InterfaceName $Name -Row $Row } | Select-Object -Last 1

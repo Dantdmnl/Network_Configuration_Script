@@ -1716,7 +1716,10 @@ function Show-FluentGUI {
         elseif (-not ($shown -and -not $shown.Pending -and $shown.Row.Name -eq $row.Name -and (Get-GuiDetailKey -Row $shown.Row) -eq $key)) {
             & $mainRenderDetails (ConvertTo-GuiAdapterDetails -Row $row -Pending)
         }
-        $stale = { $generation -ne $mainState.DetailGeneration }.GetNewClosure()
+        # GetNewClosure copies only this scope's variables, so $mainState gets a local name first;
+        # without it the check saw no state and skipped every read.
+        $detailState = $mainState
+        $stale = { $generation -ne $detailState.DetailGeneration }.GetNewClosure()
         try {
             $details = Invoke-GuiRunner -Background -Skip $stale -ArgumentList @($row.Name, $row) -ScriptBlock {
                 param($Name, $Row) Get-GuiAdapterDetails -InterfaceName $Name -Row $Row } | Select-Object -Last 1

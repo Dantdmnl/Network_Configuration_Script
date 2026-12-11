@@ -6,6 +6,14 @@ This project follows a practical changelog format for a single-file Windows Powe
 
 ## [Unreleased]
 
+## [3.2.1] - 2026-12-11
+
+### Fixed
+
+- The details pane kept saying *Reading the lease, network and traffic details* and never showed the network, the DHCP lease or the traffic: each read was taken for one that a newer selection had replaced, and skipped.
+- Console key `W` on a PC without a Wi-Fi adapter showed nothing: the menu came back before the message could be read. It now says so, with a tip, and waits for Enter.
+- The window could stop answering requests for good, while staying responsive, when you clicked during a read: a tool such as **Wi-Fi networks** then never finished when it was opened during an automatic refresh. A request made while another runs now uses a second background runner instead of waiting for the first, which could only finish after it.
+
 ## [3.2] - 2026-12-11
 
 ### Added
