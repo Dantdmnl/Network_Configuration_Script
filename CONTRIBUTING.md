@@ -18,19 +18,24 @@ file name order into `Network_Configuration.ps1`.
 | `02-privacy.ps1` | Consent, IP masking, privacy menu, data deletion and export |
 | `03-logging.ps1` | Log rotation, `Write-LogMessage`, managed backups, log viewer |
 | `04-updates.ps1` | Release check, verified download (SHA-256, size, version) and staged script replacement |
-| `05-validation.ps1` | IPv4, subnet and DNS validation, IPv4 math, subnet calculator |
-| `06-ipv4-transactions.ps1` | Address, route and DNS store operations, backup snapshot and recovery |
-| `07-profiles.ps1` | Saved adapter, IP profiles and the settings prompts |
-| `08-ipv4-configuration.ps1` | `Set-StaticIP` and `Set-DHCP` |
-| `09-diagnostics.ps1` | Connectivity test, DNS lookup, traceroute, port check, ARP, MAC vendor lookup |
-| `10-interfaces.ps1` | Adapter details, adapter selection, status line |
-| `11-monitor.ps1` | Live interface monitor |
-| `12-menu.ps1` | Main menu layout |
-| `13-gui-host.ps1` | Preferences, the choice between window and console, host detection (PowerShell 7.5+ for the Windows 11 style) and relaunching |
-| `14-gui-shared.ps1` | Code both windows share: the background runner, view-model functions (adapter rows, change events, input checks) and the actions behind the buttons |
-| `15-gui-fluent.ps1` | The Windows 11 style window (WPF with `ThemeMode`, PowerShell 7.5+) |
-| `16-gui-winforms.ps1` | The standard window (Windows Forms) with the Modern and Classic looks |
-| `17-entry-point.ps1` | Startup and the main menu loop |
+| `05-ipv4-validation.ps1` | IPv4 and DNS validation, IPv4 math, the subnet calculator (both families) |
+| `06-ipv6-validation.ps1` | IPv6 validation and math, the checks for static IPv6 and the IPv6 part of a profile |
+| `07-ipv4-transactions.ps1` | Address, route and DNS store operations, IPv4 backup snapshot and recovery. The store helpers take `-AddressFamily IPv6` for the IPv6 parts |
+| `08-ipv6-transactions.ps1` | IPv6 snapshot for the backup and IPv6 recovery |
+| `09-profiles.ps1` | Saved adapter, IP profiles and the settings prompts |
+| `10-ipv4-configuration.ps1` | `Set-StaticIP` and `Set-DHCP` |
+| `11-ipv6-configuration.ps1` | `Set-StaticIPv6`, `Set-IPv6Automatic`, `Set-IPv6Enabled` and the console's IPv6 settings |
+| `12-diagnostics.ps1` | Connectivity test, DNS lookup, traceroute, port check, neighbor table, MAC vendor lookup |
+| `13-ipv6-diagnostics.ps1` | The IPv6 state of an adapter, IPv6 pings from a chosen source address, the IPv6 connectivity check |
+| `14-interfaces.ps1` | Adapter details, adapter selection, status line |
+| `15-wifi.ps1` | Wi-Fi: connection details, nearby networks and channels, adapter capabilities and the Windows Wi-Fi report (netsh, in any display language) |
+| `16-monitor.ps1` | Live interface monitor |
+| `17-menu.ps1` | Main menu layout |
+| `18-gui-host.ps1` | Preferences, the choice between window and console, host detection (PowerShell 7.5+ for the Windows 11 style), relaunching and the startup window with its steps |
+| `19-gui-shared.ps1` | Code both windows share: the background runner, view-model functions (adapter rows, change events, input checks) and the actions behind the buttons |
+| `20-gui-fluent.ps1` | The Windows 11 style window (WPF with `ThemeMode`, PowerShell 7.5+) |
+| `21-gui-winforms.ps1` | The standard window (Windows Forms) with the Modern and Classic looks |
+| `22-entry-point.ps1` | Startup and the main menu loop |
 
 Parts other than the header and the entry point only define functions. Each of them starts with a
 unique `#region Title` line and ends with `#endregion`; the build relies on the first line. A new
@@ -43,9 +48,9 @@ on a background runspace that loads the script in library mode (`$NetworkConfigL
 the window stays responsive; the window waits for the result while it keeps pumping messages.
 Code that runs there only sees what it is given through `-ArgumentList`.
 
-- Logic that can be tested goes in a pure function in `14-gui-shared.ps1` (see
+- Logic that can be tested goes in a pure function in `19-gui-shared.ps1` (see
   `ConvertTo-GuiAdapterRow`, `Compare-GuiAdapterRows`, `Test-GuiStaticInput`) with Pester tests.
-- An action both windows offer goes in `14-gui-shared.ps1` as an `Invoke-Gui*` function; the
+- An action both windows offer goes in `19-gui-shared.ps1` as an `Invoke-Gui*` function; the
   window parts only build controls and call it.
 - Every change goes through the same backup and recovery as the console menu.
 - Show messages with `Show-GuiMessage`, which uses the style of the window that is open.
@@ -80,6 +85,7 @@ Install the test dependencies listed in [Debug/TESTING.md](Debug/TESTING.md), th
 ```powershell
 .\scripts\check.ps1
 .\scripts\check.ps1 -Only build   # only the build and version checks
+.\scripts\check.ps1 -Coverage     # also measure command coverage, as CI does (several minutes slower)
 ```
 
 The regression tests mock all networking cmdlets and never change real adapters. Behavior that

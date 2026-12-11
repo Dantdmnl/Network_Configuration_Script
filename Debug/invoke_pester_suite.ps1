@@ -1,7 +1,10 @@
 #Requires -Version 5.1
 param(
     [Parameter(Mandatory=$true)][string]$TestsPath,
-    [Parameter(Mandatory=$true)][string]$ResultPath
+    [Parameter(Mandatory=$true)][string]$ResultPath,
+    # Command coverage sets a breakpoint on every command of the library, which takes minutes;
+    # CI measures it, local runs skip it unless asked.
+    [switch]$Coverage
 )
 $ErrorActionPreference = 'Stop'
 try {
@@ -38,13 +41,15 @@ try {
     [IO.File]::WriteAllLines($libraryPath, $libraryLines, [Text.UTF8Encoding]::new($false))
     $libraryPath = (Resolve-Path -LiteralPath $libraryPath).Path
     $pesterScript = @{ Path = (Resolve-Path -LiteralPath $TestsPath).Path; Parameters = @{ TestLibraryPath = $libraryPath } }
-    $result = Invoke-Pester -Script $pesterScript -PassThru -Quiet -Strict -CodeCoverage $libraryPath
+    $pesterParameters = @{ Script = $pesterScript; PassThru = $true; Quiet = $true; Strict = $true }
+    if ($Coverage) { $pesterParameters.CodeCoverage = $libraryPath }
+    $result = Invoke-Pester @pesterParameters
     $summary = [ordered]@{
         PesterVersion = [string]$module.Version
         Total = $result.TotalCount; Passed = $result.PassedCount; Failed = $result.FailedCount
         Skipped = $result.SkippedCount; Pending = $result.PendingCount
         Tests = @($result.TestResult | Select-Object Describe, Context, Name, Result, FailureMessage)
-        Coverage = $result.CodeCoverage
+        Coverage = if ($Coverage) { $result.CodeCoverage } else { $null }
         CoverageSource = (Resolve-Path -LiteralPath $sourcePath).Path
     }
     $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $ResultPath -Encoding UTF8

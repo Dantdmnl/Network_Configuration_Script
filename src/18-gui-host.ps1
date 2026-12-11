@@ -282,6 +282,7 @@ public static class NetworkConfigNative {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
@@ -405,6 +406,7 @@ function Initialize-GuiSession {
         First steps of a window session: the privacy choice (asked in a window when it is missing)
         and housekeeping.
     #>
+    Write-StartupStep -Text 'Checking the privacy choice'
     if (-not (Import-GDPRConsent)) {
         Complete-StartupSplash
         $answer = Show-GuiMessage -Title 'Privacy and logging' -Icon Question -Buttons YesNo -DefaultButton Second `
@@ -412,6 +414,7 @@ function Initialize-GuiSession {
         Set-LoggingConsent -Enabled ($answer -eq 'Yes')
     }
     if (-not $script:HousekeepingDone) {
+        Write-StartupStep -Text 'Removing old logs and backups'
         Invoke-StartupHousekeeping
         $script:HousekeepingDone = $true
     }
@@ -472,17 +475,25 @@ function Start-GuiMode {
     # A process started by another one shows that one's startup window until its window is ready.
     if (-not $script:StartupSignalName) { Start-StartupSplash }
 
+    # In a process started by another one, the first step also says that this one is running.
+    Write-StartupStep -Text $(if ($script:StartupSignalName) { "PowerShell $($PSVersionTable.PSVersion) is running; reading preferences" } else { 'Reading preferences' })
     $preferences = Get-NetworkPreferences
     $windowsPowerShell = Get-WindowsPowerShellPath
-    $pwsh = if ($preferences.Theme -eq 'Modern' -and $preferences.FluentStyle) { Get-PowerShell7Installation } else { $null }
+    $pwsh = $null
+    if ($preferences.Theme -eq 'Modern' -and $preferences.FluentStyle) {
+        $needed = (Get-FluentRequirement).PowerShell
+        Write-StartupStep -Text "Looking for PowerShell $($needed.Major).$($needed.Minor) or later"
+        $pwsh = Get-PowerShell7Installation
+    }
     $plan = Get-GuiHostPlan -Theme $preferences.Theme -FluentStyle $preferences.FluentStyle -Edition $PSVersionTable.PSEdition `
         -HostVersion $PSVersionTable.PSVersion -WindowsBuild (Get-WindowsBuildNumber) -PowerShell7 $pwsh `
         -HasWindowsPowerShell ([bool]$windowsPowerShell) -NoHostSwitch:$NoHostSwitch
     Write-LogMessage -Message "Window host plan: $plan" -Level "DEBUG"
     if ($plan -eq 'RelaunchFluent' -or $plan -eq 'RelaunchStandard') {
         $hostPath = if ($plan -eq 'RelaunchFluent') { $pwsh.Path } else { $windowsPowerShell }
-        Write-Host "  Opening the window..." -ForegroundColor Cyan
-        Set-StartupSplashStatus -Status 'Opening the window...'
+        $stepText = if ($plan -eq 'RelaunchFluent') { "Starting PowerShell $($pwsh.Version) for the Windows 11 style" } else { 'Starting Windows PowerShell 5.1 for the standard window' }
+        Write-Host "  $stepText" -ForegroundColor Cyan
+        Write-StartupStep -Text $stepText
         # The startup window stays until the new process shows its window (or 30 seconds pass).
         $signal = $null
         $signalName = 'Local\NetworkConfiguration-' + [guid]::NewGuid().ToString('N')
@@ -490,10 +501,16 @@ function Start-GuiMode {
         catch { Write-LogMessage -Message "Startup signal unavailable: $($_.Exception.Message)" -Level "DEBUG" }
         $process = Start-NetworkScriptProcess -Mode GUI -HostPath $hostPath -NoHostSwitch -StartupSignal $(if ($signal) { $signalName } else { '' })
         if ($signal) {
+            # Meanwhile the startup window shows the steps of the new process too.
+            $statusPath = Get-StartupStatusPath -SignalName $signalName
             $deadline = (Get-Date).AddSeconds(30)
-            while ($process -and -not $process.HasExited -and (Get-Date) -lt $deadline -and -not $signal.WaitOne(250)) { }
+            while ($process -and -not $process.HasExited -and (Get-Date) -lt $deadline -and -not $signal.WaitOne(100)) {
+                [void](Show-StartupChildSteps -Path $statusPath)
+            }
             $signal.Dispose()
+            Remove-Item -LiteralPath $statusPath -Force -ErrorAction SilentlyContinue
         }
+        Complete-StartupStep
         Stop-StartupSplash
         return 'Relaunched'
     }
@@ -510,15 +527,17 @@ function Start-GuiMode {
 
     $result = 'Closed'
     try {
+        if ($plan -eq 'Fluent') { Write-StartupStep -Text 'Loading WPF and the Windows 11 theme' }
         $fluent = $plan -eq 'Fluent' -and (Test-FluentGuiRuntime)
         if ($fluent) { Initialize-FluentGuiRuntime }
         else {
+            Write-StartupStep -Text 'Loading Windows Forms'
             Set-GuiVisualStyle -Theme $preferences.Theme
             $script:GuiFlavor = 'WinForms'
         }
         Initialize-GuiSession
+        Write-StartupStep -Text 'Loading the script in the background runner'
         Start-GuiRunner
-        Set-StartupSplashStatus -Status 'Reading network adapters...'
         $result = $null
         if ($fluent) { $result = Show-FluentGUI }
         if ($null -eq $result) {
@@ -581,11 +600,16 @@ function Set-GuiForeground {
         Brings a window to the front, so the user does not have to find it on the taskbar. When
         Windows refuses (another app has the focus), joins that app's input queue for a moment,
         which Windows accepts.
+
+        A process started hidden (the desktop shortcut, or the elevated copy for -StartupMode GUI)
+        can have Windows hide the first window it shows; on a first launch that is the setup. A
+        window that is still hidden is shown here.
     #>
     param ([Parameter(Mandatory=$true)][IntPtr]$Handle)
     if ($Handle -eq [IntPtr]::Zero -or -not (Initialize-ConsoleApi)) { return $false }
     try {
         if ([NetworkConfigNative]::IsIconic($Handle)) { [void][NetworkConfigNative]::ShowWindow($Handle, 9) }
+        elseif (-not [NetworkConfigNative]::IsWindowVisible($Handle)) { [void][NetworkConfigNative]::ShowWindow($Handle, 5) }
         if ([NetworkConfigNative]::SetForegroundWindow($Handle) -and [NetworkConfigNative]::GetForegroundWindow() -eq $Handle) { return $true }
         $foreground = [NetworkConfigNative]::GetForegroundWindow()
         $foregroundThread = [NetworkConfigNative]::GetWindowThreadProcessId($foreground, [IntPtr]::Zero)
@@ -611,11 +635,16 @@ function Get-StartupSplashSource {
     <# .SYNOPSIS
         C# for the startup window. It draws and animates on its own thread without running
         PowerShell, so it keeps moving while PowerShell loads the window, and ends with the process.
+        It lists the startup steps: those done with a check mark and their time, the current one
+        with a spinner and the time it has taken so far.
     #>
     return @'
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -626,7 +655,9 @@ public sealed class NetworkConfigSplash
     private readonly Color accent;
     private readonly ManualResetEvent closed = new ManualResetEvent(false);
 
-    // sync is shared with PowerShell: Status is the text to show; Close set to true closes the window.
+    // sync is shared with PowerShell. Status: the current step; StatusStarted: when it started
+    // (UTC ticks); Steps: the steps done, as "text<tab>start<tab>milliseconds"; Version: the
+    // script version; Close set to true closes the window.
     public NetworkConfigSplash(IDictionary sync, bool dark, int accentRgb)
     {
         this.sync = sync;
@@ -647,6 +678,33 @@ public sealed class NetworkConfigSplash
     internal bool CloseRequested { get { object value = sync["Close"]; return value is bool && (bool)value; } }
 
     internal string Status { get { return Convert.ToString(sync["Status"]); } }
+
+    internal string Version { get { return Convert.ToString(sync["Version"]); } }
+
+    internal long StatusStarted
+    {
+        get
+        {
+            try { return Convert.ToInt64(sync["StatusStarted"], CultureInfo.InvariantCulture); }
+            catch (Exception) { return 0; }
+        }
+    }
+
+    internal List<string[]> Steps
+    {
+        get
+        {
+            List<string[]> steps = new List<string[]>();
+            IEnumerable values = sync["Steps"] as IEnumerable;
+            if (values == null || values is string) { return steps; }
+            foreach (object value in values)
+            {
+                string text = Convert.ToString(value);
+                if (!string.IsNullOrEmpty(text)) { steps.Add(text.Split('\t')); }
+            }
+            return steps;
+        }
+    }
 
     private void Run()
     {
@@ -670,6 +728,7 @@ public sealed class NetworkConfigSplash
 
     private sealed class SplashForm : Form
     {
+        private const int MaxRows = 8;
         private readonly NetworkConfigSplash owner;
         private readonly Color textColor;
         private readonly Color mutedColor;
@@ -678,6 +737,7 @@ public sealed class NetworkConfigSplash
         private readonly Color accentColor;
         private readonly Font titleFont = new Font("Segoe UI Semibold", 15F);
         private readonly Font textFont = new Font("Segoe UI", 9.5F);
+        private readonly Font currentFont = new Font("Segoe UI Semibold", 9.5F);
         private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         private int position;
 
@@ -690,7 +750,7 @@ public sealed class NetworkConfigSplash
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(380, 132);
+            ClientSize = new Size(480, 312);
             ShowInTaskbar = true;
             Icon = SystemIcons.Application;
             BackColor = dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(243, 243, 243);
@@ -728,26 +788,112 @@ public sealed class NetworkConfigSplash
             return graphics.DpiX / 96F;
         }
 
+        private static string FormatSeconds(double milliseconds)
+        {
+            double value = Math.Max(0, milliseconds);
+            if (value < 1000) { return Math.Round(value).ToString("0", CultureInfo.InvariantCulture) + " ms"; }
+            return (value / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + " s";
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
             float scale = GetScale(g);
             int width = ClientSize.Width;
             int height = ClientSize.Height;
+            int left = (int)(24 * scale);
+            int right = width - left;
             using (Pen border = new Pen(borderColor)) { g.DrawRectangle(border, 0, 0, width - 1, height - 1); }
-            TextRenderer.DrawText(g, "Network Configuration", titleFont, new Point((int)(24 * scale), (int)(22 * scale)), textColor, TextFormatFlags.NoPadding);
-            TextRenderer.DrawText(g, owner.Status, textFont, new Point((int)(25 * scale), (int)(60 * scale)), mutedColor, TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, "Network Configuration", titleFont, new Point(left, (int)(20 * scale)), textColor, TextFormatFlags.NoPadding);
+            string version = owner.Version;
+            if (!string.IsNullOrEmpty(version))
+            {
+                Rectangle versionBox = new Rectangle(left, (int)(20 * scale), right - left, (int)(28 * scale));
+                TextRenderer.DrawText(g, "Version " + version, textFont, versionBox, mutedColor, TextFormatFlags.NoPadding | TextFormatFlags.Right | TextFormatFlags.Bottom);
+            }
+
+            // The steps: the last few done, then the current one.
+            List<string[]> steps = owner.Steps;
+            string status = owner.Status;
+            bool hasCurrent = !string.IsNullOrEmpty(status);
+            int total = steps.Count + (hasCurrent ? 1 : 0);
+            int first = Math.Max(0, total - MaxRows);
+            int rowHeight = (int)(26 * scale);
+            int top = (int)(62 * scale);
+            int textLeft = left + (int)(24 * scale);
+            int timeWidth = (int)(64 * scale);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int row = 0;
+            for (int i = first; i < steps.Count; i++)
+            {
+                string[] parts = steps[i];
+                int y = top + row * rowHeight;
+                DrawCheck(g, left, y, rowHeight, scale);
+                TextRenderer.DrawText(g, parts[0], textFont, new Rectangle(textLeft, y, right - textLeft - timeWidth, rowHeight), mutedColor,
+                    TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                double milliseconds;
+                if (parts.Length >= 3 && double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out milliseconds))
+                {
+                    TextRenderer.DrawText(g, FormatSeconds(milliseconds), textFont, new Rectangle(right - timeWidth, y, timeWidth, rowHeight), mutedColor,
+                        TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+                }
+                row++;
+            }
+            if (hasCurrent)
+            {
+                int y = top + row * rowHeight;
+                DrawSpinner(g, left, y, rowHeight, scale);
+                TextRenderer.DrawText(g, status, currentFont, new Rectangle(textLeft, y, right - textLeft - timeWidth, rowHeight), textColor,
+                    TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+                long started = owner.StatusStarted;
+                if (started > 0)
+                {
+                    double elapsed = (DateTime.UtcNow.Ticks - started) / 10000.0;
+                    TextRenderer.DrawText(g, FormatSeconds(elapsed), textFont, new Rectangle(right - timeWidth, y, timeWidth, rowHeight), textColor,
+                        TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+                }
+            }
+            g.SmoothingMode = SmoothingMode.None;
+
             // An indeterminate bar: a segment that slides along a thin track.
-            int barX = (int)(24 * scale);
-            int barY = height - (int)(30 * scale);
-            int barWidth = width - 2 * barX;
+            int barY = height - (int)(22 * scale);
+            int barWidth = right - left;
             int barHeight = Math.Max(2, (int)(3 * scale));
-            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, barX, barY, barWidth, barHeight); }
+            using (SolidBrush track = new SolidBrush(trackColor)) { g.FillRectangle(track, left, barY, barWidth, barHeight); }
             int segment = (int)(barWidth * 0.3);
-            int x = barX - segment + (position % (barWidth + segment));
-            g.SetClip(new Rectangle(barX, barY, barWidth, barHeight));
+            int x = left - segment + (position % (barWidth + segment));
+            g.SetClip(new Rectangle(left, barY, barWidth, barHeight));
             using (SolidBrush fill = new SolidBrush(accentColor)) { g.FillRectangle(fill, x, barY, segment, barHeight); }
             g.ResetClip();
+        }
+
+        private void DrawCheck(Graphics g, int x, int y, int rowHeight, float scale)
+        {
+            float middle = y + rowHeight / 2F;
+            using (Pen pen = new Pen(accentColor, Math.Max(1.5F, 2F * scale)))
+            {
+                pen.StartCap = LineCap.Round;
+                pen.EndCap = LineCap.Round;
+                pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[] {
+                    new PointF(x + 2 * scale, middle),
+                    new PointF(x + 6 * scale, middle + 4 * scale),
+                    new PointF(x + 13 * scale, middle - 4 * scale) });
+            }
+        }
+
+        private void DrawSpinner(Graphics g, int x, int y, int rowHeight, float scale)
+        {
+            float size = 12 * scale;
+            RectangleF box = new RectangleF(x + 1 * scale, y + (rowHeight - size) / 2F, size, size);
+            float thickness = Math.Max(1.5F, 2F * scale);
+            using (Pen track = new Pen(trackColor, thickness)) { g.DrawEllipse(track, box); }
+            using (Pen arc = new Pen(accentColor, thickness))
+            {
+                arc.StartCap = LineCap.Round;
+                arc.EndCap = LineCap.Round;
+                g.DrawArc(arc, box, (position * 2) % 360, 100);
+            }
         }
 
         protected override void Dispose(bool disposing)
@@ -757,6 +903,7 @@ public sealed class NetworkConfigSplash
                 timer.Dispose();
                 titleFont.Dispose();
                 textFont.Dispose();
+                currentFont.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -767,11 +914,10 @@ public sealed class NetworkConfigSplash
 
 function Start-StartupSplash {
     <# .SYNOPSIS
-        Shows a small "Network Configuration - Starting" window while the window loads, so slower PCs
-        show something at once. Complete-StartupSplash closes it. Where Add-Type is not allowed there
-        is no startup window; the script works the same.
+        Shows the startup window while the window loads: each step (Write-StartupStep) as it
+        happens, with its time. Complete-StartupSplash closes it. Where Add-Type is not allowed
+        there is no startup window; the script works the same.
     #>
-    param ([string]$Status = 'Starting...')
     if ($script:StartupSplash) { return }
     # Compiling the window takes a moment; another thread does it, so this one keeps loading.
     $starter = {
@@ -781,7 +927,7 @@ function Start-StartupSplash {
             $references = if ($PSVersionTable.PSEdition -eq 'Core') {
                 # The Windows Forms of PowerShell 7 spans several files; take them from its own folder.
                 @(Get-ChildItem -Path $PSHOME -Filter '*.dll' | Where-Object { $_.Name -match '^System\.(Windows\.Forms|Drawing|Private\.Windows|ComponentModel)' } | ForEach-Object { $_.FullName }) +
-                    @('System.Threading', 'System.Threading.Thread', 'System.Collections.NonGeneric')
+                    @('System.Threading', 'System.Threading.Thread', 'System.Collections', 'System.Collections.NonGeneric')
             } else {
                 @('System.Windows.Forms', 'System.Drawing')
             }
@@ -802,22 +948,128 @@ function Start-StartupSplash {
         }
     }
     try {
-        $sync = [hashtable]::Synchronized(@{ Status = $Status; Close = $false; Window = $null })
+        $sync = [hashtable]::Synchronized(@{ Status = ''; StatusStarted = [long]0; Steps = [string[]]@(); Version = [string]$script:ScriptVersion; Close = $false; Window = $null })
         $runspace = [runspacefactory]::CreateRunspace()
         $runspace.Open()
         $shell = [powershell]::Create()
         $shell.Runspace = $runspace
         [void]$shell.AddScript($starter.ToString()).AddArgument($sync).AddArgument((Get-StartupSplashSource))
         $script:StartupSplash = @{ Sync = $sync; Shell = $shell; Runspace = $runspace; Async = $shell.BeginInvoke() }
+        Publish-StartupSteps
     } catch {
         Write-LogMessage -Message "Startup window unavailable: $($_.Exception.Message)" -Level "DEBUG"
         $script:StartupSplash = $null
     }
 }
 
-function Set-StartupSplashStatus {
-    param ([string]$Status)
-    if ($script:StartupSplash) { $script:StartupSplash.Sync.Status = $Status }
+function Get-StartupStatusPath {
+    <# .SYNOPSIS
+        The file in which a process started by another one reports its startup steps, named after
+        the startup signal. $null without one.
+    #>
+    param ([string]$SignalName)
+    if (-not $SignalName) { return $null }
+    return (Join-Path ([System.IO.Path]::GetTempPath()) (($SignalName -replace '^Local\\', '') + '.status'))
+}
+
+function Write-StartupStep {
+    <#
+    .SYNOPSIS
+        Starts a startup step. The startup window shows it with a spinner and its time so far, and
+        the steps before it with a check mark and the time each took; the log records each time.
+        A process started by another one writes its steps to a file whose startup window shows them.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$Text)
+    $now = [DateTime]::UtcNow.Ticks
+    Complete-StartupStep -Now $now
+    $script:StartupCurrentStep = @{ Text = $Text; Started = $now }
+    if (-not $script:StartupFirstTicks) { $script:StartupFirstTicks = $now }
+    Publish-StartupSteps
+}
+
+function Complete-StartupStep {
+    <# .SYNOPSIS
+        Ends the current startup step and logs its time.
+    #>
+    param ([long]$Now = [DateTime]::UtcNow.Ticks)
+    $current = $script:StartupCurrentStep
+    if (-not $current) { return }
+    $script:StartupCurrentStep = $null
+    $milliseconds = [long][Math]::Max(0, ($Now - $current.Started) / 10000)
+    if (-not $script:StartupDoneSteps) { $script:StartupDoneSteps = New-Object System.Collections.Generic.List[string] }
+    $script:StartupDoneSteps.Add(('{0}{1}{2}{1}{3}' -f $current.Text, "`t", $current.Started, $milliseconds))
+    Write-LogMessage -Message "Startup: $($current.Text) ($milliseconds ms)" -Level "DEBUG"
+}
+
+function Get-StartupStepLines {
+    <# .SYNOPSIS
+        The startup steps as lines: those done as text, start (UTC ticks) and milliseconds, the
+        current one as text and start, all separated by tabs.
+    #>
+    $lines = @()
+    if ($script:StartupDoneSteps) { $lines += $script:StartupDoneSteps.ToArray() }
+    if ($script:StartupCurrentStep) { $lines += ('{0}{1}{2}' -f $script:StartupCurrentStep.Text, "`t", $script:StartupCurrentStep.Started) }
+    return [string[]]$lines
+}
+
+function ConvertFrom-StartupStepLines {
+    <# .SYNOPSIS
+        Reads lines of Get-StartupStepLines: Done (lines of the steps done) and Current (Text and
+        Started), or $null without steps. Pure function.
+    #>
+    param ([string[]]$Lines = @())
+    $done = @()
+    $current = $null
+    foreach ($line in $Lines) {
+        $parts = ([string]$line).Split("`t")
+        $started = [long]0
+        if ($parts.Count -lt 2 -or -not $parts[0] -or -not [long]::TryParse($parts[1], [ref]$started)) { continue }
+        if ($parts.Count -ge 3) { $done += [string]$line } else { $current = @{ Text = $parts[0]; Started = $started } }
+    }
+    if (-not $done.Count -and -not $current) { return $null }
+    return @{ Done = [string[]]$done; Current = $current }
+}
+
+function Publish-StartupSteps {
+    <# .SYNOPSIS
+        Shows the startup steps in this process's startup window, and writes them to the status
+        file when another process started this one.
+    #>
+    param ([string[]]$ExtraDone = @(), $Current = $script:StartupCurrentStep)
+    if ($script:StartupSplash) {
+        $sync = $script:StartupSplash.Sync
+        $own = @(Get-StartupStepLines | Where-Object { ([string]$_).Split("`t").Count -ge 3 })
+        $sync.Steps = [string[]]@($own + $ExtraDone)
+        if ($Current) { $sync.StatusStarted = [long]$Current.Started; $sync.Status = [string]$Current.Text }
+        else { $sync.Status = '' }
+    }
+    $path = Get-StartupStatusPath -SignalName $script:StartupSignalName
+    if ($path) {
+        try { [System.IO.File]::WriteAllLines($path, (Get-StartupStepLines)) }
+        catch { Write-LogMessage -Message "Startup status not written: $($_.Exception.Message)" -Level "DEBUG" }
+    }
+}
+
+function Show-StartupChildSteps {
+    <#
+    .SYNOPSIS
+        Shows the steps of the process this one started (from its status file) after this
+        process's own. This process's current step, starting it, ends when that one's first step
+        begins. Returns $true when there were steps.
+    #>
+    param ([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    $lines = @()
+    try { $lines = [System.IO.File]::ReadAllLines($Path) } catch { return $false }
+    $child = ConvertFrom-StartupStepLines -Lines $lines
+    if (-not $child) { return $false }
+    if ($script:StartupCurrentStep) {
+        $firstLine = if ($child.Done.Count) { $child.Done[0] } else { $null }
+        $firstStart = if ($firstLine) { [long]($firstLine.Split("`t")[1]) } else { [long]$child.Current.Started }
+        Complete-StartupStep -Now ([Math]::Max($firstStart, $script:StartupCurrentStep.Started))
+    }
+    Publish-StartupSteps -ExtraDone $child.Done -Current $child.Current
+    return $true
 }
 
 function Stop-StartupSplash {
@@ -848,6 +1100,12 @@ function Complete-StartupSplash {
         The window is ready: closes this process's startup window, and tells the process that started
         this one (when it moved to another PowerShell) to close its startup window too.
     #>
+    Complete-StartupStep
+    if ($script:StartupFirstTicks) {
+        $total = [long](([DateTime]::UtcNow.Ticks - $script:StartupFirstTicks) / 10000)
+        Write-LogMessage -Message "Startup finished in $total ms" -Level "DEBUG"
+        $script:StartupFirstTicks = $null
+    }
     Stop-StartupSplash
     if ($script:StartupSignalName) {
         $name = $script:StartupSignalName
@@ -1041,7 +1299,9 @@ function Invoke-FirstRunConsole {
     Write-Host "  First a few choices. You can change all of them later." -ForegroundColor Gray
     Write-Host ""
     Write-Host "  1/4  Logging" -ForegroundColor White
-    foreach ($paragraph in ((Get-GuiPrivacySummary) -split "`n`n")) { Write-Host "       $paragraph" -ForegroundColor Gray }
+    Write-Host "       Records actions and errors, with IP addresses partly hidden (192.168.1.xxx)." -ForegroundColor Gray
+    Write-Host "       Stays on this PC. Nothing goes online unless you ask (vendor lookup, update check)." -ForegroundColor Gray
+    Write-Host "       Change it or read more later under P (Privacy)." -ForegroundColor DarkGray
     $logging = Read-YesNo -Prompt "       Keep a log on this PC?" -Default $false
     Write-Host ""
     Write-Host "  2/4  When the script starts" -ForegroundColor White

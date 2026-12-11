@@ -2,7 +2,7 @@
 
 ## Checks on every push
 
-The PowerShell workflow runs the same checks as `.\scripts\check.ps1`: the build must match `src/`,
+The PowerShell workflow runs the same checks as `.\scripts\check.ps1 -Coverage`: the build must match `src/`,
 the version must be the same in the script, README and changelog, and all regression suites and
 PSScriptAnalyzer must pass in Windows PowerShell 5.1.
 

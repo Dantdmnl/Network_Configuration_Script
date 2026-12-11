@@ -25,7 +25,14 @@ Everything is in `%APPDATA%\Network_Configuration_Script`:
 | Backups | `Backups\*.json` | Full IP settings of an adapter before a change, and earlier versions of the script |
 | Selected adapter | `selected_interface.txt` | The adapter name |
 | Preferences | `preferences.json` | Startup mode, look, watching, hidden addresses, update source |
+| Tool history | `tool_history.json` | The last 10 host names or addresses, DNS servers and port lists typed in the tools, in full, so you can pick them again. Not shown while **Hide addresses** is on |
 | Desktop shortcut | `Network Configuration.lnk` on your desktop | The path to the script. Only when you create it |
+
+Two files are written elsewhere. The **Wi-Fi report** is written by Windows itself to
+`C:\ProgramData\Microsoft\Windows\WlanReport` when you ask for it; it lists the Wi-Fi networks of the
+last three days and stays on this PC. While the window starts in another PowerShell, a status file
+with the names of the startup steps sits in your temporary folder for a few seconds; it is deleted
+when the window opens.
 
 ## The log
 

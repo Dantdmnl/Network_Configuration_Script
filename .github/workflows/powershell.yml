@@ -45,7 +45,7 @@ jobs:
       - name: Run isolated regression tests and quality checks
         shell: powershell
         run: |
-          .\Debug\test_regression.ps1
+          .\Debug\test_regression.ps1 -Coverage
           exit $LASTEXITCODE
       - name: Upload test reports and logs
         if: always()

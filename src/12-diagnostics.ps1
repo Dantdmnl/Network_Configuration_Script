@@ -60,6 +60,69 @@ function Test-SystemDNSResolution {
     return $false
 }
 
+function Initialize-IcmpProbe {
+    <#
+    .SYNOPSIS
+        Loads NetworkConfiguration.IcmpProbe, which pings from a chosen source address
+        (IcmpSendEcho2Ex; System.Net.NetworkInformation.Ping cannot choose one). Returns $false
+        when it cannot be loaded, such as in constrained language mode; callers then ping without
+        a source address.
+    #>
+    if ('NetworkConfiguration.IcmpProbe' -as [type]) { return $true }
+    if ($script:IcmpProbeFailed) { return $false }
+    $code = @'
+using System;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+namespace NetworkConfiguration {
+    public static class IcmpProbe {
+        [DllImport("iphlpapi.dll", SetLastError = true)] static extern IntPtr IcmpCreateFile();
+        [DllImport("iphlpapi.dll", SetLastError = true)] static extern bool IcmpCloseHandle(IntPtr handle);
+        [DllImport("iphlpapi.dll", SetLastError = true)] static extern uint IcmpSendEcho2Ex(IntPtr handle, IntPtr evt, IntPtr apcRoutine, IntPtr apcContext,
+            uint sourceAddress, uint destinationAddress, byte[] requestData, ushort requestSize, IntPtr requestOptions, IntPtr replyBuffer, uint replySize, uint timeout);
+        // The round trip in milliseconds, or -1 without a reply. Status and RoundTripTime sit at
+        // offsets 4 and 8 in both ICMP_ECHO_REPLY and ICMP_ECHO_REPLY32.
+        public static long Send(string source, string target, int timeoutMs) {
+            uint src = BitConverter.ToUInt32(IPAddress.Parse(source).GetAddressBytes(), 0);
+            uint dst = BitConverter.ToUInt32(IPAddress.Parse(target).GetAddressBytes(), 0);
+            byte[] data = new byte[32];
+            int replySize = 64 + data.Length + 8 + 16;
+            IntPtr reply = Marshal.AllocHGlobal(replySize);
+            IntPtr handle = IcmpCreateFile();
+            try {
+                if (handle == IntPtr.Zero || handle == new IntPtr(-1)) { return -1; }
+                uint count = IcmpSendEcho2Ex(handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, src, dst, data, (ushort)data.Length, IntPtr.Zero, reply, (uint)replySize, (uint)timeoutMs);
+                if (count == 0 || Marshal.ReadInt32(reply, 4) != 0) { return -1; }
+                return (uint)Marshal.ReadInt32(reply, 8);
+            } finally {
+                if (handle != IntPtr.Zero && handle != new IntPtr(-1)) { IcmpCloseHandle(handle); }
+                Marshal.FreeHGlobal(reply);
+            }
+        }
+        public static long[] SendMany(string source, string[] targets, int timeoutMs) {
+            long[] results = new long[targets.Length];
+            Task[] tasks = new Task[targets.Length];
+            for (int i = 0; i < targets.Length; i++) {
+                int k = i;
+                tasks[k] = Task.Run(() => { results[k] = Send(source, targets[k], timeoutMs); });
+            }
+            Task.WaitAll(tasks);
+            return results;
+        }
+    }
+}
+'@
+    try {
+        Add-Type -TypeDefinition $code -ErrorAction Stop
+        return $true
+    } catch {
+        $script:IcmpProbeFailed = $true
+        Write-LogMessage -Message "Pings from a chosen adapter are not available; using the default route: $($_.Exception.Message)" -Level "WARN"
+        return $false
+    }
+}
+
 function Get-IPv4PingStatistics {
     <#
     .SYNOPSIS
@@ -75,13 +138,25 @@ function Get-IPv4PingStatistics {
     param (
         [Parameter(Mandatory=$true)][string[]]$Target,
         [ValidateRange(1,10)][int]$Count = 2,
-        [ValidateRange(100,5000)][int]$TimeoutMs = 1000
+        [ValidateRange(100,5000)][int]$TimeoutMs = 1000,
+        # Send from this IPv4 address of one adapter, so the pings use that adapter (Windows sends a
+        # packet only on the interface that owns its source address). Targets must be IPv4 addresses.
+        [string]$SourceAddress
     )
 
     $targets = @($Target | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
     $times = @{}
     foreach ($name in $targets) { $times[$name] = New-Object System.Collections.Generic.List[long] }
-    for ($round = 1; $round -le $Count; $round++) {
+    $bound = $false
+    if ($SourceAddress -and $targets.Count -and (Initialize-IcmpProbe)) {
+        $bound = $true
+        $addresses = @($targets | ForEach-Object { $parsed = $null; if ([System.Net.IPAddress]::TryParse($_, [ref]$parsed) -and $parsed.AddressFamily -eq 'InterNetwork') { $parsed.ToString() } else { '0.0.0.0' } })
+        for ($round = 1; $round -le $Count; $round++) {
+            $results = [NetworkConfiguration.IcmpProbe]::SendMany($SourceAddress, [string[]]$addresses, $TimeoutMs)
+            for ($i = 0; $i -lt $targets.Count; $i++) { if ($addresses[$i] -ne '0.0.0.0' -and $results[$i] -ge 0) { $times[$targets[$i]].Add($results[$i]) } }
+        }
+    }
+    for ($round = 1; $round -le $Count -and -not $bound; $round++) {
         $pending = @()
         foreach ($name in $targets) {
             $ping = New-Object System.Net.NetworkInformation.Ping
@@ -227,8 +302,8 @@ function Get-NetworkProfile {
     )
     
     try {
-        $adapter = Get-NetAdapter -Name $InterfaceAlias -ErrorAction Stop
-        $netProfile = Get-NetConnectionProfile -InterfaceIndex $adapter.ifIndex -ErrorAction Stop
+        $adapter = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceAlias)) -ErrorAction Stop
+        $netProfile = @(Get-NetConnectionProfile -InterfaceIndex $adapter.ifIndex -ErrorAction Stop)[0]
         return $netProfile.NetworkCategory
     } catch {
         Write-LogMessage -Message "Failed to get network profile for $InterfaceAlias - $($_.Exception.Message)" -Level "DEBUG"
@@ -269,6 +344,19 @@ function Get-NetworkPerformance {
         Write-LogMessage -Message "Failed to get network performance for $InterfaceName - $($_.Exception.Message)" -Level "DEBUG"
         return $null
     }
+}
+
+function Test-LocallyAdministeredMac {
+    <#
+    .SYNOPSIS
+        True for a locally administered MAC address (the second bit of the first byte): Windows'
+        random hardware addresses for Wi-Fi, and most virtual, VPN and tunnel adapters. No vendor
+        is registered for these. Pure function.
+    #>
+    param ([string]$MACAddress)
+    $digits = ([string]$MACAddress -replace '[:\-\.\s]', '')
+    if ($digits -notmatch '^[0-9A-Fa-f]{12}$') { return $false }
+    return (([Convert]::ToInt32($digits.Substring(0, 2), 16) -band 2) -ne 0)
 }
 
 function Get-MACVendor {
@@ -325,7 +413,11 @@ function Get-MACVendor {
         
         # Extract OUI (first 6 characters)
         $oui = $normalizedMAC.Substring(0, 6)
-        
+
+        # Random Wi-Fi addresses and virtual adapters: no vendor registers these, so they are not
+        # sent anywhere.
+        if (Test-LocallyAdministeredMac -MACAddress $normalizedMAC) { return 'Locally administered' }
+
         # Check cache first
         if ($UseCache -and $script:MACVendorCache.ContainsKey($oui)) {
             return $script:MACVendorCache[$oui]
@@ -405,8 +497,16 @@ function Test-NetworkConnectivity {
     try {
         $ipConfig = Get-NetIPConfiguration -InterfaceAlias $InterfaceName -ErrorAction Stop
         if (-not $ipConfig.IPv4Address -or -not $ipConfig.IPv4Address.IPAddress) {
-            Write-Host "ERROR: No IPv4 address configured on interface: $InterfaceName" -ForegroundColor Red
-            Write-LogMessage -Message "No IPv4 address configured on interface: $InterfaceName" -Level "ERROR"
+            # An IPv6-only adapter is tested over IPv6 alone.
+            Write-Host "[i] No IPv4 address on $InterfaceName; testing IPv6 only." -ForegroundColor Yellow
+            Write-LogMessage -Message "No IPv4 address configured on interface: $InterfaceName; IPv6 only" -Level "WARN"
+            $ipv6Only = if ($ipConfig.InterfaceIndex) { Test-IPv6Connectivity -InterfaceIndex ([int]$ipConfig.InterfaceIndex) -QuickTest $QuickTest } else { $null }
+            Write-Host ""
+            if ($ipv6Only -eq 'Works') {
+                Write-Host "Overall Result: [NETWORK OK] (IPv6 only)" -ForegroundColor Green
+                return $true
+            }
+            Write-Host "Overall Result: [NETWORK ISSUES DETECTED] (no IPv4 address, and IPv6 does not reach the internet)" -ForegroundColor Red
             return $false
         }
     } catch {
@@ -415,7 +515,10 @@ function Test-NetworkConnectivity {
         return $false
     }
 
-    $sourceIP = $ipConfig.IPv4Address.IPAddress
+    # One address, preferably not a temporary 169.254 one. Pings are sent from it, so they leave
+    # through this adapter instead of the one Windows would pick (another adapter's route could
+    # otherwise make an adapter without internet access look fine).
+    $sourceIP = @(@($ipConfig.IPv4Address) | Sort-Object { $_.IPAddress -like '169.254.*' } | ForEach-Object { [string]$_.IPAddress })[0]
     Write-Host "Using source IP: $sourceIP" -ForegroundColor Cyan
 
     # Test results tracking
@@ -428,13 +531,15 @@ function Test-NetworkConnectivity {
     }
 
     # 1. Test Gateway Connection (Priority Test)
-    if ($ipConfig.IPv4DefaultGateway -and $ipConfig.IPv4DefaultGateway.NextHop) {
-        $gateway = $ipConfig.IPv4DefaultGateway.NextHop
-        Write-Host "`nTesting Gateway connectivity..." -ForegroundColor Yellow
+    # With more than one default route, the one Windows prefers (lowest metric).
+    $gateway = @(@($ipConfig.IPv4DefaultGateway) | Where-Object { $_ -and $_.NextHop -and $_.NextHop -ne '0.0.0.0' } |
+        Sort-Object { [int]$_.RouteMetric } | ForEach-Object { [string]$_.NextHop })[0]
+    if ($gateway) {
+        Write-Host "`nTesting Gateway connectivity" -ForegroundColor Yellow
         Write-Host "Gateway: $gateway" -ForegroundColor White
 
         $pingCount = if ($QuickTest) { 2 } else { 4 }
-        $gatewayResult = Get-IPv4PingStatistics -Target $gateway -Count $pingCount | Select-Object -First 1
+        $gatewayResult = Get-IPv4PingStatistics -Target $gateway -Count $pingCount -SourceAddress $sourceIP | Select-Object -First 1
         if ($gatewayResult -and $gatewayResult.Received -gt 0) {
             Write-Host "[OK] Gateway is reachable" -ForegroundColor Green
             Write-Host "  Response time: Min=$($gatewayResult.Minimum) ms, Max=$($gatewayResult.Maximum) ms, Avg=$($gatewayResult.Average) ms ($($gatewayResult.Received)/$pingCount replies)" -ForegroundColor Gray
@@ -452,7 +557,7 @@ function Test-NetworkConnectivity {
     }
 
     # 2. Test Public DNS Servers (Parallel)
-    Write-Host "`nTesting Public DNS servers..." -ForegroundColor Yellow
+    Write-Host "`nTesting Public DNS servers" -ForegroundColor Yellow
     
     $publicDnsServers = if ($QuickTest) {
         @("1.1.1.1", "8.8.8.8")  # Quick test with only 2 servers
@@ -461,7 +566,7 @@ function Test-NetworkConnectivity {
     }
     
     $pingCount = if ($QuickTest) { 2 } else { 3 }
-    foreach ($result in @(Get-IPv4PingStatistics -Target $publicDnsServers -Count $pingCount)) {
+    foreach ($result in @(Get-IPv4PingStatistics -Target $publicDnsServers -Count $pingCount -SourceAddress $sourceIP)) {
         if ($result.Received -gt 0) {
             Write-Host "[OK] $($result.Target) - $($result.Average) ms" -ForegroundColor Green
             $testResults.PublicDNS += @{ Server = $result.Target; Status = "Success"; AvgResponseTime = $result.Average }
@@ -472,18 +577,17 @@ function Test-NetworkConnectivity {
     }
 
     # 3. Test Local DNS Servers
-    if ($ipConfig.DnsServer -and $ipConfig.DnsServer.ServerAddresses) {
-        Write-Host "`nTesting Local DNS servers..." -ForegroundColor Yellow
-        
-        $localServers = @($ipConfig.DnsServer.ServerAddresses | Where-Object { Test-ValidIPAddress -IPAddress $_ })
+    $localServers = @($ipConfig.DnsServer.ServerAddresses | Where-Object { $_ -and (Test-ValidIPAddress -IPAddress $_) })
+    if ($localServers.Count) {
+        Write-Host "`nTesting this adapter's DNS servers" -ForegroundColor Yellow
         if ($localServers.Count) {
-            foreach ($result in @(Get-IPv4PingStatistics -Target $localServers -Count $pingCount)) {
+            foreach ($result in @(Get-IPv4PingStatistics -Target $localServers -Count $pingCount -SourceAddress $sourceIP)) {
                 if ($result.Received -gt 0) {
                     Write-Host "[OK] $($result.Target) - $($result.Average) ms" -ForegroundColor Green
                     $testResults.LocalDNS += @{ Server = $result.Target; Status = "Success"; AvgResponseTime = $result.Average }
                 } else {
                     # Many DNS servers do not answer pings; the resolution test below is what counts.
-                    Write-Host "[FAIL] $($result.Target) - No reply to ping" -ForegroundColor Red
+                    Write-Host "[WARN] $($result.Target) - No reply to ping (many DNS servers do not answer pings)" -ForegroundColor Yellow
                     $testResults.LocalDNS += @{ Server = $result.Target; Status = "Failed"; Error = 'No reply' }
                 }
             }
@@ -492,18 +596,32 @@ function Test-NetworkConnectivity {
 
     # 4. Test DNS Resolution
     if (-not $QuickTest) {
-        Write-Host "`nTesting DNS resolution..." -ForegroundColor Yellow
+        Write-Host "`nTesting DNS resolution" -ForegroundColor Yellow
         
+        # Ask this adapter's own DNS servers, in order, as Windows does; without any, the system resolver.
+        $resolvers = @($ipConfig.DnsServer.ServerAddresses | Where-Object { Test-ValidIPAddress -IPAddress $_ })
+        if ($resolvers.Count) { Write-Host "Using this adapter's DNS servers: $($resolvers -join ', ')" -ForegroundColor Gray }
+        else { Write-Host "This adapter has no DNS servers of its own; using the system resolver." -ForegroundColor Gray }
         $testDomains = @("google.com", "cloudflare.com")
         foreach ($domain in $testDomains) {
             try {
-                $resolveResult = Resolve-DnsName -Name $domain -ErrorAction Stop
-                if ($resolveResult) {
-                    $resolvedIPs = $resolveResult | Where-Object { $_.Type -eq 'A' } | Select-Object -ExpandProperty IPAddress
-                    if ($resolvedIPs) {
-                        Write-Host "[OK] $domain -> $($resolvedIPs -join ', ')" -ForegroundColor Green
-                        $testResults.DNSResolution += @{ Domain = $domain; Status = "Success"; IPs = $resolvedIPs }
-                    }
+                # -DnsOnly: an answer from the hosts file or NetBIOS does not prove that DNS works.
+                $answer = $null
+                $lastError = $null
+                foreach ($server in @(if ($resolvers.Count) { $resolvers } else { $null })) {
+                    $query = @{ Name = $domain; Type = 'A'; DnsOnly = $true; ErrorAction = 'Stop' }
+                    if ($server) { $query.Server = $server }
+                    try { $answer = @(Resolve-DnsName @query); break } catch { $lastError = $_ }
+                }
+                if ($null -eq $answer) { throw $lastError }
+                $resolvedIPs = @($answer | Where-Object { $_.Type -eq 'A' } | ForEach-Object { $_.IPAddress })
+                if ($resolvedIPs.Count) {
+                    Write-Host "[OK] $domain -> $($resolvedIPs -join ', ')" -ForegroundColor Green
+                    $testResults.DNSResolution += @{ Domain = $domain; Status = "Success"; IPs = $resolvedIPs }
+                } else {
+                    Write-Host "[FAIL] $domain - No IPv4 address in the answer" -ForegroundColor Red
+                    $testResults.DNSResolution += @{ Domain = $domain; Status = "Failed"; Error = 'No A record' }
+                    $testResults.OverallSuccess = $false
                 }
             } catch {
                 Write-Host "[FAIL] $domain - Resolution failed" -ForegroundColor Red
@@ -513,7 +631,10 @@ function Test-NetworkConnectivity {
         }
     }
 
-    # 5. Summary
+    # 5. IPv6. Many networks offer none, so it informs but does not decide the overall result.
+    $ipv6Status = if ($ipConfig.InterfaceIndex) { Test-IPv6Connectivity -InterfaceIndex ([int]$ipConfig.InterfaceIndex) -QuickTest $QuickTest } else { $null }
+
+    # 6. Summary
     Write-Host ""
     Write-Host ("="*50) -ForegroundColor Cyan
     Write-Host "Network Test Summary for $InterfaceName" -ForegroundColor Cyan
@@ -534,13 +655,19 @@ function Test-NetworkConnectivity {
     }
 
     # DNS summary  
-    $dnsSuccess = ($testResults.PublicDNS + $testResults.LocalDNS | Where-Object { $_.Status -eq "Success" }).Count
-    $dnsTotal = ($testResults.PublicDNS + $testResults.LocalDNS).Count
+    # @(): in Windows PowerShell 5.1 one matching hashtable would count its keys instead.
+    $dnsSuccess = @(@($testResults.PublicDNS) + @($testResults.LocalDNS) | Where-Object { $_.Status -eq "Success" }).Count
+    $dnsTotal = @(@($testResults.PublicDNS) + @($testResults.LocalDNS)).Count
+    $resolutionWorks = @($testResults.DNSResolution | Where-Object { $_.Status -eq "Success" }).Count -gt 0
     if ($dnsTotal -gt 0) {
         $totalTests++
-        if ($dnsSuccess -gt 0) { 
+        if ($dnsSuccess -gt 0) {
             $successCount++
             Write-Host "DNS Connectivity: [PASS] ($dnsSuccess/$dnsTotal servers)" -ForegroundColor Green
+        } elseif ($resolutionWorks) {
+            # Networks that block ping still resolve names; that is what DNS is for.
+            $successCount++
+            Write-Host "DNS Connectivity: [WARN] no server answered a ping, but names resolve (ping is probably blocked)" -ForegroundColor Yellow
         } else {
             Write-Host "DNS Connectivity: [FAIL] (0/$dnsTotal servers)" -ForegroundColor Red
         }
@@ -549,7 +676,7 @@ function Test-NetworkConnectivity {
     # DNS Resolution summary
     if ($testResults.DNSResolution.Count -gt 0) {
         $totalTests++
-        $resolutionSuccess = ($testResults.DNSResolution | Where-Object { $_.Status -eq "Success" }).Count
+        $resolutionSuccess = @($testResults.DNSResolution | Where-Object { $_.Status -eq "Success" }).Count
         if ($resolutionSuccess -gt 0) {
             $successCount++
             Write-Host "DNS Resolution: [PASS] ($resolutionSuccess/$($testResults.DNSResolution.Count) domains)" -ForegroundColor Green
@@ -558,6 +685,14 @@ function Test-NetworkConnectivity {
         }
     }
     
+    switch ($ipv6Status) {
+        'Works' { Write-Host "IPv6: [PASS]" -ForegroundColor Green }
+        'NoInternet' { Write-Host "IPv6: [WARN] set up, but the internet is not reachable over IPv6; apps fall back to IPv4, sometimes after a delay" -ForegroundColor Yellow }
+        'LocalOnly' { Write-Host "IPv6: [INFO] local network only" -ForegroundColor Gray }
+        'Unavailable' { Write-Host "IPv6: [INFO] not offered by this network" -ForegroundColor Gray }
+        'Off' { Write-Host "IPv6: [INFO] turned off for this adapter" -ForegroundColor Gray }
+    }
+
     # MTU Detection (if gateway test passed)
     if (-not $QuickTest -and $testResults.Gateway -and $testResults.Gateway.Status -eq "Success") {
         Write-Host ""
@@ -584,6 +719,11 @@ function Test-NetworkConnectivity {
     } else {
         Write-Host ""
         Write-Host "Overall Result: [NETWORK ISSUES DETECTED]" -ForegroundColor Red
+        if (-not $gateway) {
+            # Host-only, direct-cable and some VPN adapters have no gateway on purpose.
+            Write-Host "This adapter has no default gateway, so it reaches only its own network. That is normal for" -ForegroundColor Gray
+            Write-Host "host-only, direct-cable and some VPN adapters; the internet is then reached through another adapter." -ForegroundColor Gray
+        }
         Write-LogMessage -Message "Network connectivity test FAILED for interface $InterfaceName" -Level "WARN"
     }
 
@@ -599,24 +739,24 @@ function Invoke-DNSLookup {
     Write-Host "=== DNS Lookup ===" -ForegroundColor Cyan
     Write-Host ""
 
-    $hostName = (Read-Host "Enter hostname or IP to resolve").Trim()
+    $hostName = Read-ToolInput -Prompt "Enter hostname or IP to resolve" -Kind Host
     if ([string]::IsNullOrWhiteSpace($hostName)) {
         Write-Host "DNS lookup cancelled: no host entered." -ForegroundColor Yellow
         return
     }
 
-    $recordInput = (Read-Host "Record type (A, AAAA, CNAME, MX, NS, PTR, TXT; default: A)").Trim().ToUpper()
+    $recordInput = (Read-Host "Record type (A, AAAA, CNAME, MX, NS, PTR, SOA, SRV, TXT; default: A)").Trim().ToUpper()
     if ([string]::IsNullOrWhiteSpace($recordInput)) {
         $recordInput = "A"
     }
 
-    $validTypes = @("A", "AAAA", "CNAME", "MX", "NS", "PTR", "TXT")
+    $validTypes = @("A", "AAAA", "CNAME", "MX", "NS", "PTR", "SOA", "SRV", "TXT")
     if ($recordInput -notin $validTypes) {
         Write-Host "Invalid record type '$recordInput'. Using A." -ForegroundColor Yellow
         $recordInput = "A"
     }
 
-    $serverInput = (Read-Host "DNS server [Enter=system default, or IPv4 address]").Trim()
+    $serverInput = Read-ToolInput -Prompt "DNS server [Enter=system default, or an IPv4 or IPv6 address]" -Kind DnsServer
 
     try {
         $params = @{
@@ -626,15 +766,15 @@ function Invoke-DNSLookup {
         }
 
         if (-not [string]::IsNullOrWhiteSpace($serverInput)) {
-            if (-not (Test-ValidDNSServer -DNSServer $serverInput)) {
-                Write-Host "Invalid DNS server IPv4 address: $serverInput" -ForegroundColor Red
+            if (-not (Test-ValidDnsServerAddress -Address $serverInput)) {
+                Write-Host "Not a usable DNS server address: $serverInput" -ForegroundColor Red
                 return
             }
             $params["Server"] = $serverInput
         }
 
         Write-Host ""
-        Write-Host "Resolving $hostName ($recordInput)..." -ForegroundColor Yellow
+        Write-Host "Resolving $hostName ($recordInput)" -ForegroundColor Yellow
         $results = Resolve-DnsName @params
 
         if (-not $results) {
@@ -661,7 +801,7 @@ function Invoke-Traceroute {
     Write-Host "=== Traceroute ===" -ForegroundColor Cyan
     Write-Host ""
 
-    $target = (Read-Host "Enter hostname or IP to trace").Trim()
+    $target = Read-ToolInput -Prompt "Enter hostname or IP to trace" -Kind Host
     if ([string]::IsNullOrWhiteSpace($target)) {
         Write-Host "Traceroute cancelled: no target entered." -ForegroundColor Yellow
         return
@@ -676,8 +816,11 @@ function Invoke-Traceroute {
         }
     }
 
+    # An address decides the IP version itself; for a name, ask.
+    $version = if (Test-ValidIPv6Address -IPAddress $target) { "-6" } elseif (Test-ValidIPAddress -IPAddress $target) { "-4" }
+        elseif ((Read-Host "IP version for this name (4 or 6, default: 4)").Trim() -eq "6") { "-6" } else { "-4" }
     $resolveInput = (Read-Host "Resolve hop hostnames? (y/n, default: n)").Trim().ToLower()
-    $tracertArgs = @("-h", $maxHops.ToString())
+    $tracertArgs = @($version, "-h", $maxHops.ToString())
     if ($resolveInput -ne "y") {
         $tracertArgs += "-d"
     }
@@ -685,7 +828,7 @@ function Invoke-Traceroute {
 
     try {
         Write-Host ""
-        Write-Host "Tracing route to $target..." -ForegroundColor Yellow
+        Write-Host "Tracing route to $target" -ForegroundColor Yellow
         Write-LogMessage -Message "Traceroute started for $target with max hops $maxHops" -Level "INFO"
         & tracert.exe @tracertArgs
         Write-LogMessage -Message "Traceroute completed for $target" -Level "INFO"
@@ -695,7 +838,28 @@ function Invoke-Traceroute {
     }
 }
 
+function Get-HostIPAddresses {
+    <# .SYNOPSIS
+        The IPv4 and IPv6 addresses of a host name, or the address itself. Empty when it does not resolve.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$ComputerName)
+    $parsed = $null
+    if ([System.Net.IPAddress]::TryParse($ComputerName, [ref]$parsed)) { return $parsed }
+    try {
+        return @([System.Net.Dns]::GetHostAddresses($ComputerName) | Where-Object {
+            $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -or $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6 })
+    } catch {
+        Write-LogMessage -Message "Could not resolve ${ComputerName}: $($_.Exception.Message)" -Level "DEBUG"
+        return
+    }
+}
+
 function Test-TcpPort {
+    <# .SYNOPSIS
+        Whether a TCP port accepts connections. Tries the host's IPv6 and IPv4 addresses in the
+        order DNS gives them, within one timeout: a TcpClient made without an address family is
+        IPv4-only in Windows PowerShell 5.1.
+    #>
     [CmdletBinding()]
     [OutputType([bool])]
     param (
@@ -711,20 +875,22 @@ function Test-TcpPort {
         [int]$TimeoutMs = 2000
     )
 
-    $tcpClient = New-Object System.Net.Sockets.TcpClient
-    try {
-        $connectTask = $tcpClient.ConnectAsync($ComputerName, $Port)
-        if (-not $connectTask.Wait($TimeoutMs)) {
-            return $false
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+    foreach ($address in @(Get-HostIPAddresses -ComputerName $ComputerName | Select-Object -First 4)) {
+        $remaining = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
+        if ($remaining -le 0) { break }
+        $tcpClient = New-Object System.Net.Sockets.TcpClient -ArgumentList $address.AddressFamily
+        try {
+            $connectTask = $tcpClient.ConnectAsync($address, $Port)
+            if ($connectTask.Wait($remaining) -and $tcpClient.Connected) { return $true }
+        } catch {
+            Write-LogMessage -Message "TCP connect to ${address}:$Port failed: $($_.Exception.Message)" -Level "DEBUG"
+        } finally {
+            $tcpClient.Close()
+            $tcpClient.Dispose()
         }
-
-        return $tcpClient.Connected
-    } catch {
-        return $false
-    } finally {
-        $tcpClient.Close()
-        $tcpClient.Dispose()
     }
+    return $false
 }
 
 function Invoke-PortCheck {
@@ -735,7 +901,7 @@ function Invoke-PortCheck {
     Write-Host "=== TCP Port Check ===" -ForegroundColor Cyan
     Write-Host ""
 
-    $target = (Read-Host "Enter hostname or IP").Trim()
+    $target = Read-ToolInput -Prompt "Enter hostname or IP" -Kind Host
     if ([string]::IsNullOrWhiteSpace($target)) {
         Write-Host "Port check cancelled: no target entered." -ForegroundColor Yellow
         return
@@ -762,7 +928,7 @@ function Invoke-PortCheck {
     }
 
     Write-Host ""
-    Write-Host "Checking TCP ports on $target..." -ForegroundColor Yellow
+    Write-Host "Checking TCP ports on $target" -ForegroundColor Yellow
     foreach ($port in ($ports | Sort-Object -Unique)) {
         $isOpen = Test-TcpPort -ComputerName $target -Port $port -TimeoutMs 2000
         if ($isOpen) {
@@ -773,6 +939,31 @@ function Invoke-PortCheck {
     }
 
     Write-LogMessage -Message "TCP port check completed for $target ($($ports -join ', '))" -Level "INFO"
+}
+
+function Get-NeighborEntries {
+    <#
+    .SYNOPSIS
+        The IPv4 (ARP) and IPv6 neighbors Windows knows, without multicast, broadcast and empty
+        entries. Family is IPv4, IPv6 or Both.
+    #>
+    param ([string]$InterfaceName, [ValidateSet('IPv4', 'IPv6', 'Both')][string]$Family = 'Both')
+    $families = if ($Family -eq 'Both') { @('IPv4', 'IPv6') } else { @($Family) }
+    $entries = foreach ($addressFamily in $families) {
+        Get-NetNeighbor -AddressFamily $addressFamily -ErrorAction SilentlyContinue | Where-Object {
+            $ip = [string]$_.IPAddress
+            $mac = [string]$_.LinkLayerAddress
+            $mac -and $mac -notmatch '^(00-?){5}00$' -and $mac -notmatch '^(FF-?){5}FF$' -and
+            $ip -notmatch '^(22[4-9]|23\d)\.' -and $ip -ne '255.255.255.255' -and $ip -notmatch '^ff[0-9a-f]{2}:' -and
+            [string]$_.State -ne 'Unreachable'
+        }
+    }
+    if ($InterfaceName) { $entries = @($entries | Where-Object { $_.InterfaceAlias -eq $InterfaceName }) }
+    $sortKey = {
+        $parsed = $null
+        if ([System.Net.IPAddress]::TryParse((([string]$_.IPAddress) -split '%')[0], [ref]$parsed)) { ($parsed.GetAddressBytes() | ForEach-Object { '{0:x2}' -f $_ }) -join '' } else { [string]$_.IPAddress }
+    }
+    return @($entries | Sort-Object InterfaceAlias, @{ Expression = { [int]([string]$_.IPAddress -match ':') } }, @{ Expression = $sortKey })
 }
 
 function Show-ARPTable {
@@ -786,26 +977,18 @@ function Show-ARPTable {
     Write-Host ""
 
     try {
-        $neighbors = Get-NetNeighbor -AddressFamily IPv4 -ErrorAction Stop |
-            Where-Object {
-                $_.IPAddress -notlike "224.*" -and
-                $_.IPAddress -ne "255.255.255.255" -and
-                -not [string]::IsNullOrWhiteSpace($_.LinkLayerAddress)
-            }
-
+        $neighbors = @(Get-NeighborEntries -InterfaceName $InterfaceName -Family Both)
         if ($InterfaceName) {
-            $neighbors = $neighbors | Where-Object { $_.InterfaceAlias -eq $InterfaceName }
             Write-Host "Interface: $InterfaceName" -ForegroundColor Yellow
             Write-Host ""
         }
 
-        if (-not $neighbors) {
-            Write-Host "No IPv4 neighbor entries found." -ForegroundColor Yellow
+        if (-not $neighbors.Count) {
+            Write-Host "No IPv4 or IPv6 neighbor entries found." -ForegroundColor Yellow
             return
         }
 
         $neighbors |
-            Sort-Object InterfaceAlias, IPAddress |
             Select-Object InterfaceAlias, IPAddress, LinkLayerAddress, State |
             Format-Table -AutoSize
 
@@ -890,6 +1073,14 @@ function Invoke-MACVendorLookup {
             
             Write-Host "`r                                    `r" -NoNewline  # Clear the line
             
+            if ($vendor -eq 'Locally administered') {
+                Write-Host "  [i] " -NoNewline -ForegroundColor Cyan
+                Write-Host "Locally administered address" -ForegroundColor White
+                Write-Host "  Windows or software chose it (a random Wi-Fi address, or a virtual or VPN adapter)," -ForegroundColor DarkGray
+                Write-Host "  so no vendor is registered for it. Nothing was looked up online." -ForegroundColor DarkGray
+                Write-LogMessage -Message "MAC vendor lookup: locally administered address, not looked up" -Level "DEBUG"
+                return
+            }
             if ($vendor -in @("Unknown", "Lookup Failed", "Invalid MAC", "Unknown Vendor")) {
                 Write-Host "  [!] " -NoNewline -ForegroundColor Yellow
                 Write-Host "Vendor: " -NoNewline -ForegroundColor Gray
@@ -937,5 +1128,91 @@ function Invoke-MACVendorLookup {
     Write-Host "`n[ERROR] Maximum attempts ($maxAttempts) exceeded" -ForegroundColor Red
     Write-Host "  Returning to main menu" -ForegroundColor Yellow
     Write-LogMessage -Message "MAC vendor lookup failed: max attempts exceeded" -Level "WARN"
+}
+
+#endregion
+
+#region Tool input history
+
+function Test-ToolHistoryValue {
+    <# .SYNOPSIS
+        Whether a text can go into the tool history: one line of at most 255 characters. Pure function.
+    #>
+    param ($Value)
+    return ($Value -is [string] -and $Value -match '^[^\x00-\x1f]{1,255}$' -and $Value.Trim() -eq $Value)
+}
+
+function Get-ToolHistory {
+    <#
+    .SYNOPSIS
+        The values typed earlier in the network tools, most recent first. Kind is Host (host names
+        and addresses), DnsServer or Ports. Empty when there are none or the file cannot be read.
+    .DESCRIPTION
+        The history stays on this PC (tool_history.json in the data folder). Deleting all local
+        data removes it, and the data export includes it.
+    #>
+    param (
+        [Parameter(Mandatory=$true)][ValidateSet('Host', 'DnsServer', 'Ports')][string]$Kind,
+        [string]$Path = $script:ToolHistoryPath
+    )
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return @() }
+    try { $stored = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop }
+    catch {
+        Write-LogMessage -Message "Tool history could not be read: $($_.Exception.Message)" -Level "DEBUG"
+        return @()
+    }
+    if (-not $stored -or -not $stored.PSObject.Properties[$Kind]) { return @() }
+    return @(@($stored.$Kind) | Where-Object { Test-ToolHistoryValue -Value $_ } | Select-Object -First 10)
+}
+
+function Add-ToolHistory {
+    <# .SYNOPSIS
+        Puts a value first in the tool history of its kind, which keeps the last 10 different ones.
+        Never fails: the history is a convenience.
+    #>
+    param (
+        [Parameter(Mandatory=$true)][ValidateSet('Host', 'DnsServer', 'Ports')][string]$Kind,
+        [string]$Value,
+        [string]$Path = $script:ToolHistoryPath
+    )
+    $Value = ([string]$Value).Trim()
+    if (-not $Path -or -not (Test-ToolHistoryValue -Value $Value)) { return }
+    try {
+        $history = [ordered]@{}
+        foreach ($name in @('Host', 'DnsServer', 'Ports')) { $history[$name] = @(Get-ToolHistory -Kind $name -Path $Path) }
+        $history[$Kind] = @(@($Value) + @($history[$Kind] | Where-Object { $_ -ine $Value }) | Select-Object -First 10)
+        $json = ConvertTo-Json -InputObject ([pscustomobject]$history) -Depth 3
+        Write-IPProfileFile -Path $Path -Json $json
+    } catch {
+        Write-LogMessage -Message "Tool history not saved: $($_.Exception.Message)" -Level "DEBUG"
+    }
+}
+
+function Resolve-ToolHistoryChoice {
+    <# .SYNOPSIS
+        A console answer, where 1 to 9 picks that recent value when there is one. Pure function.
+    #>
+    param ([string]$Text, [string[]]$History = @())
+    $answer = ([string]$Text).Trim()
+    if ($answer -match '^[1-9]$' -and [int]$answer -le @($History).Count) { return @($History)[[int]$answer - 1] }
+    return $answer
+}
+
+function Read-ToolInput {
+    <#
+    .SYNOPSIS
+        Asks for a host name, address or DNS server in the console and lists the recent ones,
+        which a number picks. Returns the answer (empty when nothing was entered) and remembers it.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$Prompt, [Parameter(Mandatory=$true)][ValidateSet('Host', 'DnsServer')][string]$Kind)
+    $recent = @(Get-ToolHistory -Kind $Kind | Select-Object -First 5)
+    if ($recent.Count) {
+        $list = for ($i = 0; $i -lt $recent.Count; $i++) { "[$($i + 1)] $($recent[$i])" }
+        Write-Host "Recent: $($list -join '  ')" -ForegroundColor DarkGray
+        $Prompt += " (or 1-$($recent.Count) for a recent one)"
+    }
+    $answer = Resolve-ToolHistoryChoice -Text (Read-Host $Prompt) -History $recent
+    if ($answer) { Add-ToolHistory -Kind $Kind -Value $answer }
+    return $answer
 }
 #endregion

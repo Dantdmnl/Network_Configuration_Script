@@ -96,6 +96,21 @@ function Test-ValidSubnetMask {
     return $false
 }
 
+function Get-AdapterNameProblem {
+    <#
+    .SYNOPSIS
+        Why the network settings of an adapter with this name cannot be changed safely, or an empty
+        string. Windows' network commands read [ ] * ? as a pattern in some places and literally in
+        others, so a change could fail halfway or reach another adapter. Renaming the adapter
+        removes the problem. Pure function.
+    #>
+    param ([string]$Name)
+    if ([string]$Name -match '[\[\]\*\?`]') {
+        return "The name '$Name' contains [ ] * ? or ``, which Windows' network commands read as a pattern. Rename the adapter first (without those characters); then its settings can be changed safely."
+    }
+    return ''
+}
+
 function Test-ValidInterfaceName {
     <#
     .SYNOPSIS
@@ -127,7 +142,8 @@ function Get-NetworkAdapterSafe {
     )
 
     try {
-        $adapter = Get-NetAdapter -Name $InterfaceName -ErrorAction Stop
+        # Escaped: Get-NetAdapter reads [ ] * ? in a name as a pattern.
+        $adapter = Get-NetAdapter -Name ([System.Management.Automation.WildcardPattern]::Escape($InterfaceName)) -ErrorAction Stop | Select-Object -First 1
         if ($RequireUp -and $adapter.Status -ne "Up") {
             return $null
         }
@@ -276,6 +292,18 @@ function Get-SuggestedGateway {
 # Subnet Calculator Function
 # Inspired by various PowerShell subnet calculator implementations from the community
 # This function provides comprehensive subnet calculations for network planning
+function Test-ValidDnsServerAddress {
+    <# .SYNOPSIS
+        A DNS server for a lookup: a usable IPv4 address or a unicast IPv6 address. Pure function
+        apart from the IPv4 validator.
+    #>
+    param ([string]$Address)
+    if (Test-ValidDNSServer -DNSServer $Address) { return $true }
+    if (-not (Test-ValidIPv6Address -IPAddress $Address)) { return $false }
+    $type = (Get-IPv6NetworkDetails -IPAddress $Address -PrefixLength 128).Type
+    return ($type -notin @('Unspecified', 'Multicast'))
+}
+
 function Invoke-SubnetCalculator {
     [CmdletBinding()]
     param (
@@ -335,24 +363,38 @@ function Invoke-SubnetCalculator {
     # Interactive mode if parameters not provided
     if (-not $IPAddress) {
         for ($attempt = 1; $attempt -le 3; $attempt++) {
-            $IPAddress = (Read-Host "Enter IP Address (blank to cancel, e.g., 192.168.1.10)").Trim()
+            $IPAddress = (Read-Host "Enter an IPv4 or IPv6 address (blank to cancel, e.g., 192.168.1.10 or 2001:db8::10)").Trim()
             if ([string]::IsNullOrWhiteSpace($IPAddress)) {
                 Write-Host "Subnet calculation cancelled." -ForegroundColor Yellow
                 return
             }
 
-            if (Test-ValidIPAddress -IPAddress $IPAddress) {
+            if ((Test-ValidIPAddress -IPAddress $IPAddress) -or (Test-ValidIPv6Address -IPAddress $IPAddress)) {
                 break
             }
 
-            Write-Host "Invalid IP address. Please enter a valid IPv4 address." -ForegroundColor Red
+            Write-Host "Invalid IP address. Please enter a valid IPv4 or IPv6 address." -ForegroundColor Red
             if ($attempt -eq 3) {
                 Write-Host "Maximum attempts reached. Returning to main menu." -ForegroundColor Yellow
                 return
             }
         }
-    } elseif (-not (Test-ValidIPAddress -IPAddress $IPAddress)) {
-        Write-Host "Invalid IP address. Please enter a valid IPv4 address." -ForegroundColor Red
+    } elseif (-not (Test-ValidIPAddress -IPAddress $IPAddress) -and -not (Test-ValidIPv6Address -IPAddress $IPAddress)) {
+        Write-Host "Invalid IP address. Please enter a valid IPv4 or IPv6 address." -ForegroundColor Red
+        return
+    }
+
+    if (Test-ValidIPv6Address -IPAddress $IPAddress) {
+        $v6Prefix = if ($CIDR) { Get-IPv6PrefixLength -Text ([string]$CIDR) } else { $null }
+        for ($attempt = 1; $null -eq $v6Prefix -and $attempt -le 3; $attempt++) {
+            $prefixInput = (Read-Host "Enter the prefix length (0-128, default: 64)").Trim()
+            $v6Prefix = if ($prefixInput) { Get-IPv6PrefixLength -Text $prefixInput } else { 64 }
+            if ($null -eq $v6Prefix) { Write-Host "Use a prefix length from 0 to 128, such as 64 or /48." -ForegroundColor Red }
+        }
+        if ($null -eq $v6Prefix) { Write-Host "Maximum attempts reached. Returning to main menu." -ForegroundColor Yellow; return }
+        Write-IPv6SubnetDetails -IPAddress $IPAddress -PrefixLength $v6Prefix
+        Write-Host ""
+        Write-Host ("="*70) -ForegroundColor Cyan
         return
     }
 
@@ -575,5 +617,35 @@ function Invoke-SubnetCalculator {
         Write-Host "Error during subnet calculation: $_" -ForegroundColor Red
         Write-LogMessage -Message "Error during subnet calculation: $_" -Level "ERROR"
     }
+}
+
+function Get-DnsServerPresets {
+    <# .SYNOPSIS
+        Well-known public DNS services, to fill in DNS servers quickly: Name, IPv4 and IPv6 (two
+        servers each). Choosing one sends nothing anywhere; it only fills in the fields. Pure function.
+    #>
+    return @(
+        [pscustomobject]@{ Name = 'Cloudflare'; IPv4 = @('1.1.1.1', '1.0.0.1'); IPv6 = @('2606:4700:4700::1111', '2606:4700:4700::1001') },
+        [pscustomobject]@{ Name = 'Google'; IPv4 = @('8.8.8.8', '8.8.4.4'); IPv6 = @('2001:4860:4860::8888', '2001:4860:4860::8844') },
+        [pscustomobject]@{ Name = 'Quad9'; IPv4 = @('9.9.9.9', '149.112.112.112'); IPv6 = @('2620:fe::fe', '2620:fe::9') },
+        [pscustomobject]@{ Name = 'OpenDNS'; IPv4 = @('208.67.222.222', '208.67.220.220'); IPv6 = @('2620:119:35::35', '2620:119:53::53') }
+    )
+}
+
+function Get-DnsServerPreset {
+    <# .SYNOPSIS
+        The DNS service with this name (any case, see Get-DnsServerPresets), or $null. Pure function.
+    #>
+    param ([string]$Name)
+    $wanted = ([string]$Name).Trim()
+    if (-not $wanted) { return $null }
+    return @(Get-DnsServerPresets | Where-Object { $_.Name -ieq $wanted })[0]
+}
+
+function Get-DnsServerPresetNames {
+    <# .SYNOPSIS
+        The names of the DNS services in lower case, for console prompts. Pure function.
+    #>
+    return ((Get-DnsServerPresets | ForEach-Object { $_.Name.ToLowerInvariant() }) -join ', ')
 }
 #endregion

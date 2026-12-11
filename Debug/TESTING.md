@@ -26,7 +26,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Debug\test_regression.ps1
 
 `.\scripts\check.ps1` runs this suite together with the build and version checks, like CI. The tests read the built `Network_Configuration.ps1`, so run `.\scripts\build.ps1` after changing `src/`.
 
-The runner uses Windows PowerShell 5.1, Pester 3.4 or 4.x, and PSScriptAnalyzer. CI installs pinned Pester 4.10.1 and PSScriptAnalyzer 1.25.0. Each suite runs in a separate process, with a five-minute timeout and a nonzero exit status on failure. Missing dependencies, missing suites, empty Pester suites, skipped or pending tests, crashes, and timeouts fail the run. The runner continues collecting results after individual failures.
+The runner uses Windows PowerShell 5.1, Pester 3.4 or 4.x, and PSScriptAnalyzer. CI installs pinned Pester 4.10.1 and PSScriptAnalyzer 1.25.0. Each suite runs in a separate process with a nonzero exit status on failure. The suites run at the same time (`-Sequential` runs one at a time) and each has a five-minute timeout from its own start. Missing dependencies, missing suites, empty Pester suites, skipped or pending tests, crashes, and timeouts fail the run. The runner continues collecting results after individual failures.
+
+`-Coverage` (also on `.\scripts\check.ps1`) measures Pester command coverage, as CI does. Coverage sets a breakpoint on every command of the function library, which makes each Pester suite take minutes instead of seconds, so local runs leave it out unless asked; with it the timeout is fifteen minutes.
 
 ## Coverage
 
@@ -42,7 +44,7 @@ The suite includes existing privacy, updater, network math, export, profiles, an
 
 Networking and external-service boundaries are mocked. Tests do not change real adapter settings. Filesystem cases use isolated fixtures beneath the ignored `Debug/test-results` directory.
 
-Results include `summary.json`, per-suite logs, Pester JSON and JUnit XML. Pester command coverage uses a generated function-only copy of the application, preserving original line numbers. Startup and the interactive menu loop are excluded from execution. The two window layouts (`15-gui-fluent.ps1`, `16-gui-winforms.ps1`) are loaded from a separate file that coverage does not measure: they are checked with the window checklist below. Coverage counts describe commands exercised by those Pester suites; they are not a claim of complete behavioral coverage. Standalone regressions exercise additional code without contributing to those counts.
+Results include `summary.json`, per-suite logs, Pester JSON and JUnit XML. Pester command coverage (with `-Coverage`) uses a generated function-only copy of the application, preserving original line numbers. Startup and the interactive menu loop are excluded from execution. The two window layouts (`20-gui-fluent.ps1`, `21-gui-winforms.ps1`) are loaded from a separate file that coverage does not measure: they are checked with the window checklist below. Coverage counts describe commands exercised by those Pester suites; they are not a claim of complete behavioral coverage. Standalone regressions exercise additional code without contributing to those counts.
 
 ## Release validation
 
@@ -78,6 +80,16 @@ Status reflects user-provided guest transcripts as of 2026-10-06. **Confirmed** 
 | Failed DHCP renewal and manual DNS recovery | Pending | Exercise failed renewal and static-apply recovery with a manual DNS override. |
 | Duplicate addresses, reconnects, and slow DAD | Pending | Verify failure/recovery and absence of false success banners. |
 | IPv6 DNS preservation | Pending | Compare before/after static apply, DHCP conversion, and recovery. |
+| Static IPv6 | Pending | On a network with router advertisements: apply a static ULA with gateway `fe80::1` and IPv6 DNS; check `Get-NetIPAddress -AddressFamily IPv6` in both stores (one manual address, link-local kept, SLAAC and temporary addresses gone), `Get-NetIPInterface -AddressFamily IPv6` (RouterDiscovery and Dhcp Disabled), one NetMgmt `::/0` route, and the DNS servers. IPv4 must be unchanged. |
+| IPv6 back to automatic | Pending | From static IPv6: router discovery and DHCPv6 Enabled, the manual address and NetMgmt route gone, SLAAC and temporary addresses back within seconds, IPv6 DNS reset. On a network without IPv6: success with only link-local. |
+| IPv6 on and off | Pending | Turn off: `Get-NetAdapterBinding -ComponentID ms_tcpip6` Disabled, IPv4 still works, the details say IPv6 is turned off. Turn on: binding Enabled and addresses return. |
+| IPv6 recovery | Pending | Force a failure (for example a static address another host already uses, so DAD reports Duplicate) and verify the previous IPv6 addresses, routes, router discovery and DNS return in both stores. |
+| IPv6 in profiles | Pending | Save a profile from an adapter with static IPv6 (`4`), apply it to another adapter, and verify IPv4 then IPv6 apply; a profile without IPv6 leaves IPv6 unchanged. |
+| IPv6 after reboot | Pending | Static IPv6, gateway and DNS remain after a reboot; a turned-off binding stays off. |
+| Wi-Fi details | Pending | On a Wi-Fi adapter (Windows 11 24H2 or later with location access, and once without it): the details and console `W` show SSID, signal with RSSI in dBm, generation, band and channel, BSSID, security and rates matching `netsh wlan show interfaces`; without location access the details explain how to turn it on instead of showing *Not connected*. Repeat once in another display language if possible. |
+| Wi-Fi networks and report | Pending | Wi-Fi networks scans (the list changes when an access point is switched off and the tool run again), marks the connected BSSID and counts channels; on a PC without Wi-Fi it says so. Wi-Fi report opens `wlan-report-latest.html` in the browser. |
+| Static IP on Wi-Fi | Pending | Configure IP on a Wi-Fi adapter shows the note that a static address applies on every network; console `1` prints it before the prompts. |
+| DHCPv6 renewal | Pending | On a network with a stateful DHCPv6 server: Renew lease (window) and `7` then `4` (console) succeed and the DHCPv6 address stays. On a network with only router advertisements: Renew lease is not offered for an adapter with static IPv4. Note how long `ipconfig /renew6` takes when no DHCPv6 server answers (the script stops it after 30 seconds). |
 
 ### Window checklist
 
@@ -87,9 +99,11 @@ Run after changing the window parts, in each look: *Modern* with PowerShell 7.5+
 | --- | --- |
 | First launch | With no consent or preferences file: the console offers [1] GUI / [2] CLI; GUI opens the setup window (logging, startup, look, adapter, desktop shortcut), CLI walks the same four steps; Cancel saves nothing and the next start asks again |
 | Startup choice | Later starts offer [1] GUI / [2] CLI without a follow-up question; 3 and 4 open the GUI or CLI and are remembered; `-StartupMode GUI` and `CLI` skip the question; the console window hides while the window is open and returns with Switch to console |
-| Startup window | The small startup window shows while adapters load, stays up across the relaunch into another PowerShell, closes when the main window appears, and the main window comes to the front |
+| Startup window | The startup window lists each step with a check mark and its time, and the current one with a spinner; it stays up across the relaunch into another PowerShell and then lists that one's steps too; it closes when the main window appears, and the main window comes to the front. With logging on, the log has a `Startup:` line per step |
+| Menu texts | Items that open a dialog asking for something end in *...*; Traffic monitor, Wi-Fi networks, Wi-Fi report and Flush DNS cache do not, and progress texts in the status bar and Activity have no trailing *...* |
 | Host switching | Windows 11 style relaunches in PowerShell 7.5+; Classic started from PowerShell 7 relaunches in Windows PowerShell 5.1; `-NoHostSwitch` stays in the current host |
 | Desktop shortcut | The menu item creates `Network Configuration.lnk`, then offers to remove it; with GUI as the saved choice the shortcut shows the UAC prompt and the window with no console window; with Ask or CLI it opens a console; Switch to console from a shortcut start opens a console menu; declining UAC leaves no hidden process; after moving the script, or with an older shortcut, the item offers to update it |
+| Empty and changing list | With the network cable and Wi-Fi off and Connected only on, the list says no adapters are connected; unplug a USB adapter, then use Configure IP on it before the list refreshes: Activity says it is no longer there and nothing changes; console `1` on an unplugged adapter says the same and clears the adapter |
 | Adapter list | All adapters listed, Connected only filters them, the selection stays on the current adapter, details match `ipconfig /all` |
 | Configure IP | Field errors appear next to the field; the warning for an address ending in .1 asks before applying; the change applies and the list refreshes; the button does not flicker while the window watches for changes |
 | Use DHCP and Renew lease | Both ask first, report the result in Activity line by line while they run, and refresh the details |
@@ -99,9 +113,12 @@ Run after changing the window parts, in each look: *Modern* with PowerShell 7.5+
 | Traffic monitor | Opens on the selected adapter; a download (for example a large file) shows in the speed, graph and totals within two seconds; switching adapter starts a new graph; Pause stops and Resume restarts without a false dip; closing stops reading; an adapter that disappears shows a message instead of an error |
 | Right-click menus | Adapter menu runs each action for the clicked adapter; Copy IPv4, MAC and name copy full values; details, Activity and tool output copy a single line or everything |
 | Rename | `F2` or the menu renames an adapter; empty, invalid and duplicate names are refused in the dialog; the new name shows in the list, in Network Connections, and as the saved adapter |
-| Hide addresses | `Ctrl+H` masks IPv4 and MAC addresses in the list, details and Activity; copying still gives the full values; the setting is remembered |
+| Hide addresses | `Ctrl+H` masks IPv4, IPv6 and MAC addresses in the list, details and Activity; copying still gives the full values; the setting is remembered |
 | Smaller screens | At 1366x768 and 150% scale the window fits the work area; narrowing it switches to icon buttons and then stacks the details under the list; nothing is cut off |
-| Profiles | Save from Configure IP, replace after confirmation, apply, delete |
+| Profiles | Save from Configure IP, replace after confirmation, apply, delete; the editor's IPv6 fields are checked, and the Configure IP note names a profile's IPv6 address; a profile chosen in Configure IP's list also sets its IPv6 address |
+| Export and save | ... > Export adapters (File > Export adapters in the standard window) writes a CSV that Excel opens and a JSON file; a tool's Save... writes its result as text |
+| DNS services and history | Fill in public DNS servers fills both DNS fields in Configure IP and IPv6 settings; a tool's host list offers earlier values after a run, and is empty while Hide addresses is on |
+| IPv6 settings | Right-click > IPv6 settings and Configure IP > IPv6 settings... open the dialog with the current state; static field errors appear next to the field; the /48 and network-address warnings ask before applying; Turn IPv6 off asks first; with IPv6 off the window offers to turn it on; Copy IPv6 address copies the stable addresses |
 | Privacy and preferences | Logging toggle takes effect; export, delete logs and delete all data work; a look change offers a restart; an update source other than the official one asks first, a bad one is refused, Official resets it, and Check for updates names the source |
 | Keyboard | `Ctrl+E`, `Ctrl+T`, `F5`, `F2`, `Ctrl+C`, `Ctrl+H`, `Ctrl+,`, `Ctrl+L`, `F1` and Esc in dialogs |
 

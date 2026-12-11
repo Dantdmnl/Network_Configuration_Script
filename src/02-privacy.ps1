@@ -285,7 +285,8 @@ function Clear-NetworkLogFiles {
 function Clear-NetworkLocalData {
     <#
     .SYNOPSIS
-        Deletes all local data (logs, consent, preferences, selected adapter, profiles, backups).
+        Deletes all local data (logs, consent, preferences, tool history, selected adapter,
+        profiles, backups).
         Returns the number of items deleted. The script file itself stays.
     #>
     $deletedCount = 0
@@ -295,7 +296,8 @@ function Clear-NetworkLocalData {
         $script:VersionPath,
         $script:InterfacePath,
         $script:ConsentPath,
-        $script:PreferencesPath
+        $script:PreferencesPath,
+        $script:ToolHistoryPath
     )
 
     foreach ($path in $pathsToDelete) {
@@ -334,7 +336,7 @@ function Remove-AllLocalData {
     Write-Host "This will permanently delete local data stored by this script:" -ForegroundColor Yellow
     Write-Host "  - Logs and rotated log archives" -ForegroundColor White
     Write-Host "  - GDPR consent record" -ForegroundColor White
-    Write-Host "  - Selected adapter and legacy configuration files" -ForegroundColor White
+    Write-Host "  - Selected adapter, preferences, tool history and legacy configuration files" -ForegroundColor White
     Write-Host "  - Saved IP profiles" -ForegroundColor White
     Write-Host "  - Managed backup files" -ForegroundColor White
     Write-Host ""
@@ -411,11 +413,12 @@ function Export-UserData {
             @{Path = $script:ConfigPath; Name = "config\IPConfiguration.xml"},
             @{Path = $script:ConsentPath; Name = "consent\gdpr_consent.txt"},
             @{Path = $script:InterfacePath; Name = "config\selected_interface.txt"},
-            @{Path = $script:PreferencesPath; Name = "config\preferences.json"}
+            @{Path = $script:PreferencesPath; Name = "config\preferences.json"},
+            @{Path = $script:ToolHistoryPath; Name = "config\tool_history.json"}
         )
         
         foreach ($file in $filesToExport) {
-            if (Test-Path $file.Path) {
+            if ($file.Path -and (Test-Path -LiteralPath $file.Path)) {
                 $destDir = Join-Path $tempDir (Split-Path $file.Name)
                 if (-not (Test-Path $destDir)) {
                     New-Item -Path $destDir -ItemType Directory -Force | Out-Null

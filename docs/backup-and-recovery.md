@@ -9,6 +9,9 @@ Before a static or DHCP change, the script saves the adapter's IPv4 addresses an
 routes with their metrics, DNS servers and whether DHCP was on, in both the active and the
 persistent store. If it can't read these settings, it doesn't change anything.
 
+Before an [IPv6 change](ip-settings.md#ipv6) the backup also holds whether IPv6 is on, the static
+IPv6 addresses and gateways of both stores, router discovery, DHCPv6 and the IPv6 DNS servers.
+
 Backups are JSON files in `%APPDATA%\Network_Configuration_Script\Backups`. The five newest of each
 kind are kept and backups older than 30 days are removed.
 
@@ -18,7 +21,8 @@ When an address, gateway, DNS or final check fails, the script:
 
 1. Removes what it applied.
 2. Restores the addresses, routes, DNS servers and DHCP state from the backup, and waits for a
-   DHCP lease when the adapter used DHCP before.
+   DHCP lease when the adapter used DHCP before. A failed IPv6 change restores the IPv6 settings
+   the same way, and IPv6 on or off.
 3. Reports whether recovery succeeded.
 
 Recovery is best effort: a driver, cable or DHCP server can stop it. When the report says recovery

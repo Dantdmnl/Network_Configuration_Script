@@ -21,7 +21,7 @@ try {
         $output = Join-Path $root ($case.File + '_report')
         $previousPreference = $ErrorActionPreference
         $timeout = 10
-        # Coverage setup over the function library takes most of an empty suite's run time.
+        # With -Coverage, its setup over the function library takes most of an empty suite's run time.
         if ($case.File -eq 'empty.Tests.ps1') { $timeout = 180 }
         try {
             $ErrorActionPreference = 'Continue'

@@ -43,4 +43,8 @@ only build and validate.
 - Screenshots go in `docs/assets/`. `.\scripts\docs-screenshots.ps1` remakes them from fictional
   adapters with a temporary `%APPDATA%`; nothing appears on screen and no setting is read or
   changed. Add `-Only cli` for one. The Windows 11 style needs PowerShell 7.5+.
+- Wrap a screenshot in a link with `{ .glightbox }` so a click enlarges it, and add
+  `{ loading=lazy }`. A screenshot that exists in both color schemes is written twice, with
+  `#only-light` and `#only-dark` after the file name; the site shows the one that matches the
+  reader's scheme, which follows Windows until they pick one. See `index.md` for an example.
 - Add a new page to `nav` in `zensical.toml`. The strict build fails on broken links and anchors.

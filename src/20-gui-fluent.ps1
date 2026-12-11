@@ -80,10 +80,10 @@ function Set-FluentDisabledLook {
 
 function Show-FluentWindowDialog {
     <# .SYNOPSIS
-        Shows a dialog over the main window (or centered on screen before it exists).
+        Shows a dialog over Owner or the main window (or centered on screen before it exists).
     #>
-    param ([Parameter(Mandatory=$true)][System.Windows.Window]$Window)
-    $owner = $script:FluentMainWindow
+    param ([Parameter(Mandatory=$true)][System.Windows.Window]$Window, $Owner)
+    $owner = if ($Owner -is [System.Windows.Window]) { $Owner } else { $script:FluentMainWindow }
     if ($owner -and $owner.IsLoaded -and $owner.IsVisible) { $Window.Owner = $owner }
     else { $Window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::CenterScreen; $Window.ShowInTaskbar = $true }
     $Window.Add_Loaded({ param($windowSender) Set-FluentWindowFit -Window $windowSender; Set-FluentDisabledLook -Root $windowSender })
@@ -252,6 +252,36 @@ function New-FluentFieldXaml {
 "@
 }
 
+function New-FluentDnsPresetXaml {
+    <# .SYNOPSIS
+        XAML for the "Fill in public DNS servers" list (see Register-FluentDnsPresetBox).
+    #>
+    return @"
+<StackPanel Margin="0,0,12,12">
+  <TextBlock Text="Fill in public DNS servers" Margin="0,0,0,4"/>
+  <ComboBox x:Name="DnsPresetBox" HorizontalAlignment="Stretch"/>
+</StackPanel>
+"@
+}
+
+function Register-FluentDnsPresetBox {
+    <# .SYNOPSIS
+        Fills the DNS service list; choosing a service fills in both DNS server boxes.
+    #>
+    param ([Parameter(Mandatory=$true)]$Box, [Parameter(Mandatory=$true)]$Primary, [Parameter(Mandatory=$true)]$Secondary, [ValidateSet('IPv4', 'IPv6')][string]$Family = 'IPv4')
+    foreach ($item in @(Get-GuiDnsPresetItems -Family $Family)) { [void]$Box.Items.Add($item) }
+    $Box.SelectedIndex = 0
+    # The handler runs after this function returned, so it finds its boxes through the sender.
+    $Box.Tag = @{ Primary = $Primary; Secondary = $Secondary; Family = $Family }
+    $Box.Add_SelectionChanged({
+        $presetSender = $args[0]
+        $presetServers = Get-GuiDnsPresetServers -Index $presetSender.SelectedIndex -Family $presetSender.Tag.Family
+        if (-not $presetServers) { return }
+        $presetSender.Tag.Primary.Text = $presetServers[0]
+        $presetSender.Tag.Secondary.Text = $presetServers[1]
+    })
+}
+
 function Show-FluentIPDialog {
     <#
     .SYNOPSIS
@@ -266,7 +296,7 @@ function Show-FluentIPDialog {
         (New-FluentFieldXaml -Name 'IPAddress' -Label 'IPv4 address' -Hint 'For example 192.168.1.25'),
         (New-FluentFieldXaml -Name 'SubnetMask' -Label 'Subnet mask or prefix' -Hint 'For example 255.255.255.0 or 24'),
         (New-FluentFieldXaml -Name 'Gateway' -Label 'Default gateway (optional)' -Hint 'Usually your router'),
-        '<Border/>',
+        (New-FluentDnsPresetXaml),
         (New-FluentFieldXaml -Name 'PrimaryDNS' -Label 'Preferred DNS server'),
         (New-FluentFieldXaml -Name 'SecondaryDNS' -Label 'Alternate DNS server (optional)'),
         '</UniformGrid>'
@@ -301,10 +331,11 @@ function Show-FluentIPDialog {
     </ScrollViewer>
     <Border Grid.Row="1" Padding="24,20" BorderThickness="0,1,0,0"
             Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
-      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-        <Button x:Name="ApplyButton" Content="Apply" MinWidth="96" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
-        <Button x:Name="CancelButton" Content="Cancel" MinWidth="96" Margin="8,0,0,0" IsCancel="True"/>
-      </StackPanel>
+      <DockPanel LastChildFill="False">
+        <Button x:Name="IPv6Button" Content="IPv6 settings..." MinWidth="96" DockPanel.Dock="Left"/>
+        <Button x:Name="CancelButton" Content="Cancel" MinWidth="96" Margin="8,0,0,0" IsCancel="True" DockPanel.Dock="Right"/>
+        <Button x:Name="ApplyButton" Content="Apply" MinWidth="96" IsDefault="True" Style="{DynamicResource AccentButtonStyle}" DockPanel.Dock="Right"/>
+      </DockPanel>
     </Border>
   </Grid>
 </Window>
@@ -312,13 +343,14 @@ function Show-FluentIPDialog {
     $ipWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
     $ipUi = @{}
     foreach ($name in @('Heading', 'SubHeading', 'DhcpOption', 'StaticOption', 'StaticPanel', 'ProfileRow', 'ProfileBox', 'SaveProfileCheck', 'SavePanel',
-            'Note', 'ApplyButton', 'CancelButton', 'IPAddressBox', 'SubnetMaskBox', 'GatewayBox', 'PrimaryDNSBox', 'SecondaryDNSBox',
+            'Note', 'ApplyButton', 'CancelButton', 'IPv6Button', 'IPAddressBox', 'SubnetMaskBox', 'GatewayBox', 'PrimaryDNSBox', 'SecondaryDNSBox',
             'IPAddressError', 'SubnetMaskError', 'GatewayError', 'PrimaryDNSError', 'SecondaryDNSError', 'ProfileNameBox', 'ProfileGroupBox', 'ProfileNameError')) {
         $ipUi[$name] = $ipWindow.FindName($name)
     }
     $ipUi.Heading.Text = "IP settings for $($ipRow.Name)"
     $ipUi.SubHeading.Text = "Now: $($ipRow.Mode), $($ipRow.AddressText)"
-    $ipUi.Note.Text = "Applying replaces the adapter's IPv4 address, gateway and DNS servers. A backup is made first and restored if something fails." + (Get-GuiRemoteSessionWarning)
+    $ipUi.Note.Text = Get-GuiIPDialogNote -Prefill $Prefill -Row $ipRow
+    Register-FluentDnsPresetBox -Box $ipWindow.FindName('DnsPresetBox') -Primary $ipUi.PrimaryDNSBox -Secondary $ipUi.SecondaryDNSBox
 
     $initial = Get-GuiIPDialogDefaults -Row $ipRow -Prefill $Prefill
     foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS')) { $ipUi["${field}Box"].Text = [string]$initial[$field] }
@@ -326,13 +358,15 @@ function Show-FluentIPDialog {
     if ($Prefill -or $ipRow.Mode -ne 'DHCP') { $ipUi.StaticOption.IsChecked = $true } else { $ipUi.DhcpOption.IsChecked = $true }
 
     if ($ipProfiles.Count) {
-        [void]$ipUi.ProfileBox.Items.Add('Choose a profile...')
+        [void]$ipUi.ProfileBox.Items.Add('Choose a profile')
         foreach ($ipProfile in $ipProfiles) { [void]$ipUi.ProfileBox.Items.Add((Get-GuiProfileLabel -IPProfile $ipProfile)) }
         $ipUi.ProfileBox.SelectedIndex = 0
         $ipUi.ProfileBox.Add_SelectionChanged({
             $index = $ipUi.ProfileBox.SelectedIndex - 1
             if ($index -lt 0) { return }
             $ipProfile = $ipProfiles[$index]
+            # Its IPv6 part is applied after IPv4 (see Invoke-GuiConfigureAdapter).
+            $ipUi['ChosenProfile'] = $ipProfile
             foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS')) { $ipUi["${field}Box"].Text = [string]$ipProfile.$field }
             $ipUi.StaticOption.IsChecked = $true
         })
@@ -353,6 +387,10 @@ function Show-FluentIPDialog {
 
     $script:FluentIPDialogResult = $null
     $ipUi.CancelButton.Add_Click({ $ipWindow.Close() })
+    $ipUi.IPv6Button.Add_Click({
+        $script:FluentIPDialogResult = [pscustomobject]@{ Mode = 'IPv6'; Check = $null; SaveProfile = $null }
+        $ipWindow.Close()
+    })
     $ipUi.ApplyButton.Add_Click({
         foreach ($field in @('IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS', 'ProfileName')) { $ipUi["${field}Error"].Visibility = 'Collapsed' }
         if ($ipUi.DhcpOption.IsChecked) {
@@ -379,12 +417,107 @@ function Show-FluentIPDialog {
             }
         }
         if ($firstError) { [void]$firstError.Focus(); $firstError.SelectAll(); return }
-        $script:FluentIPDialogResult = [pscustomobject]@{ Mode = 'Static'; Check = $check; SaveProfile = $save }
+        $script:FluentIPDialogResult = [pscustomobject]@{ Mode = 'Static'; Check = $check; SaveProfile = $save; Profile = $ipUi['ChosenProfile'] }
         $ipWindow.Close()
     })
     $ipWindow.Add_ContentRendered({ if ($ipUi.StaticOption.IsChecked) { [void]$ipUi.IPAddressBox.Focus(); $ipUi.IPAddressBox.SelectAll() } })
     [void](Show-FluentWindowDialog -Window $ipWindow)
     return $script:FluentIPDialogResult
+}
+
+function Show-FluentIPv6Dialog {
+    <#
+    .SYNOPSIS
+        The IPv6 settings dialog. Returns Mode (Automatic, Static or Off) and Check (for static
+        settings), or $null when cancelled.
+    #>
+    param ([Parameter(Mandatory=$true)]$Row, [Parameter(Mandatory=$true)]$Info, $Prefill)
+    $fieldXaml = @(
+        '<UniformGrid Columns="2">',
+        (New-FluentFieldXaml -Name 'IPAddress' -Label 'IPv6 address' -Hint 'For example fd12:3456:789a:1::10'),
+        (New-FluentFieldXaml -Name 'PrefixLength' -Label 'Prefix length' -Hint 'Almost always 64'),
+        (New-FluentFieldXaml -Name 'Gateway' -Label 'Default gateway (optional)' -Hint 'Often the router''s link-local address, such as fe80::1'),
+        (New-FluentDnsPresetXaml),
+        (New-FluentFieldXaml -Name 'PrimaryDNS' -Label 'Preferred DNS server (optional)'),
+        (New-FluentFieldXaml -Name 'SecondaryDNS' -Label 'Alternate DNS server (optional)'),
+        '</UniformGrid>'
+    ) -join "`n"
+    $xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="IPv6 settings" Width="600" SizeToContent="Height" ResizeMode="NoResize"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="24,20,12,8">
+        <TextBlock x:Name="Heading" FontSize="20" FontWeight="SemiBold" Margin="0,0,12,0"/>
+        <TextBlock x:Name="SubHeading" Margin="0,2,12,16" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+        <RadioButton x:Name="AutoOption" GroupName="Mode" Content="Get IPv6 settings automatically"/>
+        <RadioButton x:Name="StaticOption" GroupName="Mode" Content="Use these settings" Margin="0,6,0,0"/>
+        <StackPanel x:Name="StaticPanel" Margin="28,12,0,0">
+          $fieldXaml
+        </StackPanel>
+        <RadioButton x:Name="OffOption" GroupName="Mode" Content="Turn IPv6 off for this adapter" Margin="0,6,0,0"/>
+        <TextBlock x:Name="Note" Margin="0,12,12,8" TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+      </StackPanel>
+    </ScrollViewer>
+    <Border Grid.Row="1" Padding="24,20" BorderThickness="0,1,0,0"
+            Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="ApplyButton" Content="Apply" MinWidth="96" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
+        <Button x:Name="CancelButton" Content="Cancel" MinWidth="96" Margin="8,0,0,0" IsCancel="True"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>
+"@
+    $v6Window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $v6Fields = @('IPAddress', 'PrefixLength', 'Gateway', 'PrimaryDNS', 'SecondaryDNS')
+    $v6Ui = @{}
+    foreach ($name in @('Heading', 'SubHeading', 'AutoOption', 'StaticOption', 'OffOption', 'StaticPanel', 'Note', 'ApplyButton', 'CancelButton')) {
+        $v6Ui[$name] = $v6Window.FindName($name)
+    }
+    foreach ($field in $v6Fields) { $v6Ui["${field}Box"] = $v6Window.FindName("${field}Box"); $v6Ui["${field}Error"] = $v6Window.FindName("${field}Error") }
+    $v6Ui.Heading.Text = "IPv6 settings for $($Row.Name)"
+    $v6Ui.SubHeading.Text = Get-GuiIPv6StateText -Info $Info
+    $v6Ui.Note.Text = "IPv4 does not change. Static settings replace the automatic IPv6 addresses; the link-local address (fe80::) stays. A backup is made first and restored if something fails." + (Get-GuiRemoteSessionWarning)
+    $initial = Get-GuiIPv6DialogDefaults -Info $Info -Prefill $Prefill
+    foreach ($field in $v6Fields) { $v6Ui["${field}Box"].Text = [string]$initial[$field] }
+    Register-FluentDnsPresetBox -Box $v6Window.FindName('DnsPresetBox') -Primary $v6Ui.PrimaryDNSBox -Secondary $v6Ui.SecondaryDNSBox -Family IPv6
+    if ($initial.Mode -eq 'Static') { $v6Ui.StaticOption.IsChecked = $true } else { $v6Ui.AutoOption.IsChecked = $true }
+    $v6UpdateMode = {
+        $v6IsStatic = [bool]$v6Ui.StaticOption.IsChecked
+        $v6Ui.StaticPanel.IsEnabled = $v6IsStatic
+        $v6Ui.StaticPanel.Opacity = $(if ($v6IsStatic) { 1.0 } else { 0.5 })
+    }
+    foreach ($option in @($v6Ui.AutoOption, $v6Ui.StaticOption, $v6Ui.OffOption)) { $option.Add_Checked($v6UpdateMode) }
+    & $v6UpdateMode
+
+    $script:FluentIPv6DialogResult = $null
+    $v6Ui.CancelButton.Add_Click({ $v6Window.Close() })
+    $v6Ui.ApplyButton.Add_Click({
+        foreach ($field in $v6Fields) { $v6Ui["${field}Error"].Visibility = 'Collapsed' }
+        if (-not $v6Ui.StaticOption.IsChecked) {
+            $script:FluentIPv6DialogResult = [pscustomobject]@{ Mode = $(if ($v6Ui.OffOption.IsChecked) { 'Off' } else { 'Automatic' }); Check = $null }
+            $v6Window.Close()
+            return
+        }
+        $check = Test-IPv6StaticInput -IPAddress $v6Ui.IPAddressBox.Text -PrefixLength $v6Ui.PrefixLengthBox.Text -Gateway $v6Ui.GatewayBox.Text `
+            -PrimaryDNS $v6Ui.PrimaryDNSBox.Text -SecondaryDNS $v6Ui.SecondaryDNSBox.Text
+        $firstError = $null
+        foreach ($field in $check.Errors.Keys) {
+            $v6Ui["${field}Error"].Text = $check.Errors[$field]
+            $v6Ui["${field}Error"].Visibility = 'Visible'
+            if (-not $firstError) { $firstError = $v6Ui["${field}Box"] }
+        }
+        if ($firstError) { [void]$firstError.Focus(); $firstError.SelectAll(); return }
+        $script:FluentIPv6DialogResult = [pscustomobject]@{ Mode = 'Static'; Check = $check }
+        $v6Window.Close()
+    })
+    $v6Window.Add_ContentRendered({ if ($v6Ui.StaticOption.IsChecked) { [void]$v6Ui.IPAddressBox.Focus(); $v6Ui.IPAddressBox.SelectAll() } })
+    [void](Show-FluentWindowDialog -Window $v6Window)
+    return $script:FluentIPv6DialogResult
 }
 
 function Show-FluentInputDialog {
@@ -443,15 +576,17 @@ function Show-FluentInputDialog {
 function Show-FluentToolDialog {
     <#
     .SYNOPSIS
-        Shows one network tool: its inputs, a Run button and the output.
+        Shows one network tool: its inputs, a Run button and the output. A Live tool has no button:
+        its result follows the inputs.
     #>
     param ([Parameter(Mandatory=$true)]$Tool, $Row)
     $toolRow = $Row
     $toolDefinition = $Tool
+    $toolHeight = if ($toolDefinition.Height) { [int]$toolDefinition.Height } else { 560 }
     $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="$(ConvertTo-XmlText $toolDefinition.Title)" Width="720" Height="560" MinWidth="460" MinHeight="380"
+        Title="$(ConvertTo-XmlText $toolDefinition.Title)" Width="720" Height="$toolHeight" MinWidth="460" MinHeight="340"
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
   <Window.Resources>$(Get-FluentKindStyleXaml)</Window.Resources>
   <Grid Margin="24,20,24,20">
@@ -478,6 +613,7 @@ function Show-FluentToolDialog {
     </Border>
     <DockPanel Grid.Row="4" Margin="0,16,0,0" LastChildFill="False">
       <Button x:Name="CopyButton" Content="Copy result" DockPanel.Dock="Left" IsEnabled="False"/>
+      <Button x:Name="SaveButton" Content="Save..." DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False" ToolTip="Save the result as a text file"/>
       <Button x:Name="CloseButton" Content="Close" MinWidth="96" Margin="8,0,0,0" DockPanel.Dock="Right" IsCancel="True"/>
       <Button x:Name="RunButton" MinWidth="96" DockPanel.Dock="Right" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
     </DockPanel>
@@ -491,6 +627,7 @@ function Show-FluentToolDialog {
     $toolBusy = $toolWindow.FindName('Busy')
     $runButton = $toolWindow.FindName('RunButton')
     $copyButton = $toolWindow.FindName('CopyButton')
+    $toolSaveButton = $toolWindow.FindName('SaveButton')
     $runButton.Content = $toolDefinition.RunText
     $toolControls = @{}
     $toolFirstInput = $null
@@ -515,6 +652,15 @@ function Show-FluentToolDialog {
                 $box.Width = 140
                 foreach ($choice in $field.Choices) { [void]$box.Items.Add($choice) }
                 $box.Text = [string]$default
+            } elseif ($field.History) {
+                # Typed like a text box; the list holds what was used before.
+                $box = New-Object System.Windows.Controls.ComboBox
+                $box.IsEditable = $true
+                $box.Width = 240
+                foreach ($recent in @(Get-GuiToolHistory -Field $field)) { [void]$box.Items.Add($recent) }
+                $box.Text = [string]$default
+                if ($field.Hint) { $box.ToolTip = $field.Hint }
+                if (-not $toolFirstInput) { $toolFirstInput = $box }
             } else {
                 $box = New-Object System.Windows.Controls.TextBox
                 $box.Width = 240
@@ -531,13 +677,37 @@ function Show-FluentToolDialog {
     $toolLines = New-Object System.Collections.ObjectModel.ObservableCollection[object]
     $toolOutput.ItemsSource = $toolLines
 
-    $runButton.Add_Click({
-        if (Test-GuiBusy) { return }
+    $toolReadValues = {
         $values = @{}
         foreach ($field in $toolDefinition.Fields) {
             $control = $toolControls[$field.Name]
             $values[$field.Name] = if ($field.Kind -eq 'Check') { [bool]$control.IsChecked } else { [string]$control.Text }
         }
+        $values
+    }
+    # Live: the tool is quick and local, so it runs here on every change.
+    $toolLiveRun = {
+        $result = Invoke-GuiInline -CaptureHost -ArgumentList @($toolDefinition.Id, (& $toolReadValues)) -ScriptBlock {
+            param($Id, $Values) Invoke-GuiTool -Id $Id -Values $Values }
+        $toolLines.Clear()
+        # Half-typed input is not a failure: its message is shown quietly.
+        foreach ($line in @($result.Lines)) { if ($line.Kind -eq 'Error') { $line.Kind = 'Muted' }; $toolLines.Add($line) }
+        $placeholder.Visibility = $(if ($toolLines.Count) { 'Collapsed' } else { 'Visible' })
+        $copyButton.IsEnabled = $toolLines.Count -gt 0
+        $toolSaveButton.IsEnabled = $copyButton.IsEnabled
+    }
+    if ($toolDefinition.Live) {
+        $runButton.Visibility = 'Collapsed'
+        $runButton.IsDefault = $false
+        foreach ($control in $toolControls.Values) {
+            if ($control -is [System.Windows.Controls.TextBox]) { $control.Add_TextChanged({ & $toolLiveRun }) }
+            elseif ($control -is [System.Windows.Controls.CheckBox]) { $control.Add_Click({ & $toolLiveRun }) }
+        }
+    }
+    $runButton.Add_Click({
+        if (Test-GuiBusy) { return }
+        $values = & $toolReadValues
+        Save-GuiToolHistory -Tool $toolDefinition -Values $values
         $toolLines.Clear()
         $placeholder.Visibility = 'Collapsed'
         $toolBusy.Visibility = 'Visible'
@@ -559,11 +729,13 @@ function Show-FluentToolDialog {
         }
         if (-not $toolLines.Count) { $toolLines.Add([pscustomobject]@{ Text = 'No result.'; Kind = 'Muted' }) }
         $copyButton.IsEnabled = $true
+        $toolSaveButton.IsEnabled = $true
         $toolOutput.ScrollIntoView($toolLines[$toolLines.Count - 1])
     })
     $copyButton.Add_Click({
         [void](Set-GuiClipboardText -What 'Result' -Text (@($toolLines | ForEach-Object { $_.Text }) -join [Environment]::NewLine))
     })
+    $toolSaveButton.Add_Click({ [void](Save-GuiToolOutput -Tool $toolDefinition -Lines @($toolLines | ForEach-Object { [string]$_.Text })) })
     # One result, or a few: select lines, then Ctrl+C or right-click.
     $toolCopySelected = {
         $chosen = @($toolLines | Where-Object { $toolOutput.SelectedItems.Contains($_) })
@@ -577,7 +749,16 @@ function Show-FluentToolDialog {
     })
     $toolWindow.FindName('CloseButton').Add_Click({ $toolWindow.Close() })
     $toolWindow.Add_Closing({ $closingEvent = $args[1]; if (-not $runButton.IsEnabled) { $closingEvent.Cancel = $true } })
-    $toolWindow.Add_ContentRendered({ if ($toolFirstInput) { [void]$toolFirstInput.Focus(); $toolFirstInput.SelectAll() } else { [void]$runButton.Focus() } })
+    $toolWindow.Add_ContentRendered({
+        if ($toolDefinition.Live) { & $toolLiveRun }
+        if ($toolDefinition.RunOnOpen) { $runButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) }
+        if ($toolFirstInput) {
+            [void]$toolFirstInput.Focus()
+            # An editable list selects its text through the text box inside it.
+            $toolTextPart = if ($toolFirstInput -is [System.Windows.Controls.ComboBox]) { $toolFirstInput.Template.FindName('PART_EditableTextBox', $toolFirstInput) } else { $toolFirstInput }
+            if ($toolTextPart) { $toolTextPart.SelectAll() }
+        } else { [void]$runButton.Focus() }
+    })
     [void](Show-FluentWindowDialog -Window $toolWindow)
 }
 
@@ -735,22 +916,118 @@ function Show-FluentTrafficDialog {
     [void](Show-FluentWindowDialog -Window $trafficWindow)
 }
 
-function Show-FluentProfilesDialog {
+function Show-FluentProfileEditor {
     <#
     .SYNOPSIS
-        Lists saved IP profiles. Returns the profile to apply, or $null.
+        Edits a profile's name, group and settings. Returns the Save-IPProfile parameters, or $null
+        when cancelled.
     #>
-    param ()
+    param ([string]$Title, [Parameter(Mandatory=$true)][hashtable]$Values, $Owner)
+    $fieldXaml = @(
+        '<UniformGrid Columns="2">',
+        (New-FluentFieldXaml -Name 'ProfileName' -Label 'Profile name'),
+        (New-FluentFieldXaml -Name 'ProfileGroup' -Label 'Group (optional)' -Hint 'For example home, office or lab'),
+        (New-FluentFieldXaml -Name 'IPAddress' -Label 'IPv4 address' -Hint 'For example 192.168.1.25'),
+        (New-FluentFieldXaml -Name 'SubnetMask' -Label 'Subnet mask or prefix' -Hint 'For example 255.255.255.0 or 24'),
+        (New-FluentFieldXaml -Name 'Gateway' -Label 'Default gateway (optional)' -Hint 'Usually your router'),
+        '<Border/>',
+        (New-FluentFieldXaml -Name 'PrimaryDNS' -Label 'Preferred DNS server'),
+        (New-FluentFieldXaml -Name 'SecondaryDNS' -Label 'Alternate DNS server (optional)'),
+        '</UniformGrid>',
+        '<TextBlock Text="IPv6 (optional)" FontWeight="SemiBold" Margin="0,4,12,2"/>',
+        '<TextBlock Text="Leave the address empty to keep the adapter''s IPv6 as it is." FontSize="12" Margin="0,0,12,10" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>',
+        '<UniformGrid Columns="2">',
+        (New-FluentFieldXaml -Name 'IPv6Address' -Label 'IPv6 address' -Hint 'For example fd12:3456:789a:1::10'),
+        (New-FluentFieldXaml -Name 'IPv6PrefixLength' -Label 'Prefix length' -Hint 'Empty means 64'),
+        (New-FluentFieldXaml -Name 'IPv6Gateway' -Label 'IPv6 gateway (optional)'),
+        '<Border/>',
+        (New-FluentFieldXaml -Name 'IPv6PrimaryDNS' -Label 'IPv6 preferred DNS (optional)'),
+        (New-FluentFieldXaml -Name 'IPv6SecondaryDNS' -Label 'IPv6 alternate DNS (optional)'),
+        '</UniformGrid>'
+    ) -join "`n"
     $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="IP profiles" Width="760" Height="480" MinWidth="520" MinHeight="320"
+        Title="IP profile" Width="600" SizeToContent="Height" ResizeMode="NoResize"
+        ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
+  <Grid>
+    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="720">
+    <StackPanel Margin="24,20,12,8">
+      <TextBlock x:Name="Heading" FontSize="20" FontWeight="SemiBold" Margin="0,0,12,0" TextWrapping="Wrap"/>
+      <TextBlock Margin="0,2,12,16" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                 Text="Saving changes only the profile. Apply it to an adapter from the IP profiles list."/>
+      $fieldXaml
+    </StackPanel>
+    </ScrollViewer>
+    <Border Grid.Row="1" Padding="24,20" BorderThickness="0,1,0,0"
+            Background="{DynamicResource SolidBackgroundFillColorBaseBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+        <Button x:Name="SaveButton" Content="Save" MinWidth="96" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
+        <Button x:Name="CancelButton" Content="Cancel" MinWidth="96" Margin="8,0,0,0" IsCancel="True"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</Window>
+"@
+    $profEdWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $profEdWindow.Title = $Title
+    $profEdWindow.FindName('Heading').Text = $Title
+    $profEdFields = @('ProfileName', 'ProfileGroup', 'IPAddress', 'SubnetMask', 'Gateway', 'PrimaryDNS', 'SecondaryDNS',
+        'IPv6Address', 'IPv6PrefixLength', 'IPv6Gateway', 'IPv6PrimaryDNS', 'IPv6SecondaryDNS')
+    $profEdUi = @{}
+    foreach ($field in $profEdFields) {
+        $profEdUi["${field}Box"] = $profEdWindow.FindName("${field}Box")
+        $profEdUi["${field}Error"] = $profEdWindow.FindName("${field}Error")
+    }
+    $profEdUi.ProfileNameBox.Text = [string]$Values.Name
+    $profEdUi.ProfileGroupBox.Text = [string]$Values.Environment
+    foreach ($field in ($profEdFields | Select-Object -Skip 2)) { $profEdUi["${field}Box"].Text = [string]$Values[$field] }
+
+    $script:FluentProfileEditorResult = $null
+    $profEdWindow.FindName('CancelButton').Add_Click({ $profEdWindow.Close() })
+    $profEdWindow.FindName('SaveButton').Add_Click({
+        foreach ($field in $profEdFields) { $profEdUi["${field}Error"].Visibility = 'Collapsed' }
+        $profEdCheck = Test-GuiProfileInput -Name $profEdUi.ProfileNameBox.Text -Environment $profEdUi.ProfileGroupBox.Text `
+            -IPAddress $profEdUi.IPAddressBox.Text -SubnetMask $profEdUi.SubnetMaskBox.Text -Gateway $profEdUi.GatewayBox.Text `
+            -PrimaryDNS $profEdUi.PrimaryDNSBox.Text -SecondaryDNS $profEdUi.SecondaryDNSBox.Text `
+            -IPv6Address $profEdUi.IPv6AddressBox.Text -IPv6PrefixLength $profEdUi.IPv6PrefixLengthBox.Text -IPv6Gateway $profEdUi.IPv6GatewayBox.Text `
+            -IPv6PrimaryDNS $profEdUi.IPv6PrimaryDNSBox.Text -IPv6SecondaryDNS $profEdUi.IPv6SecondaryDNSBox.Text
+        if (-not $profEdCheck.IsValid) {
+            $profEdFirst = $null
+            foreach ($field in $profEdCheck.Errors.Keys) {
+                $profEdUi["${field}Error"].Text = $profEdCheck.Errors[$field]
+                $profEdUi["${field}Error"].Visibility = 'Visible'
+                if (-not $profEdFirst) { $profEdFirst = $profEdUi["${field}Box"] }
+            }
+            [void]$profEdFirst.Focus(); $profEdFirst.SelectAll()
+            return
+        }
+        $script:FluentProfileEditorResult = $profEdCheck.Request
+        $profEdWindow.Close()
+    })
+    $profEdWindow.Add_ContentRendered({ [void]$profEdUi.ProfileNameBox.Focus(); $profEdUi.ProfileNameBox.SelectAll() })
+    [void](Show-FluentWindowDialog -Window $profEdWindow -Owner $Owner)
+    return $script:FluentProfileEditorResult
+}
+
+function Show-FluentProfilesDialog {
+    <#
+    .SYNOPSIS
+        Lists saved IP profiles to apply, make, edit or delete. Returns the profile and the name of
+        the adapter to apply it to, or $null.
+    #>
+    param ([object[]]$Rows = @(), $Selected)
+    $xaml = @"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="IP profiles" Width="780" Height="520" MinWidth="600" MinHeight="360"
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
   <Grid Margin="24,20,24,20">
-    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <TextBlock Text="IP profiles" FontSize="20" FontWeight="SemiBold"/>
     <TextBlock Grid.Row="1" Margin="0,2,0,12" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-               Text="Saved static IPv4 settings. Apply one to the selected adapter, or save new ones from Configure IP."/>
+               Text="Saved static IPv4 settings. Choose a profile and an adapter, then Apply: the settings are shown before anything changes."/>
     <Border Grid.Row="2" CornerRadius="8" BorderThickness="1" Padding="4"
             Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
       <Grid>
@@ -759,54 +1036,103 @@ function Show-FluentProfilesDialog {
             <GridView>
               <GridViewColumn Header="Group" Width="110" DisplayMemberBinding="{Binding Environment}"/>
               <GridViewColumn Header="Name" Width="190" DisplayMemberBinding="{Binding Name}"/>
-              <GridViewColumn Header="Address" Width="150" DisplayMemberBinding="{Binding AddressText}"/>
+              <GridViewColumn Header="Address" Width="160" DisplayMemberBinding="{Binding AddressText}"/>
               <GridViewColumn Header="Gateway" Width="120" DisplayMemberBinding="{Binding Gateway}"/>
               <GridViewColumn Header="DNS" Width="140" DisplayMemberBinding="{Binding DnsText}"/>
             </GridView>
           </ListView.View>
         </ListView>
-        <TextBlock x:Name="Empty" Text="No profiles yet. Save one from Configure IP." HorizontalAlignment="Center" VerticalAlignment="Center"
-                   Foreground="{DynamicResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
+        <TextBlock x:Name="Empty" Text="No profiles yet. Choose New, or save one from Configure IP." HorizontalAlignment="Center" VerticalAlignment="Center"
+                   TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
       </Grid>
     </Border>
-    <DockPanel Grid.Row="3" Margin="0,16,0,0" LastChildFill="False">
-      <Button x:Name="DeleteButton" Content="Delete" DockPanel.Dock="Left" IsEnabled="False"/>
+    <Grid Grid.Row="3" Margin="0,12,0,0">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <TextBlock Text="Apply to" VerticalAlignment="Center" Margin="0,0,12,0"/>
+      <ComboBox x:Name="AdapterBox" Grid.Column="1" HorizontalAlignment="Stretch"/>
+    </Grid>
+    <DockPanel Grid.Row="4" Margin="0,16,0,0" LastChildFill="False">
+      <Button x:Name="NewButton" Content="New..." DockPanel.Dock="Left"/>
+      <Button x:Name="EditButton" Content="Edit..." DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False"/>
+      <Button x:Name="DeleteButton" Content="Delete" DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False"/>
       <Button x:Name="FolderButton" Content="Open folder" DockPanel.Dock="Left" Margin="8,0,0,0"/>
       <Button x:Name="CloseButton" Content="Close" MinWidth="96" Margin="8,0,0,0" DockPanel.Dock="Right" IsCancel="True"/>
-      <Button x:Name="ApplyButton" Content="Apply to adapter..." DockPanel.Dock="Right" IsEnabled="False" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
+      <Button x:Name="ApplyButton" Content="Apply..." MinWidth="96" DockPanel.Dock="Right" IsEnabled="False" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
     </DockPanel>
   </Grid>
 </Window>
 "@
     $profWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
     $profList = $profWindow.FindName('ProfileList')
-    $empty = $profWindow.FindName('Empty')
+    $profEmpty = $profWindow.FindName('Empty')
     $profApply = $profWindow.FindName('ApplyButton')
+    $profEdit = $profWindow.FindName('EditButton')
     $profDelete = $profWindow.FindName('DeleteButton')
+    $profAdapterBox = $profWindow.FindName('AdapterBox')
+    $profRows = @($Rows | Where-Object { $_ })
+    $profSelectedRow = $Selected
+    foreach ($adapterRow in $profRows) { [void]$profAdapterBox.Items.Add((Get-GuiAdapterChoiceLabel -Row $adapterRow)) }
+    if ($profRows.Count) {
+        $profAdapterBox.SelectedIndex = 0
+        for ($index = 0; $index -lt $profRows.Count; $index++) {
+            if ($Selected -and $profRows[$index].Name -eq $Selected.Name) { $profAdapterBox.SelectedIndex = $index; break }
+        }
+    } else {
+        $profAdapterBox.IsEnabled = $false
+    }
+    $profUpdateButtons = {
+        $profHas = $null -ne $profList.SelectedItem
+        $profApply.IsEnabled = $profHas -and $profAdapterBox.SelectedIndex -ge 0
+        $profEdit.IsEnabled = $profHas
+        $profDelete.IsEnabled = $profHas
+    }
     $profReload = {
-        $items = @(Get-IPProfiles | ForEach-Object { ConvertTo-GuiProfileRow -IPProfile $_ })
-        $profList.ItemsSource = $items
-        $empty.Visibility = $(if ($items.Count) { 'Collapsed' } else { 'Visible' })
+        param([string]$SelectPath)
+        $profItems = @(Get-IPProfiles | ForEach-Object { ConvertTo-GuiProfileRow -IPProfile $_ })
+        $profList.ItemsSource = $profItems
+        $profEmpty.Visibility = $(if ($profItems.Count) { 'Collapsed' } else { 'Visible' })
+        if ($SelectPath) {
+            $profMatch = @($profItems | Where-Object { $_.Path -eq $SelectPath } | Select-Object -First 1)
+            if ($profMatch.Count) { $profList.SelectedItem = $profMatch[0]; $profList.ScrollIntoView($profMatch[0]) }
+        }
+        & $profUpdateButtons
     }
     & $profReload
-    $profList.Add_SelectionChanged({
-        $has = $null -ne $profList.SelectedItem
-        $profApply.IsEnabled = $has -and $null -ne $Row
-        $profDelete.IsEnabled = $has
-    })
+    $profList.Add_SelectionChanged($profUpdateButtons)
+    $profAdapterBox.Add_SelectionChanged($profUpdateButtons)
     $script:FluentProfileChoice = $null
-    $profApply.Add_Click({ if ($profList.SelectedItem) { $script:FluentProfileChoice = $profList.SelectedItem.Profile; $profWindow.Close() } })
-    $profList.Add_MouseDoubleClick({ if ($profList.SelectedItem -and $Row) { $script:FluentProfileChoice = $profList.SelectedItem.Profile; $profWindow.Close() } })
-    $profDelete.Add_Click({
-        $item = $profList.SelectedItem
-        if (-not $item) { return }
-        $answer = Show-GuiMessage -Title 'Delete profile' -Icon Warning -Buttons YesNo -DefaultButton Second -YesText 'Delete' -NoText 'Cancel' `
-            -Message "Delete the profile '$($item.Name)' ($($item.Environment))?"
-        if ($answer -ne 'Yes') { return }
-        try { [void](Remove-IPProfile -Path $item.Path 6>$null) } catch { [void](Show-GuiMessage -Icon Error -Title 'Profile' -Message $_.Exception.Message) }
-        & $profReload
+    $profChoose = {
+        if (-not $profList.SelectedItem -or $profAdapterBox.SelectedIndex -lt 0) { return }
+        $script:FluentProfileChoice = [pscustomobject]@{ Profile = $profList.SelectedItem.Profile; AdapterName = $profRows[$profAdapterBox.SelectedIndex].Name }
+        $profWindow.Close()
+    }
+    $profApply.Add_Click($profChoose)
+    $profList.Add_MouseDoubleClick({
+        $listArgs = $args[1]
+        if ($listArgs.OriginalSource -is [System.Windows.FrameworkElement] -and $listArgs.OriginalSource.DataContext -is [pscustomobject]) { & $profChoose } })
+    $profWindow.FindName('NewButton').Add_Click({
+        $profSaved = Invoke-GuiEditProfile -Row $profSelectedRow -Owner $profWindow
+        if ($profSaved) { & $profReload $profSaved }
     })
-    $profWindow.FindName('FolderButton').Add_Click({ Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
+    $profEdit.Add_Click({
+        if (-not $profList.SelectedItem) { return }
+        $profSaved = Invoke-GuiEditProfile -IPProfile $profList.SelectedItem.Profile -Owner $profWindow
+        if ($profSaved) { & $profReload $profSaved }
+    })
+    $profRemove = {
+        $profItem = $profList.SelectedItem
+        if (-not $profItem) { return }
+        $answer = Show-GuiMessage -Title 'Delete profile' -Icon Warning -Buttons YesNo -DefaultButton Second -YesText 'Delete' -NoText 'Cancel' `
+            -Message "Delete the profile '$($profItem.Name)' ($($profItem.Environment))?"
+        if ($answer -ne 'Yes') { return }
+        try { [void](Remove-IPProfile -Path $profItem.Path 6>$null) } catch { [void](Show-GuiMessage -Icon Error -Title 'Profile' -Message $_.Exception.Message) }
+        & $profReload
+    }
+    $profDelete.Add_Click($profRemove)
+    $profList.Add_KeyDown({ if ($args[1].Key -eq 'Delete') { $args[1].Handled = $true; & $profRemove } })
+    $profWindow.FindName('FolderButton').Add_Click({
+        if (-not (Test-Path -LiteralPath $script:ProfilesPath)) { New-Item -Path $script:ProfilesPath -ItemType Directory -Force | Out-Null }
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
     $profWindow.FindName('CloseButton').Add_Click({ $profWindow.Close() })
     [void](Show-FluentWindowDialog -Window $profWindow)
     return $script:FluentProfileChoice
@@ -1018,6 +1344,9 @@ function Show-FluentGUI {
               <MenuItem x:Name="MoreProfiles" Header="IP profiles...">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8F1;"/></MenuItem.Icon>
               </MenuItem>
+              <MenuItem x:Name="MoreExport" Header="Export adapters...">
+                <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xEDE1;"/></MenuItem.Icon>
+              </MenuItem>
               <MenuItem x:Name="MorePrivacy" Header="Privacy and data...">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE72E;"/></MenuItem.Icon>
               </MenuItem>
@@ -1065,6 +1394,7 @@ function Show-FluentGUI {
                 <MenuItem x:Name="CtxConfigure" Header="Configure IP..." InputGestureText="Ctrl+E">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE713;"/></MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="CtxIPv6" Header="IPv6 settings..."/>
                 <MenuItem x:Name="CtxDhcp" Header="Use DHCP">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8AB;"/></MenuItem.Icon>
                 </MenuItem>
@@ -1074,7 +1404,7 @@ function Show-FluentGUI {
                 <MenuItem x:Name="CtxTest" Header="Test connection" InputGestureText="Ctrl+T">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D9;"/></MenuItem.Icon>
                 </MenuItem>
-                <MenuItem x:Name="CtxTraffic" Header="Traffic monitor...">
+                <MenuItem x:Name="CtxTraffic" Header="Traffic monitor">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D2;"/></MenuItem.Icon>
                 </MenuItem>
                 <Separator/>
@@ -1085,6 +1415,7 @@ function Show-FluentGUI {
                 <MenuItem x:Name="CtxCopyIp" Header="Copy IPv4 address">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
                 </MenuItem>
+                <MenuItem x:Name="CtxCopyIPv6" Header="Copy IPv6 address"/>
                 <MenuItem x:Name="CtxCopyMac" Header="Copy MAC address"/>
                 <MenuItem x:Name="CtxCopyName" Header="Copy name"/>
                 <Separator/>
@@ -1105,8 +1436,12 @@ function Show-FluentGUI {
                         <Style.Triggers>
                           <DataTrigger Binding="{Binding Kind}" Value="Wi-Fi"><Setter Property="Text" Value="&#xE701;"/></DataTrigger>
                           <DataTrigger Binding="{Binding Kind}" Value="Virtual"><Setter Property="Text" Value="&#xE977;"/></DataTrigger>
+                          <DataTrigger Binding="{Binding Kind}" Value="Bluetooth"><Setter Property="Text" Value="&#xE702;"/></DataTrigger>
+                          <DataTrigger Binding="{Binding Kind}" Value="Mobile broadband"><Setter Property="Text" Value="&#xEC05;"/></DataTrigger>
+                          <DataTrigger Binding="{Binding Kind}" Value="USB tethering"><Setter Property="Text" Value="&#xE8EA;"/></DataTrigger>
                           <DataTrigger Binding="{Binding State}" Value="Up"><Setter Property="Foreground" Value="{DynamicResource SystemFillColorSuccessBrush}"/></DataTrigger>
                           <DataTrigger Binding="{Binding IsApipa}" Value="True"><Setter Property="Foreground" Value="{DynamicResource SystemFillColorCautionBrush}"/></DataTrigger>
+                          <DataTrigger Binding="{Binding HasConflict}" Value="True"><Setter Property="Foreground" Value="{DynamicResource SystemFillColorCriticalBrush}"/></DataTrigger>
                         </Style.Triggers>
                       </Style>
                     </TextBlock.Style>
@@ -1129,7 +1464,7 @@ function Show-FluentGUI {
             </ListView.ItemTemplate>
           </ListView>
           <TextBlock x:Name="ListEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" TextAlignment="Center" Margin="24"
-                     Foreground="{DynamicResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
+                     Foreground="{DynamicResource TextFillColorSecondaryBrush}" Text="Reading the network adapters"/>
         </Grid>
       </Border>
       <GridSplitter x:Name="ContentSplitter" Grid.Column="1" Width="12" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Background="Transparent" ResizeBehavior="PreviousAndNext"/>
@@ -1206,11 +1541,12 @@ function Show-FluentGUI {
 </Window>
 "@
     try {
+        Write-StartupStep -Text 'Building the window from XAML'
         $mainWindow = [System.Windows.Markup.XamlReader]::Parse($xaml)
         $mainUi = @{}
         foreach ($name in @('SummaryText', 'HideDownToggle', 'CommandPanel', 'ConfigureButton', 'DhcpButton', 'RenewButton', 'TestButton', 'RefreshButton',
-                'ToolsButton', 'ToolsMenu', 'MoreButton', 'MoreProfiles', 'MorePrivacy', 'MorePreferences', 'MoreDocs', 'MoreShortcuts', 'MoreUpdates',
-                'MoreAbout', 'MoreCli', 'MoreShortcut', 'MoreHide', 'AdapterMenu', 'CtxConfigure', 'CtxDhcp', 'CtxRenew', 'CtxTest', 'CtxTraffic', 'CtxRename', 'CtxCopyIp',
+                'ToolsButton', 'ToolsMenu', 'MoreButton', 'MoreProfiles', 'MoreExport', 'MorePrivacy', 'MorePreferences', 'MoreDocs', 'MoreShortcuts', 'MoreUpdates',
+                'MoreAbout', 'MoreCli', 'MoreShortcut', 'MoreHide', 'AdapterMenu', 'CtxConfigure', 'CtxIPv6', 'CtxCopyIPv6', 'CtxDhcp', 'CtxRenew', 'CtxTest', 'CtxTraffic', 'CtxRename', 'CtxCopyIp',
                 'CtxCopyMac', 'CtxCopyName', 'CtxConnections', 'DetailsScroll', 'DetailsCopyValue', 'DetailsCopyAll', 'ActivityCopy', 'ActivityCopyAll', 'ActivityClear', 'TitleText', 'ActivityRow', 'ContentGrid', 'ListCard', 'ContentSplitter', 'DetailsCard', 'AdapterList', 'ListEmpty', 'DetailsPanel', 'CopyDetailsButton', 'ClearActivityButton', 'CopyActivityButton',
                 'ActivityList', 'StatusText', 'BusyBar', 'VersionText')) {
             $mainUi[$name] = $mainWindow.FindName($name)
@@ -1224,7 +1560,7 @@ function Show-FluentGUI {
     $script:FluentMainWindow = $mainWindow
     $script:GuiExitResult = 'Closed'
     $mainPreferences = Get-NetworkPreferences
-    $mainState = @{ Rows = $null; Selected = $null; Generation = 0; DetailGeneration = 0; DetailKey = ''; DetailText = ''; StatusSummary = 'Ready' }
+    $mainState = @{ Rows = $null; Selected = $null; Generation = 0; DetailGeneration = 0; DetailKey = ''; DetailText = ''; DetailCache = @{}; StatusSummary = 'Ready'; LoadError = '' }
     $mainUi.VersionText.Text = "v$script:ScriptVersion  |  PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
     $script:GuiHideAddresses = [bool]$mainPreferences.HideAddresses
     $mainUi.MoreHide.IsChecked = $script:GuiHideAddresses
@@ -1255,7 +1591,7 @@ function Show-FluentGUI {
         $usable = $row -and $row.State -ne 'Disabled'
         $mainUi.ConfigureButton.IsEnabled = -not $busy -and $usable
         $mainUi.DhcpButton.IsEnabled = -not $busy -and $usable -and $row.Mode -ne 'DHCP'
-        $mainUi.RenewButton.IsEnabled = -not $busy -and $usable -and $row.Mode -eq 'DHCP' -and $row.State -eq 'Up'
+        $mainUi.RenewButton.IsEnabled = -not $busy -and $usable -and ($row.Mode -eq 'DHCP' -or $row.IPv6FromDhcp) -and $row.State -eq 'Up'
         $mainUi.TestButton.IsEnabled = -not $busy -and $row -and $row.State -eq 'Up'
         $mainUi.RefreshButton.IsEnabled = -not $busy
         $mainUi.ToolsButton.IsEnabled = -not $busy
@@ -1268,7 +1604,7 @@ function Show-FluentGUI {
 
     # ---- Adapter list and details -------------------------------------------------------
     $mainShowRows = {
-        $rows = @($mainState.Rows)
+        $rows = @($mainState.Rows | Where-Object { $_ })
         $visible = @(if ($mainUi.HideDownToggle.IsChecked) { $rows | Where-Object { $_.State -eq 'Up' -or ($mainState.Selected -and $_.Name -eq $mainState.Selected.Name) } } else { $rows })
         $selectedName = if ($mainState.Selected) { $mainState.Selected.Name } else { $null }
         $mainState.Rendering = $true
@@ -1278,9 +1614,10 @@ function Show-FluentGUI {
             $match = @($visible | Where-Object { $_.Name -eq $selectedName })
             if ($match.Count) { $mainUi.AdapterList.SelectedItem = $match[0] }
         } finally { $mainState.Rendering = $false }
-        $mainUi.ListEmpty.Text = if (-not $rows.Count) { 'No network adapters found.' } else { 'No connected adapters. Turn off "Connected only" to see all.' }
-        $mainUi.ListEmpty.Visibility = $(if ($visible.Count) { 'Collapsed' } else { 'Visible' })
-        $mainState.StatusSummary = Get-GuiAdapterSummary -Rows $rows
+        $empty = Get-GuiEmptyListText -Rows $mainState.Rows -VisibleCount $visible.Count -LoadError $mainState.LoadError
+        if ($empty) { $mainUi.ListEmpty.Text = $empty.List }
+        $mainUi.ListEmpty.Visibility = $(if ($empty) { 'Visible' } else { 'Collapsed' })
+        $mainState.StatusSummary = if ($null -eq $mainState.Rows -and $mainState.LoadError) { 'Adapters not read' } else { Get-GuiAdapterSummary -Rows $rows }
         $mainUi.SummaryText.Text = $mainState.StatusSummary
         if (-not $mainStatusTimer.IsEnabled -and -not (Test-GuiBusy)) { $mainUi.StatusText.Text = $mainState.StatusSummary }
     }
@@ -1298,12 +1635,15 @@ function Show-FluentGUI {
     }
     $kindBrush = @{ Success = 'SystemFillColorSuccessBrush'; Warning = 'SystemFillColorCautionBrush'; Error = 'SystemFillColorCriticalBrush'; Muted = 'TextFillColorSecondaryBrush' }
     $mainRenderDetails = {
-        param($Details)
+        param($Details, [string]$Message)
+        $previous = $mainState.Details
+        # The same adapter again (newer values): keep the scroll position.
+        $offset = if ($Details -and $previous -and $previous.Row.Name -eq $Details.Row.Name) { $mainUi.DetailsScroll.VerticalOffset } else { 0 }
         $mainState.Details = $Details
         $panel = $mainUi.DetailsPanel
         $panel.Children.Clear()
         if (-not $Details) {
-            [void](& $addDetailText $panel 'Select an adapter to see its settings.' 0 $null 'TextFillColorSecondaryBrush' ([System.Windows.Thickness]::new(0, 8, 0, 0)))
+            [void](& $addDetailText $panel $(if ($Message) { $Message } else { 'Select an adapter to see its settings.' }) 0 $null 'TextFillColorSecondaryBrush' ([System.Windows.Thickness]::new(0, 8, 0, 0)))
             $mainUi.CopyDetailsButton.Visibility = 'Collapsed'
             $mainState.DetailText = ''
             return
@@ -1346,29 +1686,51 @@ function Show-FluentGUI {
             }
             [void]$panel.Children.Add($grid)
         }
+        if ($Details.Pending) {
+            [void](& $addDetailText $panel 'Reading the lease, network and traffic details' 12 $null 'TextFillColorTertiaryBrush' ([System.Windows.Thickness]::new(0, 14, 0, 0)))
+        }
         $mainState.DetailText = $copy.ToString()
         $mainUi.CopyDetailsButton.Visibility = 'Visible'
+        if ($offset -gt 0) { $mainUi.DetailsScroll.UpdateLayout(); $mainUi.DetailsScroll.ScrollToVerticalOffset($offset) }
+        else { $mainUi.DetailsScroll.ScrollToTop() }
     }
+    # What the list already knows shows at once (or the last full details of this adapter); the
+    # rest is read in the background. A newer selection skips reads that are still waiting.
     $mainLoadDetails = {
         param([switch]$Force)
         $row = $mainState.Selected
-        if (-not $row) { & $mainRenderDetails $null; return }
-        $key = ($row | ConvertTo-Json -Compress -Depth 3)
+        if (-not $row) {
+            $empty = Get-GuiEmptyListText -Rows $mainState.Rows -LoadError $mainState.LoadError
+            & $mainRenderDetails $null $(if ($empty) { $empty.Details } else { '' })
+            $mainState.DetailKey = ''
+            return
+        }
+        $key = Get-GuiDetailKey -Row $row
         if (-not $Force -and $key -eq $mainState.DetailKey) { return }
         $mainState.DetailKey = $key
         $mainState.DetailGeneration++
         $generation = $mainState.DetailGeneration
+        $cached = $mainState.DetailCache[$row.Name]
+        $shown = $mainState.Details
+        if ($cached -and $cached.Key -eq $key) { & $mainRenderDetails $cached.Details }
+        elseif (-not ($shown -and -not $shown.Pending -and $shown.Row.Name -eq $row.Name -and (Get-GuiDetailKey -Row $shown.Row) -eq $key)) {
+            & $mainRenderDetails (ConvertTo-GuiAdapterDetails -Row $row -Pending)
+        }
+        $stale = { $generation -ne $mainState.DetailGeneration }.GetNewClosure()
         try {
-            $details = Invoke-GuiRunner -Background -ArgumentList @($row.Name) -ScriptBlock { param($Name) Get-GuiAdapterDetails -InterfaceName $Name } | Select-Object -Last 1
+            $details = Invoke-GuiRunner -Background -Skip $stale -ArgumentList @($row.Name, $row) -ScriptBlock {
+                param($Name, $Row) Get-GuiAdapterDetails -InterfaceName $Name -Row $Row } | Select-Object -Last 1
         } catch {
             if ($generation -ne $mainState.DetailGeneration) { return }
+            $mainState.Details = $null
             $mainUi.DetailsPanel.Children.Clear()
             [void](& $addDetailText $mainUi.DetailsPanel $row.Name 22 ([System.Windows.FontWeights]::SemiBold) $null $null)
             [void](& $addDetailText $mainUi.DetailsPanel "The details could not be read: $($_.Exception.Message)" 0 $null 'SystemFillColorCriticalBrush' ([System.Windows.Thickness]::new(0, 8, 0, 0)))
             $mainState.DetailKey = ''
             return
         }
-        if ($generation -ne $mainState.DetailGeneration) { return }
+        if ($generation -ne $mainState.DetailGeneration -or -not $details) { return }
+        $mainState.DetailCache[$row.Name] = @{ Key = $key; Details = $details }
         & $mainRenderDetails $details
     }
     $mainRefresh = {
@@ -1379,14 +1741,22 @@ function Show-FluentGUI {
         $generation = $mainState.Generation
         try {
             $mainState.Refreshing = $true
-            $rows = @(Invoke-GuiRunner -Background:$Quiet -ScriptBlock { Get-GuiAdapterSnapshot })
+            $rows = @(Invoke-GuiRunner -Background:$Quiet -TimeoutSeconds 30 -ScriptBlock { Get-GuiAdapterSnapshot })
         } catch {
-            if (-not $Quiet) { Set-GuiStatus -Message "The adapters could not be read: $($_.Exception.Message)" -DurationMs 8000 }
-            Write-LogMessage -Message "Adapter refresh failed: $($_.Exception.Message)" -Level "WARN"
+            $reason = $_.Exception.Message
+            if (-not $Quiet) { Set-GuiStatus -Message "The adapters could not be read: $reason" -DurationMs 8000 }
+            Write-LogMessage -Message "Adapter refresh failed: $reason" -Level "WARN"
+            # Report a new failure once, not at every automatic refresh.
+            if ($mainState.LoadError -ne $reason) { Add-GuiActivity -Text "[ERROR] The network adapters could not be read: $reason" -Kind 'Error' }
+            $mainState.LoadError = $reason
+            # Never read: the list and details say why, instead of staying empty.
+            if ($null -eq $mainState.Rows) { & $mainShowRows; & $mainUpdateCommands; & $mainLoadDetails -Force }
             return
         } finally { $mainState.Refreshing = $false }
         # A newer refresh (after a change) started while this one waited: keep its result.
         if ($generation -ne $mainState.Generation) { return }
+        if ($mainState.LoadError) { Add-GuiActivity -Text 'The network adapters were read again.' -Kind 'Success' }
+        $mainState.LoadError = ''
         if ($null -ne $mainState.Rows) {
             foreach ($change in @(Compare-GuiAdapterRows -Previous $mainState.Rows -Current $rows)) {
                 Add-GuiActivity -Text $change.Text -Kind $change.Kind
@@ -1437,33 +1807,42 @@ function Show-FluentGUI {
             Add-GuiActivity -Text "[ERROR] $($_.Exception.Message)" -Kind 'Error'
             [void](Show-GuiMessage -Icon Error -Title 'Something went wrong' -Message $_.Exception.Message)
         }
+        # The adapter disappeared before the action: show the list as it is now.
+        if ($script:GuiAdapterGone) { $script:GuiAdapterGone = $false; & $mainRefresh -ForceDetails }
         & $mainUpdateCommands
     }
-    $configure = { & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiConfigureAdapter -Row $mainState.Selected); & $mainAfterChange } } }
+    # An action on the selected adapter runs only while that adapter is still there.
+    $mainAdapterAction = {
+        param([scriptblock]$AdapterAction)
+        # A name of its own: inside mainRunAction, $Action is the block below.
+        $adapterWork = $AdapterAction
+        & $mainRunAction { if (Test-GuiAdapterPresent -Row $mainState.Selected) { & $adapterWork } }
+    }
+    $configure = { & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiConfigureAdapter -Row $mainState.Selected); & $mainAfterChange } } }
     $mainUi.ConfigureButton.Add_Click({ & $configure })
-    $mainUi.DhcpButton.Add_Click({ & $mainRunAction { if ($mainState.Selected -and (Invoke-GuiEnableDhcp -Row $mainState.Selected)) { & $mainAfterChange } } })
-    $mainUi.RenewButton.Add_Click({ & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiRenewLease -Row $mainState.Selected); & $mainAfterChange } } })
-    $mainUi.TestButton.Add_Click({ & $mainRunAction { if ($mainState.Selected) { [void](Invoke-GuiConnectivityTest -Row $mainState.Selected) } } })
+    $mainUi.DhcpButton.Add_Click({ & $mainAdapterAction { if ($mainState.Selected -and (Invoke-GuiEnableDhcp -Row $mainState.Selected)) { & $mainAfterChange } } })
+    $mainUi.RenewButton.Add_Click({ & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiRenewLease -Row $mainState.Selected); & $mainAfterChange } } })
+    $mainUi.TestButton.Add_Click({ & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiConnectivityTest -Row $mainState.Selected) } } })
     $mainUi.RefreshButton.Add_Click({ & $mainRunAction { & $mainRefresh -ForceDetails; Set-GuiStatus -Message 'Refreshed.' -DurationMs 2000 } })
 
     $trafficItem = New-Object System.Windows.Controls.MenuItem
-    $trafficItem.Header = 'Traffic monitor...'
+    $trafficItem.Header = 'Traffic monitor'
     $trafficItem.Add_Click({ & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
     [void]$mainUi.ToolsMenu.Items.Add($trafficItem)
     [void]$mainUi.ToolsMenu.Items.Add((New-Object System.Windows.Controls.Separator))
     foreach ($tool in @(Get-GuiToolDefinitions)) {
         $item = New-Object System.Windows.Controls.MenuItem
-        $item.Header = $tool.Title + '...'
+        $item.Header = Get-GuiToolMenuText -Tool $tool
         $item.Tag = $tool
-        $item.Add_Click({ param($itemSender) $chosen = $itemSender.Tag; & $mainRunAction { Show-FluentToolDialog -Tool $chosen -Row $mainState.Selected } })
+        $item.Add_Click({ param($itemSender) $chosen = $itemSender.Tag; & $mainRunAction {
+            if ($chosen.Direct) { Invoke-GuiDirectTool -Tool $chosen -Row $mainState.Selected } else { Show-FluentToolDialog -Tool $chosen -Row $mainState.Selected } } })
         [void]$mainUi.ToolsMenu.Items.Add($item)
     }
     $openMenu = { param($Button) $Button.ContextMenu.PlacementTarget = $Button; $Button.ContextMenu.Placement = 'Bottom'; $Button.ContextMenu.IsOpen = $true }
     $mainUi.ToolsButton.Add_Click({ & $openMenu $mainUi.ToolsButton })
     $mainUi.MoreButton.Add_Click({ & $openMenu $mainUi.MoreButton })
     $mainUi.MoreProfiles.Add_Click({ & $mainRunAction {
-        $ipProfile = Show-FluentProfilesDialog
-        if ($ipProfile -and $mainState.Selected) { [void](Invoke-GuiConfigureAdapter -Row $mainState.Selected -Prefill $ipProfile); & $mainAfterChange }
+        if ($null -ne (Invoke-GuiProfiles -Rows $mainState.Rows -Selected $mainState.Selected)) { & $mainAfterChange }
     } })
     $mainUi.MorePrivacy.Add_Click({ & $mainRunAction { Show-FluentPrivacyDialog } })
     $showPreferences = {
@@ -1483,6 +1862,7 @@ function Show-FluentGUI {
     $mainUi.MoreShortcuts.Add_Click({ Show-FluentShortcuts })
     $mainUi.MoreUpdates.Add_Click({ & $mainRunAction { if ((Invoke-GuiCheckUpdates) -eq 'Restart') { $script:GuiExitResult = 'Restart'; $mainWindow.Close() } } })
     $mainUi.MoreAbout.Add_Click({ Show-GuiAbout })
+    $mainUi.MoreExport.Add_Click({ & $mainRunAction { Invoke-GuiExportAdapters } })
     $mainUi.MoreShortcut.Add_Click({ Set-GuiStatus -Message (Invoke-DesktopShortcutAction) -DurationMs 5000 })
     $mainUi.MoreButton.ContextMenu.Add_Opened({ $mainUi.MoreShortcut.Header = (Get-DesktopShortcutAction -State (Get-DesktopShortcutStatus)).Label })
     $switchToCli = { if (-not (Test-GuiBusy)) { $script:GuiExitResult = 'SwitchToCli'; $mainWindow.Close() } }
@@ -1517,10 +1897,12 @@ function Show-FluentGUI {
     $mainUi.DetailsCopyAll.Add_Click({ [void](Set-GuiClipboardText -What 'Details' -Text $mainState.DetailText) })
 
     # Adapter list: the commands, rename and copy for the adapter that was right-clicked.
-    $mainRename = { & $mainRunAction { if ($mainState.Selected -and (Invoke-GuiRenameAdapter -Row $mainState.Selected)) { $mainState.Selected = $null; & $mainAfterChange } } }
+    $mainRename = { & $mainAdapterAction { if ($mainState.Selected -and (Invoke-GuiRenameAdapter -Row $mainState.Selected)) { $mainState.Selected = $null; & $mainAfterChange } } }
     $mainUi.AdapterMenu.Add_Opened({
         $row = $mainState.Selected
         $mainUi.CtxConfigure.IsEnabled = $mainUi.ConfigureButton.IsEnabled
+        $mainUi.CtxIPv6.IsEnabled = $mainUi.ConfigureButton.IsEnabled
+        $mainUi.CtxCopyIPv6.IsEnabled = $row -and @($row.IPv6Addresses).Count -gt 0
         $mainUi.CtxDhcp.IsEnabled = $mainUi.DhcpButton.IsEnabled
         $mainUi.CtxRenew.IsEnabled = $mainUi.RenewButton.IsEnabled
         $mainUi.CtxTest.IsEnabled = $mainUi.TestButton.IsEnabled
@@ -1531,6 +1913,8 @@ function Show-FluentGUI {
         $mainUi.CtxCopyName.IsEnabled = [bool]$row
     })
     $mainUi.CtxConfigure.Add_Click({ & $configure })
+    $mainUi.CtxIPv6.Add_Click({ & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiIPv6Settings -Row $mainState.Selected); & $mainAfterChange } } })
+    $mainUi.CtxCopyIPv6.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv6 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv6)) } })
     $mainUi.CtxDhcp.Add_Click({ $mainUi.DhcpButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxRenew.Add_Click({ $mainUi.RenewButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxTest.Add_Click({ $mainUi.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
@@ -1591,10 +1975,10 @@ function Show-FluentGUI {
         $mainWatchTimer.Stop()
     })
     $mainWindow.Add_ContentRendered({
-        & $mainRenderDetails $null
+        & $mainRenderDetails $null 'Reading the network adapters'
         Complete-StartupSplash
         [void](Set-GuiForeground -Handle (New-Object System.Windows.Interop.WindowInteropHelper($mainWindow)).Handle)
-        Set-GuiStatus -Message 'Reading adapters...' -DurationMs 0
+        Set-GuiStatus -Message 'Reading the network adapters' -DurationMs 0
         & $mainRefresh -ForceDetails
         Set-GuiStatus -Message $mainState.StatusSummary -DurationMs 1
         if ($mainPreferences.AutoRefresh) { $mainWatchTimer.Start() }
@@ -1654,6 +2038,7 @@ function Show-FluentGUI {
     $mainWindow.Add_Loaded({ Set-FluentWindowFit -Window $mainWindow; Set-FluentDisabledLook -Root $mainWindow; & $mainUpdateLayout })
 
     Write-LogMessage -Message 'Entering window mode (Windows 11 style)' -Level "INFO"
+    Write-StartupStep -Text 'Drawing the window'
     [void]$mainWindow.ShowDialog()
     $script:FluentMainWindow = $null
     $script:GuiActivitySink = $null

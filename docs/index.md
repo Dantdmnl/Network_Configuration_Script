@@ -1,18 +1,20 @@
 # Network Configuration Script
 
-Change the IPv4 settings of a Windows network adapter, test the connection and see what changes,
-from a window or from the console. One PowerShell script, no installation.
+Change the IPv4 and IPv6 settings of a Windows network adapter, test the connection and see what
+changes, from a window or from the console. One PowerShell script, no installation.
 
-![The window in the Windows 11 style](assets/gui.png)
+[![The window in the Windows 11 style](assets/gui.png#only-light){ loading=lazy }](assets/gui.png){ .glightbox }
+[![The window in the Windows 11 style](assets/gui-dark.png#only-dark){ loading=lazy }](assets/gui-dark.png){ .glightbox }
 
 ## What it does
 
 - **IP settings**: switch an adapter between DHCP and a static address, gateway and DNS servers.
-  Every change is checked before it is applied, backed up first and undone when it fails.
+  Every change is checked before it is applied, backed up first and undone when it fails. IPv6
+  has its own settings: static, automatic, or off.
 - **IP profiles**: save settings you use often, such as a lab network or a customer site, and
   apply them in one step.
-- **Diagnostics**: connectivity test, ping, DNS lookup, traceroute, TCP port check, ARP table,
-  subnet calculator and MAC vendor lookup.
+- **Diagnostics**: connectivity test, ping, DNS lookup, traceroute, TCP port check, neighbor table,
+  subnet calculator and MAC vendor lookup, for IPv4 and IPv6.
 - **Watching**: the window reports adapter changes as they happen and has a traffic monitor with
   a live graph; the console has a live monitor with traffic statistics.
 - **Privacy**: logging is off unless you turn it on, and IP addresses in the log are masked.

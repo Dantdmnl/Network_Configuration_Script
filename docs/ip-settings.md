@@ -1,7 +1,7 @@
 # IP settings and DHCP
 
 The script sets an adapter's IPv4 address, subnet, default gateway and DNS servers, or hands them
-to DHCP. It changes nothing else: IPv6, other adapters and custom routes stay as they are.
+to DHCP. [IPv6](#ipv6) has its own settings. Other adapters and custom routes stay as they are.
 
 ## Set a static address
 
@@ -42,8 +42,48 @@ address; the window shows **no DHCP answer** next to it.
 
 ## Renew a lease
 
-**Window:** **Renew lease**. The adapter must use DHCP and be connected. The result, with the new
+**Window:** **Renew lease**. The adapter must be connected and use DHCP, or have an IPv6 address
+from a DHCPv6 server; the script renews each lease the adapter has. The result, with the new
 lease times, appears in the details.
+**Console:** `7`, then `4`, renews a DHCPv6 lease.
+
+Addresses from router advertisements (most home and office IPv6) have no lease: Windows renews
+them by itself.
+
+## Public DNS servers
+
+**Configure IP** and the IPv6 settings have a **Fill in public DNS servers** list: choosing
+Cloudflare, Google, Quad9 or OpenDNS fills in both DNS servers of that service. In the console,
+type the service's name at the DNS prompt. Nothing is sent anywhere until you apply the settings.
+
+## IPv6
+
+**Window:** right-click the adapter and choose **IPv6 settings...**, or **Configure IP** >
+**IPv6 settings...**. In the standard window it is also under **Adapter**.
+**Console:** press `7`.
+
+The IPv6 settings show how the adapter gets IPv6 now, then offer three choices. IPv4 does not
+change with any of them.
+
+| Choice | What it does |
+| --- | --- |
+| Get IPv6 settings automatically | Turns on router discovery and DHCPv6, removes static IPv6 addresses, gateway and DNS servers. On a network without IPv6 the adapter keeps only its link-local address; that is not an error |
+| Use these settings | A static IPv6 address. Router discovery and DHCPv6 are turned off and the automatic addresses removed, so only your address is used. The link-local `fe80::` address stays |
+| Turn IPv6 off for this adapter | Turns off the adapter's IPv6 protocol. When IPv6 is off, the only choice is to turn it on again |
+
+| Field | Example | Notes |
+| --- | --- | --- |
+| IPv6 address | `fd12:3456:789a:1::10` | A global or unique local (`fd00::/8`) address. Not link-local, multicast or loopback. Without `/64` |
+| Prefix length | `64` | Empty means 64. Other lengths are allowed after a warning: networks with devices almost always use /64 |
+| Default gateway | `fe80::1` | Optional. A link-local address (what routers announce) or an address inside the prefix |
+| DNS servers | `2606:4700:4700::1111` | Optional: IPv4 DNS servers answer IPv6 lookups too |
+
+Microsoft advises against turning IPv6 off: Windows prefers it and some features expect it. Turn
+it off only for an adapter whose network has broken IPv6.
+
+Like IPv4 changes, IPv6 changes start with a [backup](backup-and-recovery.md) and restore it when a
+step fails. Windows checks a static address for duplicates on the network first; a duplicate
+stops the change.
 
 ## After a change
 
