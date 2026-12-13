@@ -80,15 +80,27 @@ full values. The choice is remembered.
 | Key | Action |
 | --- | --- |
 | `Ctrl+E` | Configure IP |
+| `Ctrl+6` | IPv6 settings |
+| `Ctrl+D` | Use DHCP (asks first) |
+| `Ctrl+R` | Renew the lease |
 | `Ctrl+T` | Test connection |
+| `Ctrl+M` | Traffic monitor |
+| `Ctrl+Shift+C` | Copy the IPv4 address of the selected adapter |
 | `F2` | Rename the adapter |
 | `F5` | Refresh |
+| `Ctrl+P` | IP profiles |
+| `Ctrl+K` | Open the Tools menu |
+| `Ctrl+S` | Export adapters |
 | `Ctrl+C` | Copy the selected Activity lines (or the selected lines of a tool's result) |
 | `Ctrl+H` | Hide or show addresses |
 | `Ctrl+,` | Preferences |
 | `Ctrl+L` | Switch to the console menu |
 | `F1` | Keyboard shortcuts |
 | `Esc` | Close a dialog |
+
+In **IP profiles**: `Enter` applies the selected profile (the settings are shown first), `Ctrl+N`
+makes a new one, `F2` edits it, `Delete` deletes it after you confirm, and `Ctrl+O` opens the
+profiles folder.
 
 ## Smaller screens
 

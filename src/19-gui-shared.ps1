@@ -1580,6 +1580,8 @@ function Save-GuiPreferences {
             if ($name -in @('Theme', 'FluentStyle')) { $restart = $true }
         }
     }
+    # Turning the Windows 11 style back on offers PowerShell 7 again when it is missing.
+    if ($Changes['FluentStyle'] -eq $true -and $current.PowerShell7Prompt -ne 'Ask') { Set-NetworkPreference -Name PowerShell7Prompt -Value 'Ask' }
     return $restart
 }
 
@@ -2366,9 +2368,12 @@ function Get-GuiShortcutList {
         Keyboard shortcuts of the window, as groups of key and action. Pure function.
     #>
     return [ordered]@{
-        'Adapter' = @(@('Ctrl+E', 'Configure IP settings'), @('Ctrl+T', 'Test the connection'), @('F2', 'Rename the adapter'), @('F5', 'Refresh'))
-        'Window' = @(@('Ctrl+C', 'Copy the selected Activity lines'), @('Ctrl+H', 'Hide or show addresses'), @('Ctrl+,', 'Preferences'),
-            @('Ctrl+L', 'Switch to the console menu'), @('F1', 'Keyboard shortcuts'))
+        'Adapter' = @(@('Ctrl+E', 'Configure IP settings'), @('Ctrl+6', 'IPv6 settings'), @('Ctrl+D', 'Use DHCP (asks first)'), @('Ctrl+R', 'Renew the lease'),
+            @('Ctrl+T', 'Test the connection'), @('Ctrl+M', 'Traffic monitor'), @('Ctrl+Shift+C', 'Copy the IPv4 address'), @('F2', 'Rename the adapter'), @('F5', 'Refresh'))
+        'Window' = @(@('Ctrl+P', 'IP profiles'), @('Ctrl+K', 'Open the Tools menu'), @('Ctrl+S', 'Export adapters'), @('Ctrl+C', 'Copy the selected Activity lines'),
+            @('Ctrl+H', 'Hide or show addresses'), @('Ctrl+,', 'Preferences'), @('Ctrl+L', 'Switch to the console menu'), @('F1', 'Keyboard shortcuts'))
+        'IP profiles' = @(@('Enter', 'Apply the profile (shows it first)'), @('Ctrl+N', 'New profile'), @('F2', 'Edit the profile'), @('Delete', 'Delete the profile (asks first)'),
+            @('Ctrl+O', 'Open the profiles folder'), @('Esc', 'Close'))
         'Right-click' = @(@('Adapter', 'Commands and copy for that adapter'), @('Details', 'Copy one value or all'), @('Activity', 'Copy lines or clear'))
     }
 }

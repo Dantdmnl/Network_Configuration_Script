@@ -8,7 +8,7 @@ when it fails. It is a single PowerShell script with no installation.
 ![The window in the Windows 11 style](docs/assets/gui-dark.png#gh-dark-mode-only)
 ![The console menu](docs/assets/cli.png)
 
-- **Version**: 3.2.1
+- **Version**: 3.3
 - **Documentation:** [dantdmnl.github.io/Network_Configuration_Script](https://dantdmnl.github.io/Network_Configuration_Script/)
   (also readable in [`docs/`](docs/index.md))
 - **Release history:** [CHANGELOG.md](CHANGELOG.md)
@@ -58,13 +58,15 @@ complete.
 ## Privacy
 
 Logs, profiles, backups, preferences and the tools' recent hosts stay in
-`%APPDATA%\Network_Configuration_Script`. Two
+`%APPDATA%\Network_Configuration_Script`. Three
 actions contact the internet, and only when you start them:
 
 - **MAC vendor lookup** sends the first six digits of the MAC address (the vendor prefix) to
   `api.macvendors.com`.
 - **Check for updates** reads the latest release of the update source (the official repository
   by default) from the GitHub API and, when you install, downloads its script from GitHub.
+- **Install PowerShell 7** (offered when the Windows 11 style is chosen but PowerShell 7.5+ is
+  missing) runs winget, which downloads PowerShell from Microsoft.
 
 See [Privacy and data](docs/privacy.md) for what is stored and how to export or delete it.
 

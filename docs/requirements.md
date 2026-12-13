@@ -15,7 +15,8 @@
 | Internet access | Only for the MAC vendor lookup and the update check, and only when you start them |
 
 PowerShell 7 does not replace Windows PowerShell 5.1: both are installed side by side. When the
-Windows 11 style is chosen, the script starts the window in PowerShell 7 by itself.
+Windows 11 style is chosen, the script starts the window in PowerShell 7 by itself. When it is
+missing, the script offers to install it with winget; without it the standard window opens.
 
 ## Adapters
 

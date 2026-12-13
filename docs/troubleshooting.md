@@ -13,7 +13,8 @@
 - **"The window is not available"**: the PowerShell session can't show windows, for example over
   remote PowerShell or in Windows Server Core. The console menu opens instead.
 - **The Windows 11 style is not used**: it needs PowerShell 7.5 or later. **Preferences** shows
-  whether it is found. Without it the standard window opens.
+  whether it is found and has **Install PowerShell 7...** when it is not. Without it the standard
+  window opens. If winget is missing, install PowerShell 7 from the Microsoft download page.
 - **It opened the console menu**: the startup choice is remembered. Start with
   `-StartupMode GUI` and change it under **Preferences**.
 

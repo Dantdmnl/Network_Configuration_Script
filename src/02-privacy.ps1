@@ -63,6 +63,7 @@ function Get-GDPRConsent {
     Write-Host "  [OK] Logs, profiles, and backups are stored locally" -ForegroundColor Gray
     Write-Host "  - MAC vendor lookup sends a MAC prefix to api.macvendors.com" -ForegroundColor Gray
     Write-Host "  - Checking for updates contacts GitHub (the chosen update source) and downloads the release script" -ForegroundColor Gray
+    Write-Host "  - Installing PowerShell 7 (when you choose it, for the Windows 11 style) downloads it from Microsoft with winget" -ForegroundColor Gray
     Write-Host "  [OK] IP addresses are pseudonymized (last octet hidden)" -ForegroundColor Gray
     Write-Host "  [OK] You can delete logs or all local data at any time" -ForegroundColor Gray
     Write-Host "  [OK] Logs are stored in: $script:AppDataDir" -ForegroundColor Gray
@@ -226,6 +227,7 @@ function Show-PrivacyNotice {
     Write-Host "   - Logs, profiles, and backups are stored locally" -ForegroundColor Green
     Write-Host "   - MAC vendor lookup sends the first 6 MAC digits to api.macvendors.com" -ForegroundColor White
     Write-Host "   - Update checks read the latest GitHub release of the update source and download its script" -ForegroundColor White
+    Write-Host "   - Installing PowerShell 7 for the Windows 11 style uses winget, which downloads it from Microsoft" -ForegroundColor White
     Write-Host ""
     Write-Host "7. DATA CONTROLS" -ForegroundColor Yellow
     Write-Host "   - View logs" -ForegroundColor White

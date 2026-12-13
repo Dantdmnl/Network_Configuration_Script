@@ -6,6 +6,23 @@ This project follows a practical changelog format for a single-file Windows Powe
 
 ## [Unreleased]
 
+## [3.3] - 2026-12-13
+
+### Added
+
+- More keyboard shortcuts in the window: `Ctrl+P` IP profiles, `Ctrl+6` IPv6 settings, `Ctrl+D` Use DHCP (still asks first), `Ctrl+R` Renew lease, `Ctrl+M` Traffic monitor, `Ctrl+K` the Tools menu, `Ctrl+S` Export adapters and `Ctrl+Shift+C` to copy the IPv4 address of the selected adapter. The menus and buttons show them, and `F1` lists them.
+- **Keyboard shortcuts** (`F1`) in the standard window is a list with a column for the keys, grouped by Adapter, Window and IP profiles, instead of a message whose columns did not line up.
+- Keyboard shortcuts in **IP profiles**: `Ctrl+N` New, `F2` (or `Ctrl+E`) Edit and `Ctrl+O` Open folder, next to `Enter` (Apply) and `Delete`. The buttons name their key.
+- When the Windows 11 style is chosen but PowerShell 7.5 or later is missing or too old, the script asks once whether to install or update it with winget. **Standard window** opens the standard window and turns the Windows 11 style off; turning it on again under Preferences asks again. If winget is missing or the installation fails, it offers the Microsoft download page.
+- **Preferences** has **Install PowerShell 7...** (or **Update PowerShell 7...**) when the Windows 11 style cannot run; after the installation, saving restarts the window in the Windows 11 style.
+- The first launch setup has the Windows 11 style on wherever Windows supports it, also when PowerShell 7 is missing, so the offer to install it follows the setup. Before, a PC without PowerShell 7 saved the Windows 11 style as off and never heard of it.
+- The log records where the window opens (the Windows 11 style, the standard window or the PowerShell 7 offer) and which PowerShell 7 was found.
+- PowerShell 7 is also found where its installer recorded a custom folder, and right after an installation that has not reached PATH yet.
+
+### Fixed
+
+- The window no longer fails to open when the Windows 11 style is saved in the preferences but PowerShell 7 cannot start it (not installed on this PC, removed, or broken). When starting the window in another PowerShell fails, or that PowerShell stops with an error before its window shows, the standard window opens instead.
+
 ## [3.2.1] - 2026-12-11
 
 ### Fixed

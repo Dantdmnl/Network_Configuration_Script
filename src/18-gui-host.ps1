@@ -11,6 +11,7 @@ function Get-NetworkPreferenceDefaults {
         PreferredMode = 'Prompt'   # Prompt, GUI or CLI
         Theme = 'Modern'           # Modern or Classic
         FluentStyle = $true        # Windows 11 style for Modern, when PowerShell 7.5+ is available
+        PowerShell7Prompt = 'Ask'  # Ask once to install PowerShell 7 for the Windows 11 style, or Declined
         AutoRefresh = $true        # The window watches adapters for changes
         HideAddresses = $false     # The window hides the last part of IP and MAC addresses
         UpdateRepository = (Get-NetworkScriptDefaultRepository)   # GitHub owner/repository for updates
@@ -27,6 +28,7 @@ function Test-NetworkPreferenceValue {
         'PreferredMode' { return ($Value -is [string] -and $Value -in @('Prompt', 'GUI', 'CLI')) }
         'Theme' { return ($Value -is [string] -and $Value -in @('Modern', 'Classic')) }
         'FluentStyle' { return ($Value -is [bool]) }
+        'PowerShell7Prompt' { return ($Value -is [string] -and $Value -in @('Ask', 'Declined')) }
         'AutoRefresh' { return ($Value -is [bool]) }
         'HideAddresses' { return ($Value -is [bool]) }
         'UpdateRepository' { return ($Value -is [string] -and (Test-NetworkScriptRepository -Repository $Value)) }
@@ -119,10 +121,40 @@ function ConvertTo-PowerShellReleaseVersion {
     return [version]('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3])
 }
 
+function Get-PowerShell7RegisteredLocations {
+    <# .SYNOPSIS
+        Install folders that PowerShell 7 MSI installs recorded in the 64-bit and 32-bit registry
+        views. This finds custom folders, and a fresh install whose PATH change this process lacks.
+    #>
+    $locations = New-Object System.Collections.Generic.List[string]
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+        $base = $null
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            $versions = $base.OpenSubKey('SOFTWARE\Microsoft\PowerShellCore\InstalledVersions')
+            if (-not $versions) { continue }
+            foreach ($name in $versions.GetSubKeyNames()) {
+                $key = $versions.OpenSubKey($name)
+                if (-not $key) { continue }
+                $location = [string]$key.GetValue('InstallLocation')
+                if (-not $location) { $location = [string]$key.GetValue('InstallDir') }
+                if ($location -and -not $locations.Contains($location)) { $locations.Add($location) }
+                $key.Close()
+            }
+            $versions.Close()
+        } catch {
+            Write-LogMessage -Message "Could not read PowerShell 7 install locations: $($_.Exception.Message)" -Level "DEBUG"
+        } finally {
+            if ($base) { $base.Close() }
+        }
+    }
+    return $locations.ToArray()
+}
+
 function Get-PowerShell7Installation {
     <# .SYNOPSIS
         Finds the newest stable PowerShell 7 without starting it. Returns Path and Version, or $null.
-        Covers MSI installs (Program Files, PATH) and the MSIX package that winget installs.
+        Covers MSI installs (Program Files, PATH, registry) and the MSIX package that winget installs.
     #>
     $paths = New-Object System.Collections.Generic.List[string]
     if ($PSVersionTable.PSEdition -eq 'Core') { $paths.Add((Join-Path $PSHOME 'pwsh.exe')) }
@@ -132,6 +164,7 @@ function Get-PowerShell7Installation {
     foreach ($command in @(Get-Command -Name 'pwsh.exe' -CommandType Application -All -ErrorAction SilentlyContinue)) {
         if ($command.Source) { $paths.Add($command.Source) }
     }
+    foreach ($location in @(Get-PowerShell7RegisteredLocations)) { $paths.Add((Join-Path $location 'pwsh.exe')) }
 
     $best = $null
     foreach ($path in @($paths | Select-Object -Unique)) {
@@ -180,6 +213,10 @@ function Get-GuiHostPlan {
         Standard         - the Windows Forms window, in this process
         RelaunchFluent   - start the window in the installed PowerShell 7.5+
         RelaunchStandard - start the window in Windows PowerShell 5.1
+        OfferInstall     - the Windows 11 style is chosen but PowerShell 7 is missing: offer to install it
+        OfferUpgrade     - the Windows 11 style is chosen but PowerShell 7 is too old: offer to update it
+    .PARAMETER PromptState
+        Ask, or Declined once the user said no: then the standard window opens without asking.
     #>
     param (
         [string]$Theme,
@@ -189,13 +226,19 @@ function Get-GuiHostPlan {
         [int]$WindowsBuild,
         $PowerShell7,
         [bool]$HasWindowsPowerShell = $true,
+        [string]$PromptState = 'Ask',
         [switch]$NoHostSwitch
     )
     $requirement = Get-FluentRequirement
     $wantsFluent = $Theme -eq 'Modern' -and $FluentStyle -and $WindowsBuild -ge $requirement.WindowsBuild
     if ($wantsFluent) {
         if ($Edition -eq 'Core' -and $HostVersion -ge $requirement.PowerShell) { return 'Fluent' }
-        if (-not $NoHostSwitch -and $PowerShell7 -and [version]$PowerShell7.Version -ge $requirement.PowerShell) { return 'RelaunchFluent' }
+        $ready = $PowerShell7 -and [version]$PowerShell7.Version -ge $requirement.PowerShell
+        if ($ready -and -not $NoHostSwitch) { return 'RelaunchFluent' }
+        if (-not $ready -and -not $NoHostSwitch -and $PromptState -ne 'Declined') {
+            if ($PowerShell7 -or $Edition -eq 'Core') { return 'OfferUpgrade' }
+            return 'OfferInstall'
+        }
     }
     if ($Edition -eq 'Core' -and -not $NoHostSwitch -and $HasWindowsPowerShell) { return 'RelaunchStandard' }
     return 'Standard'
@@ -205,20 +248,245 @@ function Get-FluentAvailability {
     <#
     .SYNOPSIS
         Whether the Windows 11 style can be used on this PC, and why not. For Preferences.
+    .OUTPUTS
+        Available, Reason, and Action: None, Install or Upgrade (what would make it available).
     #>
     $requirement = Get-FluentRequirement
     if ((Get-WindowsBuildNumber) -lt $requirement.WindowsBuild) {
-        return [pscustomobject]@{ Available = $false; Reason = 'The Windows 11 style needs Windows 10 version 1809 or later.' }
+        return [pscustomobject]@{ Available = $false; Action = 'None'; Reason = 'The Windows 11 style needs Windows 10 version 1809 or later.' }
     }
     if ($PSVersionTable.PSEdition -eq 'Core' -and $PSVersionTable.PSVersion -ge $requirement.PowerShell) {
-        return [pscustomobject]@{ Available = $true; Reason = "Runs in PowerShell $($PSVersionTable.PSVersion)." }
+        return [pscustomobject]@{ Available = $true; Action = 'None'; Reason = "Runs in PowerShell $($PSVersionTable.PSVersion)." }
     }
     $pwsh = Get-PowerShell7Installation
     if ($pwsh -and $pwsh.Version -ge $requirement.PowerShell) {
-        return [pscustomobject]@{ Available = $true; Reason = "Runs in PowerShell $($pwsh.Version)." }
+        return [pscustomobject]@{ Available = $true; Action = 'None'; Reason = "Runs in PowerShell $($pwsh.Version)." }
     }
     $found = if ($pwsh) { " PowerShell $($pwsh.Version) is installed." } else { ' PowerShell 7 is not installed.' }
-    return [pscustomobject]@{ Available = $false; Reason = "The Windows 11 style needs PowerShell $($requirement.PowerShell.ToString(2)) or later.$found" }
+    return [pscustomobject]@{
+        Available = $false
+        Action = $(if ($pwsh) { 'Upgrade' } else { 'Install' })
+        Reason = "The Windows 11 style needs PowerShell $($requirement.PowerShell.ToString(2)) or later.$found"
+    }
+}
+
+function Get-WingetExitDescription {
+    <# .SYNOPSIS
+        Explains common winget and installer exit codes. Pure function.
+    #>
+    param ($ExitCode)
+    if ($null -eq $ExitCode -or "$ExitCode" -eq '') { return 'winget did not report a result.' }
+    $code = [int64]$ExitCode
+    # 0xFFFFFFFF is -1 in PowerShell; mask with the unsigned value as a 64-bit number instead.
+    $hex = '0x{0:X8}' -f ([uint32]($code -band [int64]4294967295))
+    $text = switch ($hex) {
+        '0x00000000' { 'winget reported success' }
+        '0x8A15002B' { 'no newer version was available' }
+        '0x8A150061' { 'PowerShell 7 is already installed' }
+        '0x8A150109' { 'Windows must restart to finish the installation' }
+        '0x8A150011' { 'the installer failed' }
+        '0x8A150014' { 'no internet connection, or winget could not reach its source' }
+        '0x00000642' { 'the installation was cancelled' }
+        '0x000004C7' { 'the installation was cancelled' }
+        default { 'winget reported an error' }
+    }
+    return "$text (code $hex)."
+}
+
+function Wait-PowerShell7Installation {
+    <# .SYNOPSIS
+        Looks for PowerShell 7.5+ until it appears or the timeout ends: installers can still be
+        finishing when winget returns. Windows keep responding meanwhile. Returns what it found.
+    #>
+    param ([int]$TimeoutSeconds = 20)
+    $requirement = Get-FluentRequirement
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $installation = Get-PowerShell7Installation
+        if ($installation -and $installation.Version -ge $requirement.PowerShell) { return $installation }
+        $until = (Get-Date).AddMilliseconds(1000)
+        while ((Get-Date) -lt $until) {
+            if ('System.Windows.Forms.Application' -as [type]) { [System.Windows.Forms.Application]::DoEvents() }
+            Start-Sleep -Milliseconds 50
+        }
+    } while ((Get-Date) -lt $deadline)
+    return (Get-PowerShell7Installation)
+}
+
+function Invoke-PowerShell7Installer {
+    <# .SYNOPSIS
+        Runs winget in a background runspace behind a small progress window. Returns its exit code.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$WingetPath, [Parameter(Mandatory=$true)][string]$ArgumentLine, [string]$Text)
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $installWorker = [PowerShell]::Create()
+    $installDialog = New-Object System.Windows.Forms.Form
+    $installTimer = New-Object System.Windows.Forms.Timer
+    try {
+        $installDialog.Text = 'PowerShell 7'
+        $installDialog.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+        $installDialog.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+        $installDialog.ClientSize = New-Object System.Drawing.Size(420, 96)
+        $installDialog.FormBorderStyle = 'FixedDialog'
+        $installDialog.StartPosition = 'CenterScreen'
+        $installDialog.ControlBox = $false
+        $installDialog.ShowInTaskbar = $true
+        $installLabel = New-Object System.Windows.Forms.Label
+        $installLabel.Text = $Text
+        $installLabel.SetBounds(16, 14, 388, 40)
+        $installProgress = New-Object System.Windows.Forms.ProgressBar
+        $installProgress.Style = 'Marquee'
+        $installProgress.SetBounds(16, 62, 388, 18)
+        $installDialog.Controls.AddRange([System.Windows.Forms.Control[]]@($installLabel, $installProgress))
+        [void]$installWorker.AddScript({
+            param($Path, $Arguments)
+            $process = Start-Process -FilePath $Path -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            $process.ExitCode
+        }.ToString()).AddArgument($WingetPath).AddArgument($ArgumentLine)
+        $installPending = $installWorker.BeginInvoke()
+        $installTimer.Interval = 200
+        $installTimer.Add_Tick({ if ($installPending.IsCompleted) { $installTimer.Stop(); $installDialog.Close() } })
+        $installTimer.Start()
+        $installDialog.Add_Shown({ [void](Set-GuiForeground -Handle $installDialog.Handle) })
+        [void]$installDialog.ShowDialog()
+        $installResult = $installWorker.EndInvoke($installPending)
+        if ($installWorker.HadErrors -and $installWorker.Streams.Error.Count) { throw $installWorker.Streams.Error[0].Exception }
+        return ($installResult | Select-Object -Last 1)
+    } finally {
+        $installTimer.Stop()
+        $installTimer.Dispose()
+        $installDialog.Dispose()
+        $installWorker.Dispose()
+    }
+}
+
+function Install-PowerShell7 {
+    <# .SYNOPSIS
+        Installs or updates PowerShell 7 with winget. Returns Success, Installation (what is
+        installed afterwards) and Message.
+    #>
+    param ([switch]$Upgrade)
+    $requirement = Get-FluentRequirement
+    $winget = Get-Command -Name 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $winget) {
+        Write-LogMessage -Message 'PowerShell 7 cannot be installed here: winget is missing' -Level "WARN"
+        return [pscustomobject]@{ Success = $false; Installation = $null; Message = 'winget (App Installer) is not available on this PC.' }
+    }
+    $verb = if ($Upgrade) { 'upgrade' } else { 'install' }
+    $arguments = "$verb --id Microsoft.PowerShell --exact --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity"
+    Write-LogMessage -Message "PowerShell 7 $verb started" -Level "INFO"
+    $exitCode = $null
+    try {
+        $exitCode = Invoke-PowerShell7Installer -WingetPath $winget.Source -ArgumentLine $arguments `
+            -Text "$(if ($Upgrade) { 'Updating' } else { 'Installing' }) PowerShell 7 with winget. This can take a few minutes."
+    } catch {
+        Write-LogMessage -Message "PowerShell 7 $verb could not start: $($_.Exception.Message)" -Level "WARN"
+    }
+    # Judge by what is installed, not by the exit code: winget can report an error while the
+    # installer succeeded (or had already), and the files can appear a moment later.
+    $installation = Wait-PowerShell7Installation -TimeoutSeconds $(if ($null -eq $exitCode) { 3 } else { 20 })
+    $success = [bool]($installation -and $installation.Version -ge $requirement.PowerShell)
+    $outcome = Get-WingetExitDescription -ExitCode $exitCode
+    Write-LogMessage -Message "PowerShell 7 $verb finished: $outcome Found: $(if ($installation) { $installation.Version } else { 'none' })" -Level $(if ($success) { 'INFO' } else { 'WARN' })
+    $message = if ($success) { "PowerShell $($installation.Version) is installed." }
+        elseif ($installation) { "PowerShell $($installation.Version) is installed, but the Windows 11 style needs $($requirement.PowerShell.ToString(2)) or later: $outcome" }
+        else { "PowerShell 7 could not be found after installing: $outcome" }
+    return [pscustomobject]@{ Success = $success; Installation = $installation; Message = $message }
+}
+
+function Invoke-PowerShell7Setup {
+    <# .SYNOPSIS
+        Installs or updates PowerShell 7 and explains a failure, with the Microsoft download page
+        as a way out. Returns the installation when it is ready, otherwise $null.
+    #>
+    param ([switch]$Upgrade)
+    $result = Install-PowerShell7 -Upgrade:$Upgrade
+    if ($result.Success) { return $result.Installation }
+    $answer = Show-GuiMessage -Title 'PowerShell 7' -Icon Warning -Buttons YesNo -YesText 'Open the download page' -NoText 'Close' `
+        -Message "$($result.Message)`n`nThe standard window works without it. Open the Microsoft download page to install PowerShell 7 yourself?"
+    if ($answer -eq 'Yes') {
+        try { Start-Process -FilePath 'https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows' -ErrorAction Stop }
+        catch { Write-LogMessage -Message "Could not open the download page: $($_.Exception.Message)" -Level "WARN" }
+    }
+    return $null
+}
+
+function Show-PowerShell7Offer {
+    <# .SYNOPSIS
+        Asks whether to install (or update) PowerShell 7 for the Windows 11 style. Returns Install or Decline.
+    #>
+    param ([ValidateSet('Install', 'Upgrade')][string]$Kind = 'Install', [version]$InstalledVersion)
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $needed = (Get-FluentRequirement).PowerShell.ToString(2)
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Network Configuration'
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+    $form.ClientSize = New-Object System.Drawing.Size(470, 250)
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.StartPosition = 'CenterScreen'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ShowInTaskbar = $true
+    $heading = New-Object System.Windows.Forms.Label
+    $heading.Text = 'The Windows 11 style needs PowerShell 7'
+    $heading.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 13)
+    $heading.SetBounds(20, 16, 430, 30)
+    $body = New-Object System.Windows.Forms.Label
+    $body.Text = $(if ($Kind -eq 'Upgrade') {
+        "Your preferences ask for the Windows 11 style (light and dark mode). It needs PowerShell $needed or later; this PC has PowerShell $InstalledVersion.`n`n" +
+        "Updating with winget does not change your network settings. It downloads PowerShell from Microsoft."
+    } else {
+        "Your preferences ask for the Windows 11 style (light and dark mode). It runs on PowerShell 7, Microsoft's free, current PowerShell, which is not installed on this PC.`n`n" +
+        "winget installs it next to Windows PowerShell and downloads it from Microsoft. Your network settings do not change."
+    })
+    $body.SetBounds(20, 54, 430, 112)
+    $note = New-Object System.Windows.Forms.Label
+    $note.Text = 'Without it the standard window opens. You can install it later under Preferences.'
+    $note.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $note.SetBounds(20, 170, 430, 34)
+    $install = New-Object System.Windows.Forms.Button
+    $install.Text = $(if ($Kind -eq 'Upgrade') { 'Update PowerShell 7' } else { 'Install PowerShell 7' })
+    $install.SetBounds(156, 208, 160, 30)
+    $install.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $standard = New-Object System.Windows.Forms.Button
+    $standard.Text = 'Standard window'
+    $standard.SetBounds(326, 208, 124, 30)
+    $standard.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.Controls.AddRange([System.Windows.Forms.Control[]]@($heading, $body, $note, $install, $standard))
+    $form.AcceptButton = $install
+    $form.CancelButton = $standard
+    $form.Add_Shown({ [void](Set-GuiForeground -Handle $form.Handle) })
+    try { $answer = $form.ShowDialog() } finally { $form.Dispose() }
+    if ($answer -eq [System.Windows.Forms.DialogResult]::OK) { return 'Install' }
+    return 'Decline'
+}
+
+function Resolve-PowerShell7Offer {
+    <#
+    .SYNOPSIS
+        Acts on an OfferInstall or OfferUpgrade plan. Returns the PowerShell 7.5+ installation to
+        start the window in, or $null for the standard window. Saying no turns the Windows 11
+        style off, so the question does not come back; turning it on under Preferences asks again.
+    #>
+    param ([ValidateSet('OfferInstall', 'OfferUpgrade')][string]$Plan, $Installed)
+    $kind = if ($Plan -eq 'OfferUpgrade') { 'Upgrade' } else { 'Install' }
+    $answer = 'Decline'
+    try { $answer = Show-PowerShell7Offer -Kind $kind -InstalledVersion $(if ($Installed) { $Installed.Version }) }
+    catch { Write-LogMessage -Message "The PowerShell 7 offer could not be shown: $($_.Exception.Message)" -Level "WARN" }
+    if ($answer -ne 'Install') {
+        try {
+            Set-NetworkPreference -Name PowerShell7Prompt -Value 'Declined'
+            Set-NetworkPreference -Name FluentStyle -Value $false
+        } catch { Write-LogMessage -Message "Could not save the PowerShell 7 choice: $($_.Exception.Message)" -Level "WARN" }
+        Write-LogMessage -Message 'PowerShell 7 offer declined; the Windows 11 style is off' -Level "INFO"
+        return $null
+    }
+    try { return (Invoke-PowerShell7Setup -Upgrade:($kind -eq 'Upgrade')) }
+    catch {
+        Write-LogMessage -Message "PowerShell 7 setup failed: $($_.Exception.Message)" -Level "WARN"
+        return $null
+    }
 }
 
 function Get-NetworkScriptLaunchArguments {
@@ -263,7 +531,11 @@ function Start-NetworkScriptProcess {
     } finally {
         if ($resetModulePath) { $env:PSModulePath = $modulePath }
     }
-    if ($process) { Grant-NetworkForeground -ProcessId $process.Id }
+    if ($process) {
+        # Holding the handle keeps the exit code readable after the process ends.
+        try { $null = $process.Handle } catch { Write-Verbose "No process handle: $_" }
+        Grant-NetworkForeground -ProcessId $process.Id
+    }
     return $process
 }
 
@@ -426,8 +698,9 @@ function Get-GuiPrivacySummary {
         "adapter names and IP settings with the last part of every IP address hidden (192.168.1.xxx).`n`n" +
         "Logs, profiles and backups stay on this PC in $script:AppDataDir. Profiles and backups keep full IP settings " +
         "so they can be applied or restored.`n`n" +
-        "Only two actions contact the internet, and only when you choose them: the MAC vendor lookup sends the first " +
-        "six digits of a MAC address to api.macvendors.com, and the update check reads the latest release from GitHub.`n`n" +
+        "Only these actions contact the internet, and only when you choose them: the MAC vendor lookup sends the first " +
+        "six digits of a MAC address to api.macvendors.com, the update check reads the latest release from GitHub, and " +
+        "installing PowerShell 7 for the Windows 11 style downloads it from Microsoft with winget.`n`n" +
         "The script works the same without logging. You can change this choice and delete your data at any time under Privacy.")
 }
 
@@ -447,6 +720,20 @@ function Read-StartupMode {
     $choice = (Read-Host "  Choose (Enter = 1)").Trim()
     if ($choice -eq '2' -or $choice -eq 'CLI') { return 'CLI' }
     return 'GUI'
+}
+
+function Get-RelaunchFailure {
+    <# .SYNOPSIS
+        Why a process started for the window failed, or $null when it did not: it ended with an
+        error code before its window showed. A clean exit (it handed over to another process, or
+        opened the console menu) is no failure.
+    #>
+    param ($Process, [bool]$Shown)
+    if ($Shown -or -not $Process -or -not $Process.HasExited) { return $null }
+    $code = $null
+    try { $code = $Process.ExitCode } catch { $code = $null }
+    if ($null -eq $code -or $code -eq 0) { return $null }
+    return "it stopped with exit code $code before its window opened"
 }
 
 function Start-GuiMode {
@@ -485,10 +772,22 @@ function Start-GuiMode {
         Write-StartupStep -Text "Looking for PowerShell $($needed.Major).$($needed.Minor) or later"
         $pwsh = Get-PowerShell7Installation
     }
-    $plan = Get-GuiHostPlan -Theme $preferences.Theme -FluentStyle $preferences.FluentStyle -Edition $PSVersionTable.PSEdition `
-        -HostVersion $PSVersionTable.PSVersion -WindowsBuild (Get-WindowsBuildNumber) -PowerShell7 $pwsh `
-        -HasWindowsPowerShell ([bool]$windowsPowerShell) -NoHostSwitch:$NoHostSwitch
-    Write-LogMessage -Message "Window host plan: $plan" -Level "DEBUG"
+    $hostFacts = @{
+        Edition = $PSVersionTable.PSEdition; HostVersion = $PSVersionTable.PSVersion; WindowsBuild = (Get-WindowsBuildNumber)
+        HasWindowsPowerShell = [bool]$windowsPowerShell; NoHostSwitch = $NoHostSwitch
+    }
+    $plan = Get-GuiHostPlan @hostFacts -Theme $preferences.Theme -FluentStyle $preferences.FluentStyle -PowerShell7 $pwsh -PromptState $preferences.PowerShell7Prompt
+    Write-LogMessage -Message "Window host plan: $plan (PowerShell 7: $(if ($pwsh) { $pwsh.Version } else { 'not found' }))" -Level "INFO"
+    if ($plan -eq 'OfferInstall' -or $plan -eq 'OfferUpgrade') {
+        # The Windows 11 style is chosen, but PowerShell 7.5+ is missing: offer it, else the standard window.
+        Stop-StartupSplash
+        Set-GuiVisualStyle -Theme $preferences.Theme
+        $pwsh = Resolve-PowerShell7Offer -Plan $plan -Installed $pwsh
+        $preferences = Get-NetworkPreferences
+        $plan = Get-GuiHostPlan @hostFacts -Theme $preferences.Theme -FluentStyle $preferences.FluentStyle -PowerShell7 $pwsh -PromptState 'Declined'
+        Write-LogMessage -Message "Window host plan after the PowerShell 7 offer: $plan" -Level "INFO"
+        Start-StartupSplash
+    }
     if ($plan -eq 'RelaunchFluent' -or $plan -eq 'RelaunchStandard') {
         $hostPath = if ($plan -eq 'RelaunchFluent') { $pwsh.Path } else { $windowsPowerShell }
         $stepText = if ($plan -eq 'RelaunchFluent') { "Starting PowerShell $($pwsh.Version) for the Windows 11 style" } else { 'Starting Windows PowerShell 5.1 for the standard window' }
@@ -499,20 +798,34 @@ function Start-GuiMode {
         $signalName = 'Local\NetworkConfiguration-' + [guid]::NewGuid().ToString('N')
         try { $signal = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $signalName) }
         catch { Write-LogMessage -Message "Startup signal unavailable: $($_.Exception.Message)" -Level "DEBUG" }
-        $process = Start-NetworkScriptProcess -Mode GUI -HostPath $hostPath -NoHostSwitch -StartupSignal $(if ($signal) { $signalName } else { '' })
+        $failure = $null
+        try {
+            $process = Start-NetworkScriptProcess -Mode GUI -HostPath $hostPath -NoHostSwitch -StartupSignal $(if ($signal) { $signalName } else { '' })
+            if (-not $process) { $failure = 'it did not start' }
+        } catch { $failure = $_.Exception.Message }
         if ($signal) {
-            # Meanwhile the startup window shows the steps of the new process too.
-            $statusPath = Get-StartupStatusPath -SignalName $signalName
-            $deadline = (Get-Date).AddSeconds(30)
-            while ($process -and -not $process.HasExited -and (Get-Date) -lt $deadline -and -not $signal.WaitOne(100)) {
-                [void](Show-StartupChildSteps -Path $statusPath)
+            if (-not $failure) {
+                # Meanwhile the startup window shows the steps of the new process too.
+                $statusPath = Get-StartupStatusPath -SignalName $signalName
+                $deadline = (Get-Date).AddSeconds(30)
+                while (-not $process.HasExited -and (Get-Date) -lt $deadline -and -not $signal.WaitOne(100)) {
+                    [void](Show-StartupChildSteps -Path $statusPath)
+                }
+                # A process that ended with an error before its window showed failed to start it.
+                $failure = Get-RelaunchFailure -Process $process -Shown $signal.WaitOne(0)
+                Remove-Item -LiteralPath $statusPath -Force -ErrorAction SilentlyContinue
             }
             $signal.Dispose()
-            Remove-Item -LiteralPath $statusPath -Force -ErrorAction SilentlyContinue
         }
         Complete-StartupStep
-        Stop-StartupSplash
-        return 'Relaunched'
+        if (-not $failure) {
+            Stop-StartupSplash
+            return 'Relaunched'
+        }
+        # No dead end: open the standard window in this process instead.
+        Write-LogMessage -Message "Could not open the window in $(if ($hostPath) { Split-Path -Leaf $hostPath } else { 'the other PowerShell' }): $failure. Opening the standard window here." -Level "WARN"
+        Write-Host "  That did not work ($failure). The standard window opens instead." -ForegroundColor Yellow
+        $plan = 'Standard'
     }
 
     # A console window of our own is hidden while the window is open. Windows Terminal keeps its
@@ -1300,7 +1613,8 @@ function Invoke-FirstRunConsole {
     Write-Host ""
     Write-Host "  1/4  Logging" -ForegroundColor White
     Write-Host "       Records actions and errors, with IP addresses partly hidden (192.168.1.xxx)." -ForegroundColor Gray
-    Write-Host "       Stays on this PC. Nothing goes online unless you ask (vendor lookup, update check)." -ForegroundColor Gray
+    Write-Host "       Stays on this PC. Nothing goes online unless you ask (vendor lookup, update check," -ForegroundColor Gray
+    Write-Host "       installing PowerShell 7 for the Windows 11 style)." -ForegroundColor Gray
     Write-Host "       Change it or read more later under P (Privacy)." -ForegroundColor DarkGray
     $logging = Read-YesNo -Prompt "       Keep a log on this PC?" -Default $false
     Write-Host ""

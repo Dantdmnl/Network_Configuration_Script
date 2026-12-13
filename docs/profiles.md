@@ -18,7 +18,7 @@ the same file name, such as `Lab Site` and `Lab-Site`, are refused: choose anoth
 
 ## Apply a profile
 
-**Window:** **...** > **IP profiles**, select the profile, choose the adapter under **Apply to**
+**Window:** **...** > **IP profiles** (`Ctrl+P`), select the profile, choose the adapter under **Apply to**
 (the selected adapter at first) and choose **Apply...**, or double-click the profile. The settings
 dialog opens with the profile filled in, so you can check or change it before applying. You can also
 pick a profile at the top of **Configure IP**.

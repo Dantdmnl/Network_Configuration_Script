@@ -1,6 +1,6 @@
 # Privacy and data
 
-The script keeps its data on your PC. Two actions contact the internet, and only when you start
+The script keeps its data on your PC. Three actions contact the internet, and only when you start
 them.
 
 ## What leaves your PC
@@ -9,6 +9,7 @@ them.
 | --- | --- | --- |
 | MAC vendor lookup | The first six digits of the MAC address you look up | `api.macvendors.com` |
 | Update check | A request for the latest release of the update source; when you install, the download of the script | GitHub (the official repository unless you choose another) |
+| Install PowerShell 7 | winget's request for the `Microsoft.PowerShell` package, and its download | winget's source and Microsoft |
 
 Diagnostics such as ping, DNS lookup and traceroute send network traffic to the addresses you
 enter, as those tools always do.

@@ -15,7 +15,7 @@ $functionNames = @('Read-YesNo', 'Get-ValidatedInput', 'Read-IPConfigurationSett
     'Write-MenuOption', 'Write-MenuSection', 'Show-MainMenu', 'Get-InterfaceStatus', 'Start-LiveInterfaceMonitor', 'Remove-AllLogs', 'Update-NetworkScript',
     'Confirm-NetworkChange', 'Test-WirelessAdapter', 'ConvertFrom-NetshWlanInterfaces', 'Invoke-DontFragmentPing', 'Test-MTUSize',
     'Save-IPProfile', 'Get-GuiLineKind', 'ConvertTo-GuiOutputLines', 'ConvertTo-SubnetMaskText', 'Format-GuiByteCount', 'ConvertTo-GuiAdapterRow',
-    'Compare-GuiAdapterRows', 'Test-GuiStaticInput', 'Get-GuiAdapterSummary', 'Get-GuiIPDialogDefaults', 'Get-FluentRequirement', 'Get-GuiHostPlan',
+    'Compare-GuiAdapterRows', 'Test-GuiStaticInput', 'Get-GuiAdapterSummary', 'Get-GuiIPDialogDefaults', 'Get-FluentRequirement', 'Get-GuiHostPlan', 'Get-WingetExitDescription', 'Get-RelaunchFailure',
     'Get-NetworkPreferenceDefaults', 'Test-NetworkPreferenceValue', 'Get-NetworkPreferences', 'Set-NetworkPreference', 'Get-NetworkScriptLaunchArguments',
     'Import-GDPRConsent', 'Set-LoggingConsent', 'Clear-NetworkLogFiles', 'Clear-NetworkLocalData', 'Add-GuiActivity')
 if ($TestLibraryPath) { . $TestLibraryPath }
@@ -1139,16 +1139,37 @@ Er is 1 interface op het systeem:
         }
         It 'chooses where the window runs' {
             $pwsh = [pscustomobject]@{ Path = 'C:\pwsh.exe'; Version = [version]'7.5.1' }
-            $plan = { param($Theme = 'Modern', $Fluent = $true, $Edition = 'Desktop', $Version = '5.1', $Build = 22631, $Pwsh = $pwsh, [switch]$NoSwitch)
-                Get-GuiHostPlan -Theme $Theme -FluentStyle $Fluent -Edition $Edition -HostVersion $Version -WindowsBuild $Build -PowerShell7 $Pwsh -NoHostSwitch:$NoSwitch }
+            $plan = { param($Theme = 'Modern', $Fluent = $true, $Edition = 'Desktop', $Version = '5.1', $Build = 22631, $Pwsh = $pwsh, $Prompt = 'Ask', [switch]$NoSwitch)
+                Get-GuiHostPlan -Theme $Theme -FluentStyle $Fluent -Edition $Edition -HostVersion $Version -WindowsBuild $Build -PowerShell7 $Pwsh -PromptState $Prompt -NoHostSwitch:$NoSwitch }
+            $old = [pscustomobject]@{ Path = 'x'; Version = [version]'7.4.0' }
             (& $plan) | Should Be 'RelaunchFluent'
             (& $plan -NoSwitch) | Should Be 'Standard'
             (& $plan -Edition 'Core' -Version '7.5.0') | Should Be 'Fluent'
-            (& $plan -Edition 'Core' -Version '7.4.6' -Pwsh $null) | Should Be 'RelaunchStandard'
+            (& $plan -Edition 'Core' -Version '7.4.6' -Pwsh $null) | Should Be 'OfferUpgrade'
+            (& $plan -Edition 'Core' -Version '7.4.6' -Pwsh $null -Prompt 'Declined') | Should Be 'RelaunchStandard'
             (& $plan -Theme 'Classic' -Edition 'Core' -Version '7.5.0') | Should Be 'RelaunchStandard'
-            (& $plan -Pwsh ([pscustomobject]@{ Path = 'x'; Version = [version]'7.4.0' })) | Should Be 'Standard'
             (& $plan -Build 17134) | Should Be 'Standard'
             (& $plan -Fluent $false) | Should Be 'Standard'
+            # The Windows 11 style is saved, but PowerShell 7.5+ is missing: offer it once, never a dead end.
+            (& $plan -Pwsh $null) | Should Be 'OfferInstall'
+            (& $plan -Pwsh $old) | Should Be 'OfferUpgrade'
+            (& $plan -Pwsh $null -Prompt 'Declined') | Should Be 'Standard'
+            (& $plan -Pwsh $old -Prompt 'Declined') | Should Be 'Standard'
+            (& $plan -Pwsh $null -NoSwitch) | Should Be 'Standard'
+            (& $plan -Pwsh $null -Theme 'Classic') | Should Be 'Standard'
+            (& $plan -Pwsh $null -Fluent $false) | Should Be 'Standard'
+            (& $plan -Pwsh $null -Build 17134) | Should Be 'Standard'
+        }
+        It 'explains winget results and failed window processes' {
+            (Get-WingetExitDescription -ExitCode 0) | Should Match 'success'
+            (Get-WingetExitDescription -ExitCode $null) | Should Match 'did not report'
+            (Get-WingetExitDescription -ExitCode -1978335135) | Should Match 'already installed'
+            (Get-WingetExitDescription -ExitCode -1) | Should Match '0xFFFFFFFF'
+            (Get-RelaunchFailure -Process $null -Shown $false) | Should BeNullOrEmpty
+            (Get-RelaunchFailure -Process ([pscustomobject]@{ HasExited = $false; ExitCode = $null }) -Shown $false) | Should BeNullOrEmpty
+            (Get-RelaunchFailure -Process ([pscustomobject]@{ HasExited = $true; ExitCode = 0 }) -Shown $false) | Should BeNullOrEmpty
+            (Get-RelaunchFailure -Process ([pscustomobject]@{ HasExited = $true; ExitCode = 1 }) -Shown $true) | Should BeNullOrEmpty
+            (Get-RelaunchFailure -Process ([pscustomobject]@{ HasExited = $true; ExitCode = 1 }) -Shown $false) | Should Match 'exit code 1'
         }
         It 'builds the relaunch command line' {
             (Get-NetworkScriptLaunchArguments -Mode GUI -ScriptPath 'C:\a b\s.ps1' -NoHostSwitch) |
@@ -1165,6 +1186,10 @@ Er is 1 interface op het systeem:
             $saved.AutoRefresh | Should Be $false
             { Set-NetworkPreference -Name Theme -Value 'Neon' -Path $path } | Should Throw
             { Set-NetworkPreference -Name FluentStyle -Value 'yes' -Path $path } | Should Throw
+            (Get-NetworkPreferences -Path $path).PowerShell7Prompt | Should Be 'Ask'
+            Set-NetworkPreference -Name PowerShell7Prompt -Value 'Declined' -Path $path
+            (Get-NetworkPreferences -Path $path).PowerShell7Prompt | Should Be 'Declined'
+            { Set-NetworkPreference -Name PowerShell7Prompt -Value 'Never' -Path $path } | Should Throw
             '{"Theme":"Neon","PreferredMode":"GUI","Extra":1}' | Set-Content -LiteralPath $path
             $mixed = Get-NetworkPreferences -Path $path
             $mixed.Theme | Should Be 'Modern'

@@ -1,4 +1,4 @@
-# Version: 3.2.1
+# Version: 3.3
 #Requires -Version 5.1
 # Network Configuration Script
 #
@@ -503,6 +503,7 @@ function Get-GDPRConsent {
     Write-Host "  [OK] Logs, profiles, and backups are stored locally" -ForegroundColor Gray
     Write-Host "  - MAC vendor lookup sends a MAC prefix to api.macvendors.com" -ForegroundColor Gray
     Write-Host "  - Checking for updates contacts GitHub (the chosen update source) and downloads the release script" -ForegroundColor Gray
+    Write-Host "  - Installing PowerShell 7 (when you choose it, for the Windows 11 style) downloads it from Microsoft with winget" -ForegroundColor Gray
     Write-Host "  [OK] IP addresses are pseudonymized (last octet hidden)" -ForegroundColor Gray
     Write-Host "  [OK] You can delete logs or all local data at any time" -ForegroundColor Gray
     Write-Host "  [OK] Logs are stored in: $script:AppDataDir" -ForegroundColor Gray
@@ -666,6 +667,7 @@ function Show-PrivacyNotice {
     Write-Host "   - Logs, profiles, and backups are stored locally" -ForegroundColor Green
     Write-Host "   - MAC vendor lookup sends the first 6 MAC digits to api.macvendors.com" -ForegroundColor White
     Write-Host "   - Update checks read the latest GitHub release of the update source and download its script" -ForegroundColor White
+    Write-Host "   - Installing PowerShell 7 for the Windows 11 style uses winget, which downloads it from Microsoft" -ForegroundColor White
     Write-Host ""
     Write-Host "7. DATA CONTROLS" -ForegroundColor Yellow
     Write-Host "   - View logs" -ForegroundColor White
@@ -8225,6 +8227,7 @@ function Get-NetworkPreferenceDefaults {
         PreferredMode = 'Prompt'   # Prompt, GUI or CLI
         Theme = 'Modern'           # Modern or Classic
         FluentStyle = $true        # Windows 11 style for Modern, when PowerShell 7.5+ is available
+        PowerShell7Prompt = 'Ask'  # Ask once to install PowerShell 7 for the Windows 11 style, or Declined
         AutoRefresh = $true        # The window watches adapters for changes
         HideAddresses = $false     # The window hides the last part of IP and MAC addresses
         UpdateRepository = (Get-NetworkScriptDefaultRepository)   # GitHub owner/repository for updates
@@ -8241,6 +8244,7 @@ function Test-NetworkPreferenceValue {
         'PreferredMode' { return ($Value -is [string] -and $Value -in @('Prompt', 'GUI', 'CLI')) }
         'Theme' { return ($Value -is [string] -and $Value -in @('Modern', 'Classic')) }
         'FluentStyle' { return ($Value -is [bool]) }
+        'PowerShell7Prompt' { return ($Value -is [string] -and $Value -in @('Ask', 'Declined')) }
         'AutoRefresh' { return ($Value -is [bool]) }
         'HideAddresses' { return ($Value -is [bool]) }
         'UpdateRepository' { return ($Value -is [string] -and (Test-NetworkScriptRepository -Repository $Value)) }
@@ -8333,10 +8337,40 @@ function ConvertTo-PowerShellReleaseVersion {
     return [version]('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3])
 }
 
+function Get-PowerShell7RegisteredLocations {
+    <# .SYNOPSIS
+        Install folders that PowerShell 7 MSI installs recorded in the 64-bit and 32-bit registry
+        views. This finds custom folders, and a fresh install whose PATH change this process lacks.
+    #>
+    $locations = New-Object System.Collections.Generic.List[string]
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+        $base = $null
+        try {
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+            $versions = $base.OpenSubKey('SOFTWARE\Microsoft\PowerShellCore\InstalledVersions')
+            if (-not $versions) { continue }
+            foreach ($name in $versions.GetSubKeyNames()) {
+                $key = $versions.OpenSubKey($name)
+                if (-not $key) { continue }
+                $location = [string]$key.GetValue('InstallLocation')
+                if (-not $location) { $location = [string]$key.GetValue('InstallDir') }
+                if ($location -and -not $locations.Contains($location)) { $locations.Add($location) }
+                $key.Close()
+            }
+            $versions.Close()
+        } catch {
+            Write-LogMessage -Message "Could not read PowerShell 7 install locations: $($_.Exception.Message)" -Level "DEBUG"
+        } finally {
+            if ($base) { $base.Close() }
+        }
+    }
+    return $locations.ToArray()
+}
+
 function Get-PowerShell7Installation {
     <# .SYNOPSIS
         Finds the newest stable PowerShell 7 without starting it. Returns Path and Version, or $null.
-        Covers MSI installs (Program Files, PATH) and the MSIX package that winget installs.
+        Covers MSI installs (Program Files, PATH, registry) and the MSIX package that winget installs.
     #>
     $paths = New-Object System.Collections.Generic.List[string]
     if ($PSVersionTable.PSEdition -eq 'Core') { $paths.Add((Join-Path $PSHOME 'pwsh.exe')) }
@@ -8346,6 +8380,7 @@ function Get-PowerShell7Installation {
     foreach ($command in @(Get-Command -Name 'pwsh.exe' -CommandType Application -All -ErrorAction SilentlyContinue)) {
         if ($command.Source) { $paths.Add($command.Source) }
     }
+    foreach ($location in @(Get-PowerShell7RegisteredLocations)) { $paths.Add((Join-Path $location 'pwsh.exe')) }
 
     $best = $null
     foreach ($path in @($paths | Select-Object -Unique)) {
@@ -8394,6 +8429,10 @@ function Get-GuiHostPlan {
         Standard         - the Windows Forms window, in this process
         RelaunchFluent   - start the window in the installed PowerShell 7.5+
         RelaunchStandard - start the window in Windows PowerShell 5.1
+        OfferInstall     - the Windows 11 style is chosen but PowerShell 7 is missing: offer to install it
+        OfferUpgrade     - the Windows 11 style is chosen but PowerShell 7 is too old: offer to update it
+    .PARAMETER PromptState
+        Ask, or Declined once the user said no: then the standard window opens without asking.
     #>
     param (
         [string]$Theme,
@@ -8403,13 +8442,19 @@ function Get-GuiHostPlan {
         [int]$WindowsBuild,
         $PowerShell7,
         [bool]$HasWindowsPowerShell = $true,
+        [string]$PromptState = 'Ask',
         [switch]$NoHostSwitch
     )
     $requirement = Get-FluentRequirement
     $wantsFluent = $Theme -eq 'Modern' -and $FluentStyle -and $WindowsBuild -ge $requirement.WindowsBuild
     if ($wantsFluent) {
         if ($Edition -eq 'Core' -and $HostVersion -ge $requirement.PowerShell) { return 'Fluent' }
-        if (-not $NoHostSwitch -and $PowerShell7 -and [version]$PowerShell7.Version -ge $requirement.PowerShell) { return 'RelaunchFluent' }
+        $ready = $PowerShell7 -and [version]$PowerShell7.Version -ge $requirement.PowerShell
+        if ($ready -and -not $NoHostSwitch) { return 'RelaunchFluent' }
+        if (-not $ready -and -not $NoHostSwitch -and $PromptState -ne 'Declined') {
+            if ($PowerShell7 -or $Edition -eq 'Core') { return 'OfferUpgrade' }
+            return 'OfferInstall'
+        }
     }
     if ($Edition -eq 'Core' -and -not $NoHostSwitch -and $HasWindowsPowerShell) { return 'RelaunchStandard' }
     return 'Standard'
@@ -8419,20 +8464,245 @@ function Get-FluentAvailability {
     <#
     .SYNOPSIS
         Whether the Windows 11 style can be used on this PC, and why not. For Preferences.
+    .OUTPUTS
+        Available, Reason, and Action: None, Install or Upgrade (what would make it available).
     #>
     $requirement = Get-FluentRequirement
     if ((Get-WindowsBuildNumber) -lt $requirement.WindowsBuild) {
-        return [pscustomobject]@{ Available = $false; Reason = 'The Windows 11 style needs Windows 10 version 1809 or later.' }
+        return [pscustomobject]@{ Available = $false; Action = 'None'; Reason = 'The Windows 11 style needs Windows 10 version 1809 or later.' }
     }
     if ($PSVersionTable.PSEdition -eq 'Core' -and $PSVersionTable.PSVersion -ge $requirement.PowerShell) {
-        return [pscustomobject]@{ Available = $true; Reason = "Runs in PowerShell $($PSVersionTable.PSVersion)." }
+        return [pscustomobject]@{ Available = $true; Action = 'None'; Reason = "Runs in PowerShell $($PSVersionTable.PSVersion)." }
     }
     $pwsh = Get-PowerShell7Installation
     if ($pwsh -and $pwsh.Version -ge $requirement.PowerShell) {
-        return [pscustomobject]@{ Available = $true; Reason = "Runs in PowerShell $($pwsh.Version)." }
+        return [pscustomobject]@{ Available = $true; Action = 'None'; Reason = "Runs in PowerShell $($pwsh.Version)." }
     }
     $found = if ($pwsh) { " PowerShell $($pwsh.Version) is installed." } else { ' PowerShell 7 is not installed.' }
-    return [pscustomobject]@{ Available = $false; Reason = "The Windows 11 style needs PowerShell $($requirement.PowerShell.ToString(2)) or later.$found" }
+    return [pscustomobject]@{
+        Available = $false
+        Action = $(if ($pwsh) { 'Upgrade' } else { 'Install' })
+        Reason = "The Windows 11 style needs PowerShell $($requirement.PowerShell.ToString(2)) or later.$found"
+    }
+}
+
+function Get-WingetExitDescription {
+    <# .SYNOPSIS
+        Explains common winget and installer exit codes. Pure function.
+    #>
+    param ($ExitCode)
+    if ($null -eq $ExitCode -or "$ExitCode" -eq '') { return 'winget did not report a result.' }
+    $code = [int64]$ExitCode
+    # 0xFFFFFFFF is -1 in PowerShell; mask with the unsigned value as a 64-bit number instead.
+    $hex = '0x{0:X8}' -f ([uint32]($code -band [int64]4294967295))
+    $text = switch ($hex) {
+        '0x00000000' { 'winget reported success' }
+        '0x8A15002B' { 'no newer version was available' }
+        '0x8A150061' { 'PowerShell 7 is already installed' }
+        '0x8A150109' { 'Windows must restart to finish the installation' }
+        '0x8A150011' { 'the installer failed' }
+        '0x8A150014' { 'no internet connection, or winget could not reach its source' }
+        '0x00000642' { 'the installation was cancelled' }
+        '0x000004C7' { 'the installation was cancelled' }
+        default { 'winget reported an error' }
+    }
+    return "$text (code $hex)."
+}
+
+function Wait-PowerShell7Installation {
+    <# .SYNOPSIS
+        Looks for PowerShell 7.5+ until it appears or the timeout ends: installers can still be
+        finishing when winget returns. Windows keep responding meanwhile. Returns what it found.
+    #>
+    param ([int]$TimeoutSeconds = 20)
+    $requirement = Get-FluentRequirement
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $installation = Get-PowerShell7Installation
+        if ($installation -and $installation.Version -ge $requirement.PowerShell) { return $installation }
+        $until = (Get-Date).AddMilliseconds(1000)
+        while ((Get-Date) -lt $until) {
+            if ('System.Windows.Forms.Application' -as [type]) { [System.Windows.Forms.Application]::DoEvents() }
+            Start-Sleep -Milliseconds 50
+        }
+    } while ((Get-Date) -lt $deadline)
+    return (Get-PowerShell7Installation)
+}
+
+function Invoke-PowerShell7Installer {
+    <# .SYNOPSIS
+        Runs winget in a background runspace behind a small progress window. Returns its exit code.
+    #>
+    param ([Parameter(Mandatory=$true)][string]$WingetPath, [Parameter(Mandatory=$true)][string]$ArgumentLine, [string]$Text)
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $installWorker = [PowerShell]::Create()
+    $installDialog = New-Object System.Windows.Forms.Form
+    $installTimer = New-Object System.Windows.Forms.Timer
+    try {
+        $installDialog.Text = 'PowerShell 7'
+        $installDialog.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+        $installDialog.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+        $installDialog.ClientSize = New-Object System.Drawing.Size(420, 96)
+        $installDialog.FormBorderStyle = 'FixedDialog'
+        $installDialog.StartPosition = 'CenterScreen'
+        $installDialog.ControlBox = $false
+        $installDialog.ShowInTaskbar = $true
+        $installLabel = New-Object System.Windows.Forms.Label
+        $installLabel.Text = $Text
+        $installLabel.SetBounds(16, 14, 388, 40)
+        $installProgress = New-Object System.Windows.Forms.ProgressBar
+        $installProgress.Style = 'Marquee'
+        $installProgress.SetBounds(16, 62, 388, 18)
+        $installDialog.Controls.AddRange([System.Windows.Forms.Control[]]@($installLabel, $installProgress))
+        [void]$installWorker.AddScript({
+            param($Path, $Arguments)
+            $process = Start-Process -FilePath $Path -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            $process.ExitCode
+        }.ToString()).AddArgument($WingetPath).AddArgument($ArgumentLine)
+        $installPending = $installWorker.BeginInvoke()
+        $installTimer.Interval = 200
+        $installTimer.Add_Tick({ if ($installPending.IsCompleted) { $installTimer.Stop(); $installDialog.Close() } })
+        $installTimer.Start()
+        $installDialog.Add_Shown({ [void](Set-GuiForeground -Handle $installDialog.Handle) })
+        [void]$installDialog.ShowDialog()
+        $installResult = $installWorker.EndInvoke($installPending)
+        if ($installWorker.HadErrors -and $installWorker.Streams.Error.Count) { throw $installWorker.Streams.Error[0].Exception }
+        return ($installResult | Select-Object -Last 1)
+    } finally {
+        $installTimer.Stop()
+        $installTimer.Dispose()
+        $installDialog.Dispose()
+        $installWorker.Dispose()
+    }
+}
+
+function Install-PowerShell7 {
+    <# .SYNOPSIS
+        Installs or updates PowerShell 7 with winget. Returns Success, Installation (what is
+        installed afterwards) and Message.
+    #>
+    param ([switch]$Upgrade)
+    $requirement = Get-FluentRequirement
+    $winget = Get-Command -Name 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $winget) {
+        Write-LogMessage -Message 'PowerShell 7 cannot be installed here: winget is missing' -Level "WARN"
+        return [pscustomobject]@{ Success = $false; Installation = $null; Message = 'winget (App Installer) is not available on this PC.' }
+    }
+    $verb = if ($Upgrade) { 'upgrade' } else { 'install' }
+    $arguments = "$verb --id Microsoft.PowerShell --exact --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity"
+    Write-LogMessage -Message "PowerShell 7 $verb started" -Level "INFO"
+    $exitCode = $null
+    try {
+        $exitCode = Invoke-PowerShell7Installer -WingetPath $winget.Source -ArgumentLine $arguments `
+            -Text "$(if ($Upgrade) { 'Updating' } else { 'Installing' }) PowerShell 7 with winget. This can take a few minutes."
+    } catch {
+        Write-LogMessage -Message "PowerShell 7 $verb could not start: $($_.Exception.Message)" -Level "WARN"
+    }
+    # Judge by what is installed, not by the exit code: winget can report an error while the
+    # installer succeeded (or had already), and the files can appear a moment later.
+    $installation = Wait-PowerShell7Installation -TimeoutSeconds $(if ($null -eq $exitCode) { 3 } else { 20 })
+    $success = [bool]($installation -and $installation.Version -ge $requirement.PowerShell)
+    $outcome = Get-WingetExitDescription -ExitCode $exitCode
+    Write-LogMessage -Message "PowerShell 7 $verb finished: $outcome Found: $(if ($installation) { $installation.Version } else { 'none' })" -Level $(if ($success) { 'INFO' } else { 'WARN' })
+    $message = if ($success) { "PowerShell $($installation.Version) is installed." }
+        elseif ($installation) { "PowerShell $($installation.Version) is installed, but the Windows 11 style needs $($requirement.PowerShell.ToString(2)) or later: $outcome" }
+        else { "PowerShell 7 could not be found after installing: $outcome" }
+    return [pscustomobject]@{ Success = $success; Installation = $installation; Message = $message }
+}
+
+function Invoke-PowerShell7Setup {
+    <# .SYNOPSIS
+        Installs or updates PowerShell 7 and explains a failure, with the Microsoft download page
+        as a way out. Returns the installation when it is ready, otherwise $null.
+    #>
+    param ([switch]$Upgrade)
+    $result = Install-PowerShell7 -Upgrade:$Upgrade
+    if ($result.Success) { return $result.Installation }
+    $answer = Show-GuiMessage -Title 'PowerShell 7' -Icon Warning -Buttons YesNo -YesText 'Open the download page' -NoText 'Close' `
+        -Message "$($result.Message)`n`nThe standard window works without it. Open the Microsoft download page to install PowerShell 7 yourself?"
+    if ($answer -eq 'Yes') {
+        try { Start-Process -FilePath 'https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows' -ErrorAction Stop }
+        catch { Write-LogMessage -Message "Could not open the download page: $($_.Exception.Message)" -Level "WARN" }
+    }
+    return $null
+}
+
+function Show-PowerShell7Offer {
+    <# .SYNOPSIS
+        Asks whether to install (or update) PowerShell 7 for the Windows 11 style. Returns Install or Decline.
+    #>
+    param ([ValidateSet('Install', 'Upgrade')][string]$Kind = 'Install', [version]$InstalledVersion)
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $needed = (Get-FluentRequirement).PowerShell.ToString(2)
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'Network Configuration'
+    $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+    $form.ClientSize = New-Object System.Drawing.Size(470, 250)
+    $form.FormBorderStyle = 'FixedDialog'
+    $form.StartPosition = 'CenterScreen'
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ShowInTaskbar = $true
+    $heading = New-Object System.Windows.Forms.Label
+    $heading.Text = 'The Windows 11 style needs PowerShell 7'
+    $heading.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 13)
+    $heading.SetBounds(20, 16, 430, 30)
+    $body = New-Object System.Windows.Forms.Label
+    $body.Text = $(if ($Kind -eq 'Upgrade') {
+        "Your preferences ask for the Windows 11 style (light and dark mode). It needs PowerShell $needed or later; this PC has PowerShell $InstalledVersion.`n`n" +
+        "Updating with winget does not change your network settings. It downloads PowerShell from Microsoft."
+    } else {
+        "Your preferences ask for the Windows 11 style (light and dark mode). It runs on PowerShell 7, Microsoft's free, current PowerShell, which is not installed on this PC.`n`n" +
+        "winget installs it next to Windows PowerShell and downloads it from Microsoft. Your network settings do not change."
+    })
+    $body.SetBounds(20, 54, 430, 112)
+    $note = New-Object System.Windows.Forms.Label
+    $note.Text = 'Without it the standard window opens. You can install it later under Preferences.'
+    $note.ForeColor = [System.Drawing.SystemColors]::GrayText
+    $note.SetBounds(20, 170, 430, 34)
+    $install = New-Object System.Windows.Forms.Button
+    $install.Text = $(if ($Kind -eq 'Upgrade') { 'Update PowerShell 7' } else { 'Install PowerShell 7' })
+    $install.SetBounds(156, 208, 160, 30)
+    $install.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $standard = New-Object System.Windows.Forms.Button
+    $standard.Text = 'Standard window'
+    $standard.SetBounds(326, 208, 124, 30)
+    $standard.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.Controls.AddRange([System.Windows.Forms.Control[]]@($heading, $body, $note, $install, $standard))
+    $form.AcceptButton = $install
+    $form.CancelButton = $standard
+    $form.Add_Shown({ [void](Set-GuiForeground -Handle $form.Handle) })
+    try { $answer = $form.ShowDialog() } finally { $form.Dispose() }
+    if ($answer -eq [System.Windows.Forms.DialogResult]::OK) { return 'Install' }
+    return 'Decline'
+}
+
+function Resolve-PowerShell7Offer {
+    <#
+    .SYNOPSIS
+        Acts on an OfferInstall or OfferUpgrade plan. Returns the PowerShell 7.5+ installation to
+        start the window in, or $null for the standard window. Saying no turns the Windows 11
+        style off, so the question does not come back; turning it on under Preferences asks again.
+    #>
+    param ([ValidateSet('OfferInstall', 'OfferUpgrade')][string]$Plan, $Installed)
+    $kind = if ($Plan -eq 'OfferUpgrade') { 'Upgrade' } else { 'Install' }
+    $answer = 'Decline'
+    try { $answer = Show-PowerShell7Offer -Kind $kind -InstalledVersion $(if ($Installed) { $Installed.Version }) }
+    catch { Write-LogMessage -Message "The PowerShell 7 offer could not be shown: $($_.Exception.Message)" -Level "WARN" }
+    if ($answer -ne 'Install') {
+        try {
+            Set-NetworkPreference -Name PowerShell7Prompt -Value 'Declined'
+            Set-NetworkPreference -Name FluentStyle -Value $false
+        } catch { Write-LogMessage -Message "Could not save the PowerShell 7 choice: $($_.Exception.Message)" -Level "WARN" }
+        Write-LogMessage -Message 'PowerShell 7 offer declined; the Windows 11 style is off' -Level "INFO"
+        return $null
+    }
+    try { return (Invoke-PowerShell7Setup -Upgrade:($kind -eq 'Upgrade')) }
+    catch {
+        Write-LogMessage -Message "PowerShell 7 setup failed: $($_.Exception.Message)" -Level "WARN"
+        return $null
+    }
 }
 
 function Get-NetworkScriptLaunchArguments {
@@ -8477,7 +8747,11 @@ function Start-NetworkScriptProcess {
     } finally {
         if ($resetModulePath) { $env:PSModulePath = $modulePath }
     }
-    if ($process) { Grant-NetworkForeground -ProcessId $process.Id }
+    if ($process) {
+        # Holding the handle keeps the exit code readable after the process ends.
+        try { $null = $process.Handle } catch { Write-Verbose "No process handle: $_" }
+        Grant-NetworkForeground -ProcessId $process.Id
+    }
     return $process
 }
 
@@ -8640,8 +8914,9 @@ function Get-GuiPrivacySummary {
         "adapter names and IP settings with the last part of every IP address hidden (192.168.1.xxx).`n`n" +
         "Logs, profiles and backups stay on this PC in $script:AppDataDir. Profiles and backups keep full IP settings " +
         "so they can be applied or restored.`n`n" +
-        "Only two actions contact the internet, and only when you choose them: the MAC vendor lookup sends the first " +
-        "six digits of a MAC address to api.macvendors.com, and the update check reads the latest release from GitHub.`n`n" +
+        "Only these actions contact the internet, and only when you choose them: the MAC vendor lookup sends the first " +
+        "six digits of a MAC address to api.macvendors.com, the update check reads the latest release from GitHub, and " +
+        "installing PowerShell 7 for the Windows 11 style downloads it from Microsoft with winget.`n`n" +
         "The script works the same without logging. You can change this choice and delete your data at any time under Privacy.")
 }
 
@@ -8661,6 +8936,20 @@ function Read-StartupMode {
     $choice = (Read-Host "  Choose (Enter = 1)").Trim()
     if ($choice -eq '2' -or $choice -eq 'CLI') { return 'CLI' }
     return 'GUI'
+}
+
+function Get-RelaunchFailure {
+    <# .SYNOPSIS
+        Why a process started for the window failed, or $null when it did not: it ended with an
+        error code before its window showed. A clean exit (it handed over to another process, or
+        opened the console menu) is no failure.
+    #>
+    param ($Process, [bool]$Shown)
+    if ($Shown -or -not $Process -or -not $Process.HasExited) { return $null }
+    $code = $null
+    try { $code = $Process.ExitCode } catch { $code = $null }
+    if ($null -eq $code -or $code -eq 0) { return $null }
+    return "it stopped with exit code $code before its window opened"
 }
 
 function Start-GuiMode {
@@ -8699,10 +8988,22 @@ function Start-GuiMode {
         Write-StartupStep -Text "Looking for PowerShell $($needed.Major).$($needed.Minor) or later"
         $pwsh = Get-PowerShell7Installation
     }
-    $plan = Get-GuiHostPlan -Theme $preferences.Theme -FluentStyle $preferences.FluentStyle -Edition $PSVersionTable.PSEdition `
-        -HostVersion $PSVersionTable.PSVersion -WindowsBuild (Get-WindowsBuildNumber) -PowerShell7 $pwsh `
-        -HasWindowsPowerShell ([bool]$windowsPowerShell) -NoHostSwitch:$NoHostSwitch
-    Write-LogMessage -Message "Window host plan: $plan" -Level "DEBUG"
+    $hostFacts = @{
+        Edition = $PSVersionTable.PSEdition; HostVersion = $PSVersionTable.PSVersion; WindowsBuild = (Get-WindowsBuildNumber)
+        HasWindowsPowerShell = [bool]$windowsPowerShell; NoHostSwitch = $NoHostSwitch
+    }
+    $plan = Get-GuiHostPlan @hostFacts -Theme $preferences.Theme -FluentStyle $preferences.FluentStyle -PowerShell7 $pwsh -PromptState $preferences.PowerShell7Prompt
+    Write-LogMessage -Message "Window host plan: $plan (PowerShell 7: $(if ($pwsh) { $pwsh.Version } else { 'not found' }))" -Level "INFO"
+    if ($plan -eq 'OfferInstall' -or $plan -eq 'OfferUpgrade') {
+        # The Windows 11 style is chosen, but PowerShell 7.5+ is missing: offer it, else the standard window.
+        Stop-StartupSplash
+        Set-GuiVisualStyle -Theme $preferences.Theme
+        $pwsh = Resolve-PowerShell7Offer -Plan $plan -Installed $pwsh
+        $preferences = Get-NetworkPreferences
+        $plan = Get-GuiHostPlan @hostFacts -Theme $preferences.Theme -FluentStyle $preferences.FluentStyle -PowerShell7 $pwsh -PromptState 'Declined'
+        Write-LogMessage -Message "Window host plan after the PowerShell 7 offer: $plan" -Level "INFO"
+        Start-StartupSplash
+    }
     if ($plan -eq 'RelaunchFluent' -or $plan -eq 'RelaunchStandard') {
         $hostPath = if ($plan -eq 'RelaunchFluent') { $pwsh.Path } else { $windowsPowerShell }
         $stepText = if ($plan -eq 'RelaunchFluent') { "Starting PowerShell $($pwsh.Version) for the Windows 11 style" } else { 'Starting Windows PowerShell 5.1 for the standard window' }
@@ -8713,20 +9014,34 @@ function Start-GuiMode {
         $signalName = 'Local\NetworkConfiguration-' + [guid]::NewGuid().ToString('N')
         try { $signal = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $signalName) }
         catch { Write-LogMessage -Message "Startup signal unavailable: $($_.Exception.Message)" -Level "DEBUG" }
-        $process = Start-NetworkScriptProcess -Mode GUI -HostPath $hostPath -NoHostSwitch -StartupSignal $(if ($signal) { $signalName } else { '' })
+        $failure = $null
+        try {
+            $process = Start-NetworkScriptProcess -Mode GUI -HostPath $hostPath -NoHostSwitch -StartupSignal $(if ($signal) { $signalName } else { '' })
+            if (-not $process) { $failure = 'it did not start' }
+        } catch { $failure = $_.Exception.Message }
         if ($signal) {
-            # Meanwhile the startup window shows the steps of the new process too.
-            $statusPath = Get-StartupStatusPath -SignalName $signalName
-            $deadline = (Get-Date).AddSeconds(30)
-            while ($process -and -not $process.HasExited -and (Get-Date) -lt $deadline -and -not $signal.WaitOne(100)) {
-                [void](Show-StartupChildSteps -Path $statusPath)
+            if (-not $failure) {
+                # Meanwhile the startup window shows the steps of the new process too.
+                $statusPath = Get-StartupStatusPath -SignalName $signalName
+                $deadline = (Get-Date).AddSeconds(30)
+                while (-not $process.HasExited -and (Get-Date) -lt $deadline -and -not $signal.WaitOne(100)) {
+                    [void](Show-StartupChildSteps -Path $statusPath)
+                }
+                # A process that ended with an error before its window showed failed to start it.
+                $failure = Get-RelaunchFailure -Process $process -Shown $signal.WaitOne(0)
+                Remove-Item -LiteralPath $statusPath -Force -ErrorAction SilentlyContinue
             }
             $signal.Dispose()
-            Remove-Item -LiteralPath $statusPath -Force -ErrorAction SilentlyContinue
         }
         Complete-StartupStep
-        Stop-StartupSplash
-        return 'Relaunched'
+        if (-not $failure) {
+            Stop-StartupSplash
+            return 'Relaunched'
+        }
+        # No dead end: open the standard window in this process instead.
+        Write-LogMessage -Message "Could not open the window in $(if ($hostPath) { Split-Path -Leaf $hostPath } else { 'the other PowerShell' }): $failure. Opening the standard window here." -Level "WARN"
+        Write-Host "  That did not work ($failure). The standard window opens instead." -ForegroundColor Yellow
+        $plan = 'Standard'
     }
 
     # A console window of our own is hidden while the window is open. Windows Terminal keeps its
@@ -9514,7 +9829,8 @@ function Invoke-FirstRunConsole {
     Write-Host ""
     Write-Host "  1/4  Logging" -ForegroundColor White
     Write-Host "       Records actions and errors, with IP addresses partly hidden (192.168.1.xxx)." -ForegroundColor Gray
-    Write-Host "       Stays on this PC. Nothing goes online unless you ask (vendor lookup, update check)." -ForegroundColor Gray
+    Write-Host "       Stays on this PC. Nothing goes online unless you ask (vendor lookup, update check," -ForegroundColor Gray
+    Write-Host "       installing PowerShell 7 for the Windows 11 style)." -ForegroundColor Gray
     Write-Host "       Change it or read more later under P (Privacy)." -ForegroundColor DarkGray
     $logging = Read-YesNo -Prompt "       Keep a log on this PC?" -Default $false
     Write-Host ""
@@ -11128,6 +11444,8 @@ function Save-GuiPreferences {
             if ($name -in @('Theme', 'FluentStyle')) { $restart = $true }
         }
     }
+    # Turning the Windows 11 style back on offers PowerShell 7 again when it is missing.
+    if ($Changes['FluentStyle'] -eq $true -and $current.PowerShell7Prompt -ne 'Ask') { Set-NetworkPreference -Name PowerShell7Prompt -Value 'Ask' }
     return $restart
 }
 
@@ -11914,9 +12232,12 @@ function Get-GuiShortcutList {
         Keyboard shortcuts of the window, as groups of key and action. Pure function.
     #>
     return [ordered]@{
-        'Adapter' = @(@('Ctrl+E', 'Configure IP settings'), @('Ctrl+T', 'Test the connection'), @('F2', 'Rename the adapter'), @('F5', 'Refresh'))
-        'Window' = @(@('Ctrl+C', 'Copy the selected Activity lines'), @('Ctrl+H', 'Hide or show addresses'), @('Ctrl+,', 'Preferences'),
-            @('Ctrl+L', 'Switch to the console menu'), @('F1', 'Keyboard shortcuts'))
+        'Adapter' = @(@('Ctrl+E', 'Configure IP settings'), @('Ctrl+6', 'IPv6 settings'), @('Ctrl+D', 'Use DHCP (asks first)'), @('Ctrl+R', 'Renew the lease'),
+            @('Ctrl+T', 'Test the connection'), @('Ctrl+M', 'Traffic monitor'), @('Ctrl+Shift+C', 'Copy the IPv4 address'), @('F2', 'Rename the adapter'), @('F5', 'Refresh'))
+        'Window' = @(@('Ctrl+P', 'IP profiles'), @('Ctrl+K', 'Open the Tools menu'), @('Ctrl+S', 'Export adapters'), @('Ctrl+C', 'Copy the selected Activity lines'),
+            @('Ctrl+H', 'Hide or show addresses'), @('Ctrl+,', 'Preferences'), @('Ctrl+L', 'Switch to the console menu'), @('F1', 'Keyboard shortcuts'))
+        'IP profiles' = @(@('Enter', 'Apply the profile (shows it first)'), @('Ctrl+N', 'New profile'), @('F2', 'Edit the profile'), @('Delete', 'Delete the profile (asks first)'),
+            @('Ctrl+O', 'Open the profiles folder'), @('Esc', 'Close'))
         'Right-click' = @(@('Adapter', 'Commands and copy for that adapter'), @('Details', 'Copy one value or all'), @('Activity', 'Copy lines or clear'))
     }
 }
@@ -12117,7 +12438,7 @@ function Show-FluentShortcuts {
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
   <StackPanel Margin="24,20,24,24">
     <TextBlock Text="Keyboard shortcuts" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,4"/>
-    <StackPanel x:Name="Groups"/>
+    <ScrollViewer MaxHeight="560" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="Groups" Margin="0,0,8,0"/></ScrollViewer>
     <Button x:Name="CloseButton" Content="Close" HorizontalAlignment="Right" MinWidth="96" Margin="0,20,0,0" IsDefault="True" IsCancel="True"/>
   </StackPanel>
 </Window>
@@ -12979,10 +13300,10 @@ function Show-FluentProfilesDialog {
       <ComboBox x:Name="AdapterBox" Grid.Column="1" HorizontalAlignment="Stretch"/>
     </Grid>
     <DockPanel Grid.Row="4" Margin="0,16,0,0" LastChildFill="False">
-      <Button x:Name="NewButton" Content="New..." DockPanel.Dock="Left"/>
-      <Button x:Name="EditButton" Content="Edit..." DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False"/>
-      <Button x:Name="DeleteButton" Content="Delete" DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False"/>
-      <Button x:Name="FolderButton" Content="Open folder" DockPanel.Dock="Left" Margin="8,0,0,0"/>
+      <Button x:Name="NewButton" Content="New..." DockPanel.Dock="Left" ToolTip="New profile (Ctrl+N)"/>
+      <Button x:Name="EditButton" Content="Edit..." DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False" ToolTip="Edit the profile (F2)"/>
+      <Button x:Name="DeleteButton" Content="Delete" DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False" ToolTip="Delete the profile (Delete)"/>
+      <Button x:Name="FolderButton" Content="Open folder" DockPanel.Dock="Left" Margin="8,0,0,0" ToolTip="Open the profiles folder (Ctrl+O)"/>
       <Button x:Name="CloseButton" Content="Close" MinWidth="96" Margin="8,0,0,0" DockPanel.Dock="Right" IsCancel="True"/>
       <Button x:Name="ApplyButton" Content="Apply..." MinWidth="96" DockPanel.Dock="Right" IsEnabled="False" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
     </DockPanel>
@@ -13037,15 +13358,17 @@ function Show-FluentProfilesDialog {
     $profList.Add_MouseDoubleClick({
         $listArgs = $args[1]
         if ($listArgs.OriginalSource -is [System.Windows.FrameworkElement] -and $listArgs.OriginalSource.DataContext -is [pscustomobject]) { & $profChoose } })
-    $profWindow.FindName('NewButton').Add_Click({
+    $profCreate = {
         $profSaved = Invoke-GuiEditProfile -Row $profSelectedRow -Owner $profWindow
         if ($profSaved) { & $profReload $profSaved }
-    })
-    $profEdit.Add_Click({
+    }
+    $profChange = {
         if (-not $profList.SelectedItem) { return }
         $profSaved = Invoke-GuiEditProfile -IPProfile $profList.SelectedItem.Profile -Owner $profWindow
         if ($profSaved) { & $profReload $profSaved }
-    })
+    }
+    $profWindow.FindName('NewButton').Add_Click($profCreate)
+    $profEdit.Add_Click($profChange)
     $profRemove = {
         $profItem = $profList.SelectedItem
         if (-not $profItem) { return }
@@ -13057,9 +13380,20 @@ function Show-FluentProfilesDialog {
     }
     $profDelete.Add_Click($profRemove)
     $profList.Add_KeyDown({ if ($args[1].Key -eq 'Delete') { $args[1].Handled = $true; & $profRemove } })
-    $profWindow.FindName('FolderButton').Add_Click({
+    $profOpenFolder = {
         if (-not (Test-Path -LiteralPath $script:ProfilesPath)) { New-Item -Path $script:ProfilesPath -ItemType Directory -Force | Out-Null }
-        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" }
+    $profWindow.FindName('FolderButton').Add_Click($profOpenFolder)
+    $profWindow.Add_PreviewKeyDown({
+        $profKeyEvent = $args[1]
+        $profCtrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
+        $profHandled = $true
+        if ($profCtrl -and $profKeyEvent.Key -eq 'N') { & $profCreate }
+        elseif (($profKeyEvent.Key -eq 'F2' -and -not $profCtrl) -or ($profCtrl -and $profKeyEvent.Key -eq 'E')) { & $profChange }
+        elseif ($profCtrl -and $profKeyEvent.Key -eq 'O') { & $profOpenFolder }
+        else { $profHandled = $false }
+        if ($profHandled) { $profKeyEvent.Handled = $true }
+    })
     $profWindow.FindName('CloseButton').Add_Click({ $profWindow.Close() })
     [void](Show-FluentWindowDialog -Window $profWindow)
     return $script:FluentProfileChoice
@@ -13246,10 +13580,10 @@ function Show-FluentGUI {
         <Button x:Name="ConfigureButton" Style="{StaticResource AccentButtonStyle}" Margin="0,0,8,4" ToolTip="Change the IPv4 settings of the selected adapter (Ctrl+E)">
           <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE713;" Margin="0,0,8,0"/><TextBlock Text="Configure IP"/></StackPanel>
         </Button>
-        <Button x:Name="DhcpButton" Margin="0,0,8,4" ToolTip="Get IPv4 settings automatically from the network">
+        <Button x:Name="DhcpButton" Margin="0,0,8,4" ToolTip="Get IPv4 settings automatically from the network (Ctrl+D)">
           <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8AB;" Margin="0,0,8,0"/><TextBlock Text="Use DHCP"/></StackPanel>
         </Button>
-        <Button x:Name="RenewButton" Margin="0,0,8,4" ToolTip="Ask the DHCP server for a new lease">
+        <Button x:Name="RenewButton" Margin="0,0,8,4" ToolTip="Ask the DHCP server for a new lease (Ctrl+R)">
           <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE895;" Margin="0,0,8,0"/><TextBlock Text="Renew lease"/></StackPanel>
         </Button>
         <Button x:Name="TestButton" Margin="0,0,8,4" ToolTip="Test the gateway, DNS and internet connection (Ctrl+T)">
@@ -13260,7 +13594,7 @@ function Show-FluentGUI {
         </Button>
       </WrapPanel>
       <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
-        <Button x:Name="ToolsButton" Margin="0,0,8,0" ToolTip="Network tools">
+        <Button x:Name="ToolsButton" Margin="0,0,8,0" ToolTip="Network tools (Ctrl+K)">
           <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE90F;" Margin="0,0,8,0"/><TextBlock Text="Tools"/><TextBlock Style="{StaticResource Icon}" Text="&#xE70D;" FontSize="10" Margin="8,0,0,0"/></StackPanel>
           <Button.ContextMenu><ContextMenu x:Name="ToolsMenu"/></Button.ContextMenu>
         </Button>
@@ -13268,10 +13602,10 @@ function Show-FluentGUI {
           <TextBlock Style="{StaticResource Icon}" Text="&#xE712;" Margin="2,3,2,3"/>
           <Button.ContextMenu>
             <ContextMenu>
-              <MenuItem x:Name="MoreProfiles" Header="IP profiles...">
+              <MenuItem x:Name="MoreProfiles" Header="IP profiles..." InputGestureText="Ctrl+P">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8F1;"/></MenuItem.Icon>
               </MenuItem>
-              <MenuItem x:Name="MoreExport" Header="Export adapters...">
+              <MenuItem x:Name="MoreExport" Header="Export adapters..." InputGestureText="Ctrl+S">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xEDE1;"/></MenuItem.Icon>
               </MenuItem>
               <MenuItem x:Name="MorePrivacy" Header="Privacy and data...">
@@ -13321,17 +13655,17 @@ function Show-FluentGUI {
                 <MenuItem x:Name="CtxConfigure" Header="Configure IP..." InputGestureText="Ctrl+E">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE713;"/></MenuItem.Icon>
                 </MenuItem>
-                <MenuItem x:Name="CtxIPv6" Header="IPv6 settings..."/>
-                <MenuItem x:Name="CtxDhcp" Header="Use DHCP">
+                <MenuItem x:Name="CtxIPv6" Header="IPv6 settings..." InputGestureText="Ctrl+6"/>
+                <MenuItem x:Name="CtxDhcp" Header="Use DHCP" InputGestureText="Ctrl+D">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8AB;"/></MenuItem.Icon>
                 </MenuItem>
-                <MenuItem x:Name="CtxRenew" Header="Renew lease">
+                <MenuItem x:Name="CtxRenew" Header="Renew lease" InputGestureText="Ctrl+R">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE895;"/></MenuItem.Icon>
                 </MenuItem>
                 <MenuItem x:Name="CtxTest" Header="Test connection" InputGestureText="Ctrl+T">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D9;"/></MenuItem.Icon>
                 </MenuItem>
-                <MenuItem x:Name="CtxTraffic" Header="Traffic monitor">
+                <MenuItem x:Name="CtxTraffic" Header="Traffic monitor" InputGestureText="Ctrl+M">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D2;"/></MenuItem.Icon>
                 </MenuItem>
                 <Separator/>
@@ -13339,7 +13673,7 @@ function Show-FluentGUI {
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8AC;"/></MenuItem.Icon>
                 </MenuItem>
                 <Separator/>
-                <MenuItem x:Name="CtxCopyIp" Header="Copy IPv4 address">
+                <MenuItem x:Name="CtxCopyIp" Header="Copy IPv4 address" InputGestureText="Ctrl+Shift+C">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
                 </MenuItem>
                 <MenuItem x:Name="CtxCopyIPv6" Header="Copy IPv6 address"/>
@@ -13757,7 +14091,9 @@ function Show-FluentGUI {
 
     $trafficItem = New-Object System.Windows.Controls.MenuItem
     $trafficItem.Header = 'Traffic monitor'
-    $trafficItem.Add_Click({ & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
+    $trafficItem.InputGestureText = 'Ctrl+M'
+    $mainShowTraffic = { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } }
+    $trafficItem.Add_Click($mainShowTraffic)
     [void]$mainUi.ToolsMenu.Items.Add($trafficItem)
     [void]$mainUi.ToolsMenu.Items.Add((New-Object System.Windows.Controls.Separator))
     foreach ($tool in @(Get-GuiToolDefinitions)) {
@@ -13771,9 +14107,10 @@ function Show-FluentGUI {
     $openMenu = { param($Button) $Button.ContextMenu.PlacementTarget = $Button; $Button.ContextMenu.Placement = 'Bottom'; $Button.ContextMenu.IsOpen = $true }
     $mainUi.ToolsButton.Add_Click({ & $openMenu $mainUi.ToolsButton })
     $mainUi.MoreButton.Add_Click({ & $openMenu $mainUi.MoreButton })
-    $mainUi.MoreProfiles.Add_Click({ & $mainRunAction {
+    $mainShowProfiles = { & $mainRunAction {
         if ($null -ne (Invoke-GuiProfiles -Rows $mainState.Rows -Selected $mainState.Selected)) { & $mainAfterChange }
-    } })
+    } }
+    $mainUi.MoreProfiles.Add_Click($mainShowProfiles)
     $mainUi.MorePrivacy.Add_Click({ & $mainRunAction { Show-FluentPrivacyDialog } })
     $showPreferences = {
         & $mainRunAction {
@@ -13792,7 +14129,8 @@ function Show-FluentGUI {
     $mainUi.MoreShortcuts.Add_Click({ Show-FluentShortcuts })
     $mainUi.MoreUpdates.Add_Click({ & $mainRunAction { if ((Invoke-GuiCheckUpdates) -eq 'Restart') { $script:GuiExitResult = 'Restart'; $mainWindow.Close() } } })
     $mainUi.MoreAbout.Add_Click({ Show-GuiAbout })
-    $mainUi.MoreExport.Add_Click({ & $mainRunAction { Invoke-GuiExportAdapters } })
+    $mainExportAdapters = { & $mainRunAction { Invoke-GuiExportAdapters } }
+    $mainUi.MoreExport.Add_Click($mainExportAdapters)
     $mainUi.MoreShortcut.Add_Click({ Set-GuiStatus -Message (Invoke-DesktopShortcutAction) -DurationMs 5000 })
     $mainUi.MoreButton.ContextMenu.Add_Opened({ $mainUi.MoreShortcut.Header = (Get-DesktopShortcutAction -State (Get-DesktopShortcutStatus)).Label })
     $switchToCli = { if (-not (Test-GuiBusy)) { $script:GuiExitResult = 'SwitchToCli'; $mainWindow.Close() } }
@@ -13843,14 +14181,16 @@ function Show-FluentGUI {
         $mainUi.CtxCopyName.IsEnabled = [bool]$row
     })
     $mainUi.CtxConfigure.Add_Click({ & $configure })
-    $mainUi.CtxIPv6.Add_Click({ & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiIPv6Settings -Row $mainState.Selected); & $mainAfterChange } } })
+    $mainShowIPv6 = { & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiIPv6Settings -Row $mainState.Selected); & $mainAfterChange } } }
+    $mainUi.CtxIPv6.Add_Click($mainShowIPv6)
     $mainUi.CtxCopyIPv6.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv6 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv6)) } })
     $mainUi.CtxDhcp.Add_Click({ $mainUi.DhcpButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxRenew.Add_Click({ $mainUi.RenewButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxTest.Add_Click({ $mainUi.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxRename.Add_Click({ & $mainRename })
-    $mainUi.CtxTraffic.Add_Click({ & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
-    $mainUi.CtxCopyIp.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } })
+    $mainUi.CtxTraffic.Add_Click($mainShowTraffic)
+    $mainCopyIPv4 = { if ($mainState.Selected -and @($mainState.Selected.Addresses).Count) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } }
+    $mainUi.CtxCopyIp.Add_Click($mainCopyIPv4)
     $mainUi.CtxCopyMac.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'MAC address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What MAC)) } })
     $mainUi.CtxCopyName.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'Name' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What Name)) } })
     $mainUi.CtxConnections.Add_Click({ Open-GuiNetworkConnections })
@@ -13874,9 +14214,20 @@ function Show-FluentGUI {
     $mainWindow.Add_PreviewKeyDown({
         $keyEvent = $args[1]
         $ctrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
+        $shift = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Shift) -ne 0
         $key = $keyEvent.Key
         $handled = $true
-        if ($key -eq 'F5') { if ($mainUi.RefreshButton.IsEnabled) { $mainUi.RefreshButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
+        $mainPress = { param($Button) if ($Button.IsEnabled) { $Button.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
+        if ($ctrl -and $shift -and $key -eq 'C') { & $mainCopyIPv4 }
+        elseif ($ctrl -and $shift) { $handled = $false }
+        elseif ($ctrl -and $key -eq 'P') { if (-not (Test-GuiBusy)) { & $mainShowProfiles } }
+        elseif ($ctrl -and $key -eq 'D') { & $mainPress $mainUi.DhcpButton }
+        elseif ($ctrl -and $key -eq 'R') { & $mainPress $mainUi.RenewButton }
+        elseif ($ctrl -and ($key -eq 'D6' -or $key -eq 'NumPad6')) { if ($mainUi.ConfigureButton.IsEnabled) { & $mainShowIPv6 } }
+        elseif ($ctrl -and $key -eq 'M') { if (-not (Test-GuiBusy) -and $mainState.Selected) { & $mainShowTraffic } }
+        elseif ($ctrl -and $key -eq 'K') { if ($mainUi.ToolsButton.IsEnabled) { & $openMenu $mainUi.ToolsButton } }
+        elseif ($ctrl -and $key -eq 'S') { if (-not (Test-GuiBusy)) { & $mainExportAdapters } }
+        elseif ($key -eq 'F5') { if ($mainUi.RefreshButton.IsEnabled) { $mainUi.RefreshButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
         elseif ($key -eq 'F1') { Show-FluentShortcuts }
         elseif ($ctrl -and $key -eq 'E') { if ($mainUi.ConfigureButton.IsEnabled) { & $configure } }
         elseif ($ctrl -and $key -eq 'T') { if ($mainUi.TestButton.IsEnabled) { $mainUi.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
@@ -14707,15 +15058,17 @@ function Show-WinFormsProfilesDialog {
     }
     $profApply.Add_Click($profChoose)
     $profList.Add_ItemActivate($profChoose)
-    $profNew.Add_Click({
+    $profCreate = {
         $profSaved = Invoke-GuiEditProfile -Row $profSelectedRow -Owner $profForm
         if ($profSaved) { & $profReload $profSaved }
-    })
-    $profEdit.Add_Click({
+    }
+    $profChange = {
         if (-not $profList.SelectedItems.Count) { return }
         $profSaved = Invoke-GuiEditProfile -IPProfile $profList.SelectedItems[0].Tag.Profile -Owner $profForm
         if ($profSaved) { & $profReload $profSaved }
-    })
+    }
+    $profNew.Add_Click($profCreate)
+    $profEdit.Add_Click($profChange)
     $profRemove = {
         if (-not $profList.SelectedItems.Count) { return }
         $profTarget = $profList.SelectedItems[0].Tag
@@ -14727,16 +15080,32 @@ function Show-WinFormsProfilesDialog {
     }
     $profDelete.Add_Click($profRemove)
     $profList.Add_KeyDown({ if ($args[1].KeyCode -eq 'Delete') { $args[1].Handled = $true; & $profRemove } })
-    $folder.Add_Click({
+    $profOpenFolder = {
         if (-not (Test-Path -LiteralPath $script:ProfilesPath)) { New-Item -Path $script:ProfilesPath -ItemType Directory -Force | Out-Null }
-        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" }
+    $folder.Add_Click($profOpenFolder)
+    $profTips = New-Object System.Windows.Forms.ToolTip
+    $profTips.SetToolTip($profNew, 'New profile (Ctrl+N)')
+    $profTips.SetToolTip($profEdit, 'Edit the profile (F2)')
+    $profTips.SetToolTip($profDelete, 'Delete the profile (Delete)')
+    $profTips.SetToolTip($folder, 'Open the profiles folder (Ctrl+O)')
+    $profForm.KeyPreview = $true
+    $profForm.Add_KeyDown({
+        $profKeyEvent = $args[1]
+        $profHandled = $true
+        if ($profKeyEvent.Control -and $profKeyEvent.KeyCode -eq 'N') { & $profCreate }
+        elseif (($profKeyEvent.KeyCode -eq 'F2' -and -not $profKeyEvent.Control) -or ($profKeyEvent.Control -and $profKeyEvent.KeyCode -eq 'E')) { & $profChange }
+        elseif ($profKeyEvent.Control -and $profKeyEvent.KeyCode -eq 'O') { & $profOpenFolder }
+        else { $profHandled = $false }
+        if ($profHandled) { $profKeyEvent.SuppressKeyPress = $true; $profKeyEvent.Handled = $true }
+    })
     $bar = New-WinFormsButtonBar -Buttons @($close, $profApply, $folder, $profDelete, $profEdit, $profNew)
     $profForm.Controls.Add($listHost)
     $profForm.Controls.Add($intro)
     $profForm.Controls.Add($adapterPanel)
     $profForm.Controls.Add($bar)
     if ($Theme -ne 'Classic') { $profForm.Add_Shown({ Set-ExplorerControlTheme -Control $profList }) }
-    try { [void](Show-WinFormsDialog -Form $profForm) } finally { $profForm.Dispose() }
+    try { [void](Show-WinFormsDialog -Form $profForm) } finally { $profTips.Dispose(); $profForm.Dispose() }
     return $script:WinFormsProfileChoice
 }
 
@@ -14913,7 +15282,7 @@ function Show-WinFormsPreferencesDialog {
         Preferences. Returns $true when a change needs a restart of the window.
     #>
     $prefCurrent = Get-NetworkPreferences
-    $fluent = Get-FluentAvailability
+    $prefFluent = Get-FluentAvailability
     $prefForm = New-WinFormsDialog -Title 'Preferences' -Width 500 -Height 600
     $prefLayout = New-Object System.Windows.Forms.FlowLayoutPanel
     $prefLayout.FlowDirection = 'TopDown'
@@ -14951,9 +15320,29 @@ function Show-WinFormsPreferencesDialog {
     $fluentCheck.Checked = $prefCurrent.FluentStyle
     $fluentCheck.Margin = New-Object System.Windows.Forms.Padding(20, 2, 0, 0)
     [void]$look.Controls.Add($fluentCheck)
-    $fluentNote = New-WinFormsLabel -Text $fluent.Reason -Muted -Width 420
-    $fluentNote.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 4)
-    [void]$look.Controls.Add($fluentNote)
+    $prefFluentNote = New-WinFormsLabel -Text $prefFluent.Reason -Muted -Width 420
+    $prefFluentNote.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 4)
+    [void]$look.Controls.Add($prefFluentNote)
+    # Without PowerShell 7.5+ the Windows 11 style cannot run: offer to install or update it here.
+    $pwshButton = New-Object System.Windows.Forms.Button
+    $pwshButton.Text = $(if ($prefFluent.Action -eq 'Upgrade') { 'Update PowerShell 7...' } else { 'Install PowerShell 7...' })
+    $pwshButton.AutoSize = $true
+    $pwshButton.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 6)
+    $pwshButton.Visible = $prefFluent.Action -in @('Install', 'Upgrade')
+    [void]$look.Controls.Add($pwshButton)
+    $pwshButton.Add_Click({
+        $pwshButton.Enabled = $false
+        try { $ready = Invoke-PowerShell7Setup -Upgrade:($prefFluent.Action -eq 'Upgrade') }
+        catch { $ready = $null; Write-LogMessage -Message "PowerShell 7 setup failed: $($_.Exception.Message)" -Level "WARN" }
+        $pwshButton.Enabled = $true
+        if ($ready) {
+            $script:WinFormsPowerShell7Ready = $true
+            $pwshButton.Visible = $false
+            $prefFluentNote.Text = "PowerShell $($ready.Version) is ready. Save, and the window restarts in the Windows 11 style."
+            $modern.Checked = $true
+            $fluentCheck.Checked = $true
+        }
+    })
     $classic = & $newRadio $look 'Classic' ($prefCurrent.Theme -eq 'Classic')
     $monitor = & $newGroup 'Monitoring'
     $autoRefresh = New-Object System.Windows.Forms.CheckBox
@@ -15010,6 +15399,7 @@ function Show-WinFormsPreferencesDialog {
     $prefForm.AcceptButton = $save
     $prefForm.CancelButton = $cancel
     $script:WinFormsPreferencesRestart = $false
+    $script:WinFormsPowerShell7Ready = $false
     $save.Add_Click({
         $mode = if ($modeGui.Checked) { 'GUI' } elseif ($modeCli.Checked) { 'CLI' } else { 'Prompt' }
         $theme = if ($classic.Checked) { 'Classic' } else { 'Modern' }
@@ -15017,6 +15407,8 @@ function Show-WinFormsPreferencesDialog {
         if (-not $prefRepository) { [void]$prefSourceBox.Focus(); return }
         try { $script:WinFormsPreferencesRestart = Save-GuiPreferences -Changes @{ PreferredMode = $mode; Theme = $theme; FluentStyle = $fluentCheck.Checked; AutoRefresh = $autoRefresh.Checked; HideAddresses = $prefHide.Checked; UpdateRepository = $prefRepository } }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
+        # PowerShell 7 was just installed: restart to move to the Windows 11 style.
+        if ($script:WinFormsPowerShell7Ready -and $modern.Checked -and $fluentCheck.Checked) { $script:WinFormsPreferencesRestart = $true }
         $prefForm.DialogResult = 'OK'
     })
     [void]$modePrompt
@@ -15169,10 +15561,13 @@ function Show-WinFormsFirstRunDialog {
     $firstFluent = New-Object System.Windows.Forms.CheckBox
     $firstFluent.Text = 'Windows 11 style (follows light and dark mode)'
     $firstFluent.AutoSize = $true
-    $firstFluent.Checked = [bool]$fluent.Available
+    # On by default where Windows supports it: without PowerShell 7.5+ the script offers to install
+    # it right after this setup, and the standard window opens when the user says no.
+    $firstFluent.Checked = [bool]$fluent.Available -or $fluent.Action -in @('Install', 'Upgrade')
     $firstFluent.Margin = New-Object System.Windows.Forms.Padding(20, 2, 0, 0)
     [void]$look.Controls.Add($firstFluent)
-    $fluentNote = New-WinFormsLabel -Text $fluent.Reason -Muted -Width 420
+    $firstFluentText = if ($fluent.Action -in @('Install', 'Upgrade')) { "$($fluent.Reason) Next you can $(if ($fluent.Action -eq 'Upgrade') { 'update' } else { 'install' }) it, or use the standard window." } else { $fluent.Reason }
+    $fluentNote = New-WinFormsLabel -Text $firstFluentText -Muted -Width 420
     $fluentNote.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 4)
     [void]$look.Controls.Add($fluentNote)
     $firstClassic = & $newRadio $look 'Classic' $false
@@ -15236,14 +15631,40 @@ function Show-WinFormsFirstRunDialog {
 }
 
 function Show-WinFormsShortcuts {
-    $lines = @()
+    <# .SYNOPSIS
+        The keyboard shortcuts in a list with a column for the keys, grouped as in the Windows 11 style.
+    #>
+    if (-not $script:WinFormsFont) { $script:WinFormsFont = New-Object System.Drawing.Font('Segoe UI', 9) }
+    $keysForm = New-WinFormsDialog -Title 'Keyboard shortcuts' -Width 460 -Height 680 -Resizable
+    $keysList = New-Object System.Windows.Forms.ListView
+    $keysList.View = 'Details'
+    $keysList.FullRowSelect = $true
+    $keysList.HeaderStyle = 'Nonclickable'
+    $keysList.Dock = 'Fill'
+    [void]$keysList.Columns.Add('Key', 130)
+    [void]$keysList.Columns.Add('Action', 290)
     $groups = Get-GuiShortcutList
-    foreach ($group in $groups.Keys) {
-        $lines += $group
-        foreach ($entry in $groups[$group]) { $lines += ('    {0,-10} {1}' -f $entry[0], $entry[1]) }
-        $lines += ''
+    foreach ($groupName in $groups.Keys) {
+        $keysGroup = New-Object System.Windows.Forms.ListViewGroup($groupName, $groupName)
+        [void]$keysList.Groups.Add($keysGroup)
+        foreach ($entry in $groups[$groupName]) {
+            $keysItem = New-Object System.Windows.Forms.ListViewItem([string]$entry[0], $keysGroup)
+            [void]$keysItem.SubItems.Add([string]$entry[1])
+            [void]$keysList.Items.Add($keysItem)
+        }
     }
-    [void](Show-GuiMessage -Title 'Keyboard shortcuts' -Message (($lines -join "`n").TrimEnd()))
+    $keysHost = New-Object System.Windows.Forms.Panel
+    $keysHost.Dock = 'Fill'
+    $keysHost.Padding = New-Object System.Windows.Forms.Padding(12, 12, 12, 0)
+    $keysHost.Controls.Add($keysList)
+    $keysClose = New-WinFormsButton -Text 'Close'
+    $keysClose.DialogResult = 'Cancel'
+    $keysForm.AcceptButton = $keysClose
+    $keysForm.CancelButton = $keysClose
+    $keysForm.Controls.Add($keysHost)
+    $keysForm.Controls.Add((New-WinFormsButtonBar -Buttons @($keysClose)))
+    $keysForm.Add_Shown({ $keysList.Columns[1].Width = [Math]::Max(200, $keysList.ClientSize.Width - $keysList.Columns[0].Width - 4); if ([System.Windows.Forms.Application]::RenderWithVisualStyles) { Set-ExplorerControlTheme -Control $keysList } })
+    try { [void](Show-WinFormsDialog -Form $keysForm) } finally { $keysForm.Dispose() }
 }
 
 function Show-WinFormsGUI {
@@ -15295,8 +15716,8 @@ function Show-WinFormsGUI {
     $newToolButton = { param($Text, $Tip) $button = New-Object System.Windows.Forms.ToolStripButton($Text); $button.ToolTipText = $Tip; $button.Margin = New-Object System.Windows.Forms.Padding(0, 1, 4, 2); [void]$toolbar.Items.Add($button); return $button }
     $configureButton = & $newToolButton 'Configure IP' 'Change the IPv4 settings of the selected adapter (Ctrl+E)'
     $configureButton.Font = New-Object System.Drawing.Font($script:WinFormsFont, [System.Drawing.FontStyle]::Bold)
-    $dhcpButton = & $newToolButton 'Use DHCP' 'Get IPv4 settings automatically from the network'
-    $renewButton = & $newToolButton 'Renew lease' 'Ask the DHCP server for a new lease'
+    $dhcpButton = & $newToolButton 'Use DHCP' 'Get IPv4 settings automatically from the network (Ctrl+D)'
+    $renewButton = & $newToolButton 'Renew lease' 'Ask the DHCP server for a new lease (Ctrl+R)'
     $testButton = & $newToolButton 'Test connection' 'Test the gateway, DNS and internet connection (Ctrl+T)'
     [void]$toolbar.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $refreshButton = & $newToolButton 'Refresh' 'Refresh (F5)'
@@ -15458,6 +15879,7 @@ function Show-WinFormsGUI {
             Test = -not $busy -and $row -and $row.State -eq 'Up'
             Refresh = -not $busy
             Rename = -not $busy -and [bool]$row
+            Traffic = -not $busy -and [bool]$row
         }
         $configureButton.Enabled = $flags.Configure; $dhcpButton.Enabled = $flags.Dhcp; $renewButton.Enabled = $flags.Renew
         $testButton.Enabled = $flags.Test; $refreshButton.Enabled = $flags.Refresh
@@ -15688,8 +16110,8 @@ function Show-WinFormsGUI {
     $refreshButton.Add_Click($doRefresh)
     $connectedOnly.Add_Click({ & $mainShowRows })
 
-    [void](& $addMenu $fileMenu 'IP &profiles...' $doProfiles)
-    [void](& $addMenu $fileMenu 'Export &adapters...' { & $mainRunAction { Invoke-GuiExportAdapters } })
+    [void](& $addMenu $fileMenu 'IP &profiles...' $doProfiles ([System.Windows.Forms.Keys]'Control, P'))
+    [void](& $addMenu $fileMenu 'Export &adapters...' { & $mainRunAction { Invoke-GuiExportAdapters } } ([System.Windows.Forms.Keys]'Control, S'))
     [void](& $addMenu $fileMenu '&Preferences...' $doPreferences $null 'Ctrl+,')
     $shortcutItem = & $addMenu $fileMenu 'Add desktop &shortcut' { Set-GuiStatus -Message (Invoke-DesktopShortcutAction) -DurationMs 5000 }
     $fileMenu.Add_DropDownOpening({ $shortcutItem.Text = (Get-DesktopShortcutAction -State (Get-DesktopShortcutStatus)).Label })
@@ -15697,9 +16119,9 @@ function Show-WinFormsGUI {
     [void](& $addMenu $fileMenu 'Switch to the &console menu' $doSwitchCli ([System.Windows.Forms.Keys]'Control, L'))
     [void](& $addMenu $fileMenu 'E&xit' { $mainForm.Close() })
     $menuItems.Configure = & $addMenu $adapterMenu '&Configure IP...' $doConfigure ([System.Windows.Forms.Keys]'Control, E')
-    $menuItems.IPv6 = & $addMenu $adapterMenu 'IPv&6 settings...' $doIPv6
-    $menuItems.Dhcp = & $addMenu $adapterMenu 'Use &DHCP' $doDhcp
-    $menuItems.Renew = & $addMenu $adapterMenu '&Renew lease' $doRenew
+    $menuItems.IPv6 = & $addMenu $adapterMenu 'IPv&6 settings...' $doIPv6 ([System.Windows.Forms.Keys]'Control, D6') 'Ctrl+6'
+    $menuItems.Dhcp = & $addMenu $adapterMenu 'Use &DHCP' $doDhcp ([System.Windows.Forms.Keys]'Control, D')
+    $menuItems.Renew = & $addMenu $adapterMenu '&Renew lease' $doRenew ([System.Windows.Forms.Keys]'Control, R')
     $menuItems.Test = & $addMenu $adapterMenu '&Test connection' $doTest ([System.Windows.Forms.Keys]'Control, T')
     [void]$adapterMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $menuItems.Refresh = & $addMenu $adapterMenu 'Re&fresh' $doRefresh ([System.Windows.Forms.Keys]'F5')
@@ -15710,7 +16132,7 @@ function Show-WinFormsGUI {
     $hideItem.Checked = $script:GuiHideAddresses
     $connectedItem = & $addMenu $viewMenu '&Connected adapters only' { $connectedOnly.Checked = -not $connectedOnly.Checked; & $mainShowRows }
     $viewMenu.Add_DropDownOpening({ $connectedItem.Checked = $connectedOnly.Checked })
-    [void](& $addMenu $toolsMenu '&Traffic monitor' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
+    $menuItems.Traffic = & $addMenu $toolsMenu '&Traffic monitor' { & $mainRunAction { if ($mainState.Selected) { Show-GuiTrafficMonitor -Row $mainState.Selected } } } ([System.Windows.Forms.Keys]'Control, M')
     [void]$toolsMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     foreach ($tool in @(Get-GuiToolDefinitions)) {
         $item = & $addMenu $toolsMenu (Get-GuiToolMenuText -Tool $tool) $null
@@ -15728,6 +16150,11 @@ function Show-WinFormsGUI {
     $mainForm.Add_KeyDown({
         $keyEvent = $args[1]
         if ($keyEvent.Control -and $keyEvent.KeyCode -eq 'Oemcomma') { $keyEvent.SuppressKeyPress = $true; & $doPreferences }
+        elseif ($keyEvent.Control -and $keyEvent.Shift -and $keyEvent.KeyCode -eq 'C') {
+            $keyEvent.SuppressKeyPress = $true
+            if ($mainState.Selected -and @($mainState.Selected.Addresses).Count) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) }
+        }
+        elseif ($keyEvent.Control -and -not $keyEvent.Shift -and ($keyEvent.KeyCode -eq 'K') -and $toolsMenu.Enabled) { $keyEvent.SuppressKeyPress = $true; $toolsMenu.ShowDropDown() }
     })
     $adapterList.Add_SelectedIndexChanged({
         if ($mainState.Rendering) { return }
@@ -15791,15 +16218,16 @@ function Show-WinFormsGUI {
     $newContextItem = { param($Text, $Action, $Keys) $entry = New-Object System.Windows.Forms.ToolStripMenuItem($Text); if ($Action) { $entry.Add_Click($Action) }; if ($Keys) { $entry.ShortcutKeyDisplayString = $Keys }; [void]$adapterContext.Items.Add($entry); return $entry }
     $contextItems = @{}
     $contextItems.Configure = & $newContextItem 'Configure IP...' $doConfigure 'Ctrl+E'
-    $contextItems.IPv6 = & $newContextItem 'IPv6 settings...' $doIPv6
-    $contextItems.Dhcp = & $newContextItem 'Use DHCP' $doDhcp
-    $contextItems.Renew = & $newContextItem 'Renew lease' $doRenew
+    $contextItems.IPv6 = & $newContextItem 'IPv6 settings...' $doIPv6 'Ctrl+6'
+    $contextItems.Dhcp = & $newContextItem 'Use DHCP' $doDhcp 'Ctrl+D'
+    $contextItems.Renew = & $newContextItem 'Renew lease' $doRenew 'Ctrl+R'
     $contextItems.Test = & $newContextItem 'Test connection' $doTest 'Ctrl+T'
-    $contextItems.Traffic = & $newContextItem 'Traffic monitor' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } }
+    $contextItems.Traffic = & $newContextItem 'Traffic monitor' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } } 'Ctrl+M'
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $contextItems.Rename = & $newContextItem 'Rename...' $doRename 'F2'
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-    $contextItems.CopyIp = & $newContextItem 'Copy IPv4 address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } }
+    $contextItems.CopyIp = & $newContextItem 'Copy IPv4 address' $null 'Ctrl+Shift+C'
+    $contextItems.CopyIp.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } })
     $contextItems.CopyIPv6 = & $newContextItem 'Copy IPv6 address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv6 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv6)) } }
     $contextItems.CopyMac = & $newContextItem 'Copy MAC address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'MAC address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What MAC)) } }
     $contextItems.CopyName = & $newContextItem 'Copy name' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'Name' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What Name)) } }

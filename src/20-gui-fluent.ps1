@@ -190,7 +190,7 @@ function Show-FluentShortcuts {
         ShowInTaskbar="False" WindowStartupLocation="CenterOwner" ThemeMode="System" FontSize="14">
   <StackPanel Margin="24,20,24,24">
     <TextBlock Text="Keyboard shortcuts" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,4"/>
-    <StackPanel x:Name="Groups"/>
+    <ScrollViewer MaxHeight="560" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="Groups" Margin="0,0,8,0"/></ScrollViewer>
     <Button x:Name="CloseButton" Content="Close" HorizontalAlignment="Right" MinWidth="96" Margin="0,20,0,0" IsDefault="True" IsCancel="True"/>
   </StackPanel>
 </Window>
@@ -1052,10 +1052,10 @@ function Show-FluentProfilesDialog {
       <ComboBox x:Name="AdapterBox" Grid.Column="1" HorizontalAlignment="Stretch"/>
     </Grid>
     <DockPanel Grid.Row="4" Margin="0,16,0,0" LastChildFill="False">
-      <Button x:Name="NewButton" Content="New..." DockPanel.Dock="Left"/>
-      <Button x:Name="EditButton" Content="Edit..." DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False"/>
-      <Button x:Name="DeleteButton" Content="Delete" DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False"/>
-      <Button x:Name="FolderButton" Content="Open folder" DockPanel.Dock="Left" Margin="8,0,0,0"/>
+      <Button x:Name="NewButton" Content="New..." DockPanel.Dock="Left" ToolTip="New profile (Ctrl+N)"/>
+      <Button x:Name="EditButton" Content="Edit..." DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False" ToolTip="Edit the profile (F2)"/>
+      <Button x:Name="DeleteButton" Content="Delete" DockPanel.Dock="Left" Margin="8,0,0,0" IsEnabled="False" ToolTip="Delete the profile (Delete)"/>
+      <Button x:Name="FolderButton" Content="Open folder" DockPanel.Dock="Left" Margin="8,0,0,0" ToolTip="Open the profiles folder (Ctrl+O)"/>
       <Button x:Name="CloseButton" Content="Close" MinWidth="96" Margin="8,0,0,0" DockPanel.Dock="Right" IsCancel="True"/>
       <Button x:Name="ApplyButton" Content="Apply..." MinWidth="96" DockPanel.Dock="Right" IsEnabled="False" IsDefault="True" Style="{DynamicResource AccentButtonStyle}"/>
     </DockPanel>
@@ -1110,15 +1110,17 @@ function Show-FluentProfilesDialog {
     $profList.Add_MouseDoubleClick({
         $listArgs = $args[1]
         if ($listArgs.OriginalSource -is [System.Windows.FrameworkElement] -and $listArgs.OriginalSource.DataContext -is [pscustomobject]) { & $profChoose } })
-    $profWindow.FindName('NewButton').Add_Click({
+    $profCreate = {
         $profSaved = Invoke-GuiEditProfile -Row $profSelectedRow -Owner $profWindow
         if ($profSaved) { & $profReload $profSaved }
-    })
-    $profEdit.Add_Click({
+    }
+    $profChange = {
         if (-not $profList.SelectedItem) { return }
         $profSaved = Invoke-GuiEditProfile -IPProfile $profList.SelectedItem.Profile -Owner $profWindow
         if ($profSaved) { & $profReload $profSaved }
-    })
+    }
+    $profWindow.FindName('NewButton').Add_Click($profCreate)
+    $profEdit.Add_Click($profChange)
     $profRemove = {
         $profItem = $profList.SelectedItem
         if (-not $profItem) { return }
@@ -1130,9 +1132,20 @@ function Show-FluentProfilesDialog {
     }
     $profDelete.Add_Click($profRemove)
     $profList.Add_KeyDown({ if ($args[1].Key -eq 'Delete') { $args[1].Handled = $true; & $profRemove } })
-    $profWindow.FindName('FolderButton').Add_Click({
+    $profOpenFolder = {
         if (-not (Test-Path -LiteralPath $script:ProfilesPath)) { New-Item -Path $script:ProfilesPath -ItemType Directory -Force | Out-Null }
-        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" }
+    $profWindow.FindName('FolderButton').Add_Click($profOpenFolder)
+    $profWindow.Add_PreviewKeyDown({
+        $profKeyEvent = $args[1]
+        $profCtrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
+        $profHandled = $true
+        if ($profCtrl -and $profKeyEvent.Key -eq 'N') { & $profCreate }
+        elseif (($profKeyEvent.Key -eq 'F2' -and -not $profCtrl) -or ($profCtrl -and $profKeyEvent.Key -eq 'E')) { & $profChange }
+        elseif ($profCtrl -and $profKeyEvent.Key -eq 'O') { & $profOpenFolder }
+        else { $profHandled = $false }
+        if ($profHandled) { $profKeyEvent.Handled = $true }
+    })
     $profWindow.FindName('CloseButton').Add_Click({ $profWindow.Close() })
     [void](Show-FluentWindowDialog -Window $profWindow)
     return $script:FluentProfileChoice
@@ -1319,10 +1332,10 @@ function Show-FluentGUI {
         <Button x:Name="ConfigureButton" Style="{StaticResource AccentButtonStyle}" Margin="0,0,8,4" ToolTip="Change the IPv4 settings of the selected adapter (Ctrl+E)">
           <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE713;" Margin="0,0,8,0"/><TextBlock Text="Configure IP"/></StackPanel>
         </Button>
-        <Button x:Name="DhcpButton" Margin="0,0,8,4" ToolTip="Get IPv4 settings automatically from the network">
+        <Button x:Name="DhcpButton" Margin="0,0,8,4" ToolTip="Get IPv4 settings automatically from the network (Ctrl+D)">
           <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE8AB;" Margin="0,0,8,0"/><TextBlock Text="Use DHCP"/></StackPanel>
         </Button>
-        <Button x:Name="RenewButton" Margin="0,0,8,4" ToolTip="Ask the DHCP server for a new lease">
+        <Button x:Name="RenewButton" Margin="0,0,8,4" ToolTip="Ask the DHCP server for a new lease (Ctrl+R)">
           <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE895;" Margin="0,0,8,0"/><TextBlock Text="Renew lease"/></StackPanel>
         </Button>
         <Button x:Name="TestButton" Margin="0,0,8,4" ToolTip="Test the gateway, DNS and internet connection (Ctrl+T)">
@@ -1333,7 +1346,7 @@ function Show-FluentGUI {
         </Button>
       </WrapPanel>
       <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
-        <Button x:Name="ToolsButton" Margin="0,0,8,0" ToolTip="Network tools">
+        <Button x:Name="ToolsButton" Margin="0,0,8,0" ToolTip="Network tools (Ctrl+K)">
           <StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Icon}" Text="&#xE90F;" Margin="0,0,8,0"/><TextBlock Text="Tools"/><TextBlock Style="{StaticResource Icon}" Text="&#xE70D;" FontSize="10" Margin="8,0,0,0"/></StackPanel>
           <Button.ContextMenu><ContextMenu x:Name="ToolsMenu"/></Button.ContextMenu>
         </Button>
@@ -1341,10 +1354,10 @@ function Show-FluentGUI {
           <TextBlock Style="{StaticResource Icon}" Text="&#xE712;" Margin="2,3,2,3"/>
           <Button.ContextMenu>
             <ContextMenu>
-              <MenuItem x:Name="MoreProfiles" Header="IP profiles...">
+              <MenuItem x:Name="MoreProfiles" Header="IP profiles..." InputGestureText="Ctrl+P">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8F1;"/></MenuItem.Icon>
               </MenuItem>
-              <MenuItem x:Name="MoreExport" Header="Export adapters...">
+              <MenuItem x:Name="MoreExport" Header="Export adapters..." InputGestureText="Ctrl+S">
                 <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xEDE1;"/></MenuItem.Icon>
               </MenuItem>
               <MenuItem x:Name="MorePrivacy" Header="Privacy and data...">
@@ -1394,17 +1407,17 @@ function Show-FluentGUI {
                 <MenuItem x:Name="CtxConfigure" Header="Configure IP..." InputGestureText="Ctrl+E">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE713;"/></MenuItem.Icon>
                 </MenuItem>
-                <MenuItem x:Name="CtxIPv6" Header="IPv6 settings..."/>
-                <MenuItem x:Name="CtxDhcp" Header="Use DHCP">
+                <MenuItem x:Name="CtxIPv6" Header="IPv6 settings..." InputGestureText="Ctrl+6"/>
+                <MenuItem x:Name="CtxDhcp" Header="Use DHCP" InputGestureText="Ctrl+D">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8AB;"/></MenuItem.Icon>
                 </MenuItem>
-                <MenuItem x:Name="CtxRenew" Header="Renew lease">
+                <MenuItem x:Name="CtxRenew" Header="Renew lease" InputGestureText="Ctrl+R">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE895;"/></MenuItem.Icon>
                 </MenuItem>
                 <MenuItem x:Name="CtxTest" Header="Test connection" InputGestureText="Ctrl+T">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D9;"/></MenuItem.Icon>
                 </MenuItem>
-                <MenuItem x:Name="CtxTraffic" Header="Traffic monitor">
+                <MenuItem x:Name="CtxTraffic" Header="Traffic monitor" InputGestureText="Ctrl+M">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE9D2;"/></MenuItem.Icon>
                 </MenuItem>
                 <Separator/>
@@ -1412,7 +1425,7 @@ function Show-FluentGUI {
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8AC;"/></MenuItem.Icon>
                 </MenuItem>
                 <Separator/>
-                <MenuItem x:Name="CtxCopyIp" Header="Copy IPv4 address">
+                <MenuItem x:Name="CtxCopyIp" Header="Copy IPv4 address" InputGestureText="Ctrl+Shift+C">
                   <MenuItem.Icon><TextBlock Style="{StaticResource MenuIcon}" Text="&#xE8C8;"/></MenuItem.Icon>
                 </MenuItem>
                 <MenuItem x:Name="CtxCopyIPv6" Header="Copy IPv6 address"/>
@@ -1830,7 +1843,9 @@ function Show-FluentGUI {
 
     $trafficItem = New-Object System.Windows.Controls.MenuItem
     $trafficItem.Header = 'Traffic monitor'
-    $trafficItem.Add_Click({ & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
+    $trafficItem.InputGestureText = 'Ctrl+M'
+    $mainShowTraffic = { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } }
+    $trafficItem.Add_Click($mainShowTraffic)
     [void]$mainUi.ToolsMenu.Items.Add($trafficItem)
     [void]$mainUi.ToolsMenu.Items.Add((New-Object System.Windows.Controls.Separator))
     foreach ($tool in @(Get-GuiToolDefinitions)) {
@@ -1844,9 +1859,10 @@ function Show-FluentGUI {
     $openMenu = { param($Button) $Button.ContextMenu.PlacementTarget = $Button; $Button.ContextMenu.Placement = 'Bottom'; $Button.ContextMenu.IsOpen = $true }
     $mainUi.ToolsButton.Add_Click({ & $openMenu $mainUi.ToolsButton })
     $mainUi.MoreButton.Add_Click({ & $openMenu $mainUi.MoreButton })
-    $mainUi.MoreProfiles.Add_Click({ & $mainRunAction {
+    $mainShowProfiles = { & $mainRunAction {
         if ($null -ne (Invoke-GuiProfiles -Rows $mainState.Rows -Selected $mainState.Selected)) { & $mainAfterChange }
-    } })
+    } }
+    $mainUi.MoreProfiles.Add_Click($mainShowProfiles)
     $mainUi.MorePrivacy.Add_Click({ & $mainRunAction { Show-FluentPrivacyDialog } })
     $showPreferences = {
         & $mainRunAction {
@@ -1865,7 +1881,8 @@ function Show-FluentGUI {
     $mainUi.MoreShortcuts.Add_Click({ Show-FluentShortcuts })
     $mainUi.MoreUpdates.Add_Click({ & $mainRunAction { if ((Invoke-GuiCheckUpdates) -eq 'Restart') { $script:GuiExitResult = 'Restart'; $mainWindow.Close() } } })
     $mainUi.MoreAbout.Add_Click({ Show-GuiAbout })
-    $mainUi.MoreExport.Add_Click({ & $mainRunAction { Invoke-GuiExportAdapters } })
+    $mainExportAdapters = { & $mainRunAction { Invoke-GuiExportAdapters } }
+    $mainUi.MoreExport.Add_Click($mainExportAdapters)
     $mainUi.MoreShortcut.Add_Click({ Set-GuiStatus -Message (Invoke-DesktopShortcutAction) -DurationMs 5000 })
     $mainUi.MoreButton.ContextMenu.Add_Opened({ $mainUi.MoreShortcut.Header = (Get-DesktopShortcutAction -State (Get-DesktopShortcutStatus)).Label })
     $switchToCli = { if (-not (Test-GuiBusy)) { $script:GuiExitResult = 'SwitchToCli'; $mainWindow.Close() } }
@@ -1916,14 +1933,16 @@ function Show-FluentGUI {
         $mainUi.CtxCopyName.IsEnabled = [bool]$row
     })
     $mainUi.CtxConfigure.Add_Click({ & $configure })
-    $mainUi.CtxIPv6.Add_Click({ & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiIPv6Settings -Row $mainState.Selected); & $mainAfterChange } } })
+    $mainShowIPv6 = { & $mainAdapterAction { if ($mainState.Selected) { [void](Invoke-GuiIPv6Settings -Row $mainState.Selected); & $mainAfterChange } } }
+    $mainUi.CtxIPv6.Add_Click($mainShowIPv6)
     $mainUi.CtxCopyIPv6.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv6 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv6)) } })
     $mainUi.CtxDhcp.Add_Click({ $mainUi.DhcpButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxRenew.Add_Click({ $mainUi.RenewButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxTest.Add_Click({ $mainUi.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
     $mainUi.CtxRename.Add_Click({ & $mainRename })
-    $mainUi.CtxTraffic.Add_Click({ & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
-    $mainUi.CtxCopyIp.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } })
+    $mainUi.CtxTraffic.Add_Click($mainShowTraffic)
+    $mainCopyIPv4 = { if ($mainState.Selected -and @($mainState.Selected.Addresses).Count) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } }
+    $mainUi.CtxCopyIp.Add_Click($mainCopyIPv4)
     $mainUi.CtxCopyMac.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'MAC address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What MAC)) } })
     $mainUi.CtxCopyName.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'Name' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What Name)) } })
     $mainUi.CtxConnections.Add_Click({ Open-GuiNetworkConnections })
@@ -1947,9 +1966,20 @@ function Show-FluentGUI {
     $mainWindow.Add_PreviewKeyDown({
         $keyEvent = $args[1]
         $ctrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
+        $shift = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Shift) -ne 0
         $key = $keyEvent.Key
         $handled = $true
-        if ($key -eq 'F5') { if ($mainUi.RefreshButton.IsEnabled) { $mainUi.RefreshButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
+        $mainPress = { param($Button) if ($Button.IsEnabled) { $Button.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
+        if ($ctrl -and $shift -and $key -eq 'C') { & $mainCopyIPv4 }
+        elseif ($ctrl -and $shift) { $handled = $false }
+        elseif ($ctrl -and $key -eq 'P') { if (-not (Test-GuiBusy)) { & $mainShowProfiles } }
+        elseif ($ctrl -and $key -eq 'D') { & $mainPress $mainUi.DhcpButton }
+        elseif ($ctrl -and $key -eq 'R') { & $mainPress $mainUi.RenewButton }
+        elseif ($ctrl -and ($key -eq 'D6' -or $key -eq 'NumPad6')) { if ($mainUi.ConfigureButton.IsEnabled) { & $mainShowIPv6 } }
+        elseif ($ctrl -and $key -eq 'M') { if (-not (Test-GuiBusy) -and $mainState.Selected) { & $mainShowTraffic } }
+        elseif ($ctrl -and $key -eq 'K') { if ($mainUi.ToolsButton.IsEnabled) { & $openMenu $mainUi.ToolsButton } }
+        elseif ($ctrl -and $key -eq 'S') { if (-not (Test-GuiBusy)) { & $mainExportAdapters } }
+        elseif ($key -eq 'F5') { if ($mainUi.RefreshButton.IsEnabled) { $mainUi.RefreshButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }
         elseif ($key -eq 'F1') { Show-FluentShortcuts }
         elseif ($ctrl -and $key -eq 'E') { if ($mainUi.ConfigureButton.IsEnabled) { & $configure } }
         elseif ($ctrl -and $key -eq 'T') { if ($mainUi.TestButton.IsEnabled) { $mainUi.TestButton.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } }

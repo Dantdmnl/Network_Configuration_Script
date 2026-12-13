@@ -726,15 +726,17 @@ function Show-WinFormsProfilesDialog {
     }
     $profApply.Add_Click($profChoose)
     $profList.Add_ItemActivate($profChoose)
-    $profNew.Add_Click({
+    $profCreate = {
         $profSaved = Invoke-GuiEditProfile -Row $profSelectedRow -Owner $profForm
         if ($profSaved) { & $profReload $profSaved }
-    })
-    $profEdit.Add_Click({
+    }
+    $profChange = {
         if (-not $profList.SelectedItems.Count) { return }
         $profSaved = Invoke-GuiEditProfile -IPProfile $profList.SelectedItems[0].Tag.Profile -Owner $profForm
         if ($profSaved) { & $profReload $profSaved }
-    })
+    }
+    $profNew.Add_Click($profCreate)
+    $profEdit.Add_Click($profChange)
     $profRemove = {
         if (-not $profList.SelectedItems.Count) { return }
         $profTarget = $profList.SelectedItems[0].Tag
@@ -746,16 +748,32 @@ function Show-WinFormsProfilesDialog {
     }
     $profDelete.Add_Click($profRemove)
     $profList.Add_KeyDown({ if ($args[1].KeyCode -eq 'Delete') { $args[1].Handled = $true; & $profRemove } })
-    $folder.Add_Click({
+    $profOpenFolder = {
         if (-not (Test-Path -LiteralPath $script:ProfilesPath)) { New-Item -Path $script:ProfilesPath -ItemType Directory -Force | Out-Null }
-        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" })
+        Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$script:ProfilesPath`"" }
+    $folder.Add_Click($profOpenFolder)
+    $profTips = New-Object System.Windows.Forms.ToolTip
+    $profTips.SetToolTip($profNew, 'New profile (Ctrl+N)')
+    $profTips.SetToolTip($profEdit, 'Edit the profile (F2)')
+    $profTips.SetToolTip($profDelete, 'Delete the profile (Delete)')
+    $profTips.SetToolTip($folder, 'Open the profiles folder (Ctrl+O)')
+    $profForm.KeyPreview = $true
+    $profForm.Add_KeyDown({
+        $profKeyEvent = $args[1]
+        $profHandled = $true
+        if ($profKeyEvent.Control -and $profKeyEvent.KeyCode -eq 'N') { & $profCreate }
+        elseif (($profKeyEvent.KeyCode -eq 'F2' -and -not $profKeyEvent.Control) -or ($profKeyEvent.Control -and $profKeyEvent.KeyCode -eq 'E')) { & $profChange }
+        elseif ($profKeyEvent.Control -and $profKeyEvent.KeyCode -eq 'O') { & $profOpenFolder }
+        else { $profHandled = $false }
+        if ($profHandled) { $profKeyEvent.SuppressKeyPress = $true; $profKeyEvent.Handled = $true }
+    })
     $bar = New-WinFormsButtonBar -Buttons @($close, $profApply, $folder, $profDelete, $profEdit, $profNew)
     $profForm.Controls.Add($listHost)
     $profForm.Controls.Add($intro)
     $profForm.Controls.Add($adapterPanel)
     $profForm.Controls.Add($bar)
     if ($Theme -ne 'Classic') { $profForm.Add_Shown({ Set-ExplorerControlTheme -Control $profList }) }
-    try { [void](Show-WinFormsDialog -Form $profForm) } finally { $profForm.Dispose() }
+    try { [void](Show-WinFormsDialog -Form $profForm) } finally { $profTips.Dispose(); $profForm.Dispose() }
     return $script:WinFormsProfileChoice
 }
 
@@ -932,7 +950,7 @@ function Show-WinFormsPreferencesDialog {
         Preferences. Returns $true when a change needs a restart of the window.
     #>
     $prefCurrent = Get-NetworkPreferences
-    $fluent = Get-FluentAvailability
+    $prefFluent = Get-FluentAvailability
     $prefForm = New-WinFormsDialog -Title 'Preferences' -Width 500 -Height 600
     $prefLayout = New-Object System.Windows.Forms.FlowLayoutPanel
     $prefLayout.FlowDirection = 'TopDown'
@@ -970,9 +988,29 @@ function Show-WinFormsPreferencesDialog {
     $fluentCheck.Checked = $prefCurrent.FluentStyle
     $fluentCheck.Margin = New-Object System.Windows.Forms.Padding(20, 2, 0, 0)
     [void]$look.Controls.Add($fluentCheck)
-    $fluentNote = New-WinFormsLabel -Text $fluent.Reason -Muted -Width 420
-    $fluentNote.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 4)
-    [void]$look.Controls.Add($fluentNote)
+    $prefFluentNote = New-WinFormsLabel -Text $prefFluent.Reason -Muted -Width 420
+    $prefFluentNote.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 4)
+    [void]$look.Controls.Add($prefFluentNote)
+    # Without PowerShell 7.5+ the Windows 11 style cannot run: offer to install or update it here.
+    $pwshButton = New-Object System.Windows.Forms.Button
+    $pwshButton.Text = $(if ($prefFluent.Action -eq 'Upgrade') { 'Update PowerShell 7...' } else { 'Install PowerShell 7...' })
+    $pwshButton.AutoSize = $true
+    $pwshButton.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 6)
+    $pwshButton.Visible = $prefFluent.Action -in @('Install', 'Upgrade')
+    [void]$look.Controls.Add($pwshButton)
+    $pwshButton.Add_Click({
+        $pwshButton.Enabled = $false
+        try { $ready = Invoke-PowerShell7Setup -Upgrade:($prefFluent.Action -eq 'Upgrade') }
+        catch { $ready = $null; Write-LogMessage -Message "PowerShell 7 setup failed: $($_.Exception.Message)" -Level "WARN" }
+        $pwshButton.Enabled = $true
+        if ($ready) {
+            $script:WinFormsPowerShell7Ready = $true
+            $pwshButton.Visible = $false
+            $prefFluentNote.Text = "PowerShell $($ready.Version) is ready. Save, and the window restarts in the Windows 11 style."
+            $modern.Checked = $true
+            $fluentCheck.Checked = $true
+        }
+    })
     $classic = & $newRadio $look 'Classic' ($prefCurrent.Theme -eq 'Classic')
     $monitor = & $newGroup 'Monitoring'
     $autoRefresh = New-Object System.Windows.Forms.CheckBox
@@ -1029,6 +1067,7 @@ function Show-WinFormsPreferencesDialog {
     $prefForm.AcceptButton = $save
     $prefForm.CancelButton = $cancel
     $script:WinFormsPreferencesRestart = $false
+    $script:WinFormsPowerShell7Ready = $false
     $save.Add_Click({
         $mode = if ($modeGui.Checked) { 'GUI' } elseif ($modeCli.Checked) { 'CLI' } else { 'Prompt' }
         $theme = if ($classic.Checked) { 'Classic' } else { 'Modern' }
@@ -1036,6 +1075,8 @@ function Show-WinFormsPreferencesDialog {
         if (-not $prefRepository) { [void]$prefSourceBox.Focus(); return }
         try { $script:WinFormsPreferencesRestart = Save-GuiPreferences -Changes @{ PreferredMode = $mode; Theme = $theme; FluentStyle = $fluentCheck.Checked; AutoRefresh = $autoRefresh.Checked; HideAddresses = $prefHide.Checked; UpdateRepository = $prefRepository } }
         catch { [void](Show-GuiMessage -Icon Error -Title 'Preferences' -Message "The preferences could not be saved: $($_.Exception.Message)"); return }
+        # PowerShell 7 was just installed: restart to move to the Windows 11 style.
+        if ($script:WinFormsPowerShell7Ready -and $modern.Checked -and $fluentCheck.Checked) { $script:WinFormsPreferencesRestart = $true }
         $prefForm.DialogResult = 'OK'
     })
     [void]$modePrompt
@@ -1188,10 +1229,13 @@ function Show-WinFormsFirstRunDialog {
     $firstFluent = New-Object System.Windows.Forms.CheckBox
     $firstFluent.Text = 'Windows 11 style (follows light and dark mode)'
     $firstFluent.AutoSize = $true
-    $firstFluent.Checked = [bool]$fluent.Available
+    # On by default where Windows supports it: without PowerShell 7.5+ the script offers to install
+    # it right after this setup, and the standard window opens when the user says no.
+    $firstFluent.Checked = [bool]$fluent.Available -or $fluent.Action -in @('Install', 'Upgrade')
     $firstFluent.Margin = New-Object System.Windows.Forms.Padding(20, 2, 0, 0)
     [void]$look.Controls.Add($firstFluent)
-    $fluentNote = New-WinFormsLabel -Text $fluent.Reason -Muted -Width 420
+    $firstFluentText = if ($fluent.Action -in @('Install', 'Upgrade')) { "$($fluent.Reason) Next you can $(if ($fluent.Action -eq 'Upgrade') { 'update' } else { 'install' }) it, or use the standard window." } else { $fluent.Reason }
+    $fluentNote = New-WinFormsLabel -Text $firstFluentText -Muted -Width 420
     $fluentNote.Margin = New-Object System.Windows.Forms.Padding(20, 0, 0, 4)
     [void]$look.Controls.Add($fluentNote)
     $firstClassic = & $newRadio $look 'Classic' $false
@@ -1255,14 +1299,40 @@ function Show-WinFormsFirstRunDialog {
 }
 
 function Show-WinFormsShortcuts {
-    $lines = @()
+    <# .SYNOPSIS
+        The keyboard shortcuts in a list with a column for the keys, grouped as in the Windows 11 style.
+    #>
+    if (-not $script:WinFormsFont) { $script:WinFormsFont = New-Object System.Drawing.Font('Segoe UI', 9) }
+    $keysForm = New-WinFormsDialog -Title 'Keyboard shortcuts' -Width 460 -Height 680 -Resizable
+    $keysList = New-Object System.Windows.Forms.ListView
+    $keysList.View = 'Details'
+    $keysList.FullRowSelect = $true
+    $keysList.HeaderStyle = 'Nonclickable'
+    $keysList.Dock = 'Fill'
+    [void]$keysList.Columns.Add('Key', 130)
+    [void]$keysList.Columns.Add('Action', 290)
     $groups = Get-GuiShortcutList
-    foreach ($group in $groups.Keys) {
-        $lines += $group
-        foreach ($entry in $groups[$group]) { $lines += ('    {0,-10} {1}' -f $entry[0], $entry[1]) }
-        $lines += ''
+    foreach ($groupName in $groups.Keys) {
+        $keysGroup = New-Object System.Windows.Forms.ListViewGroup($groupName, $groupName)
+        [void]$keysList.Groups.Add($keysGroup)
+        foreach ($entry in $groups[$groupName]) {
+            $keysItem = New-Object System.Windows.Forms.ListViewItem([string]$entry[0], $keysGroup)
+            [void]$keysItem.SubItems.Add([string]$entry[1])
+            [void]$keysList.Items.Add($keysItem)
+        }
     }
-    [void](Show-GuiMessage -Title 'Keyboard shortcuts' -Message (($lines -join "`n").TrimEnd()))
+    $keysHost = New-Object System.Windows.Forms.Panel
+    $keysHost.Dock = 'Fill'
+    $keysHost.Padding = New-Object System.Windows.Forms.Padding(12, 12, 12, 0)
+    $keysHost.Controls.Add($keysList)
+    $keysClose = New-WinFormsButton -Text 'Close'
+    $keysClose.DialogResult = 'Cancel'
+    $keysForm.AcceptButton = $keysClose
+    $keysForm.CancelButton = $keysClose
+    $keysForm.Controls.Add($keysHost)
+    $keysForm.Controls.Add((New-WinFormsButtonBar -Buttons @($keysClose)))
+    $keysForm.Add_Shown({ $keysList.Columns[1].Width = [Math]::Max(200, $keysList.ClientSize.Width - $keysList.Columns[0].Width - 4); if ([System.Windows.Forms.Application]::RenderWithVisualStyles) { Set-ExplorerControlTheme -Control $keysList } })
+    try { [void](Show-WinFormsDialog -Form $keysForm) } finally { $keysForm.Dispose() }
 }
 
 function Show-WinFormsGUI {
@@ -1314,8 +1384,8 @@ function Show-WinFormsGUI {
     $newToolButton = { param($Text, $Tip) $button = New-Object System.Windows.Forms.ToolStripButton($Text); $button.ToolTipText = $Tip; $button.Margin = New-Object System.Windows.Forms.Padding(0, 1, 4, 2); [void]$toolbar.Items.Add($button); return $button }
     $configureButton = & $newToolButton 'Configure IP' 'Change the IPv4 settings of the selected adapter (Ctrl+E)'
     $configureButton.Font = New-Object System.Drawing.Font($script:WinFormsFont, [System.Drawing.FontStyle]::Bold)
-    $dhcpButton = & $newToolButton 'Use DHCP' 'Get IPv4 settings automatically from the network'
-    $renewButton = & $newToolButton 'Renew lease' 'Ask the DHCP server for a new lease'
+    $dhcpButton = & $newToolButton 'Use DHCP' 'Get IPv4 settings automatically from the network (Ctrl+D)'
+    $renewButton = & $newToolButton 'Renew lease' 'Ask the DHCP server for a new lease (Ctrl+R)'
     $testButton = & $newToolButton 'Test connection' 'Test the gateway, DNS and internet connection (Ctrl+T)'
     [void]$toolbar.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $refreshButton = & $newToolButton 'Refresh' 'Refresh (F5)'
@@ -1477,6 +1547,7 @@ function Show-WinFormsGUI {
             Test = -not $busy -and $row -and $row.State -eq 'Up'
             Refresh = -not $busy
             Rename = -not $busy -and [bool]$row
+            Traffic = -not $busy -and [bool]$row
         }
         $configureButton.Enabled = $flags.Configure; $dhcpButton.Enabled = $flags.Dhcp; $renewButton.Enabled = $flags.Renew
         $testButton.Enabled = $flags.Test; $refreshButton.Enabled = $flags.Refresh
@@ -1707,8 +1778,8 @@ function Show-WinFormsGUI {
     $refreshButton.Add_Click($doRefresh)
     $connectedOnly.Add_Click({ & $mainShowRows })
 
-    [void](& $addMenu $fileMenu 'IP &profiles...' $doProfiles)
-    [void](& $addMenu $fileMenu 'Export &adapters...' { & $mainRunAction { Invoke-GuiExportAdapters } })
+    [void](& $addMenu $fileMenu 'IP &profiles...' $doProfiles ([System.Windows.Forms.Keys]'Control, P'))
+    [void](& $addMenu $fileMenu 'Export &adapters...' { & $mainRunAction { Invoke-GuiExportAdapters } } ([System.Windows.Forms.Keys]'Control, S'))
     [void](& $addMenu $fileMenu '&Preferences...' $doPreferences $null 'Ctrl+,')
     $shortcutItem = & $addMenu $fileMenu 'Add desktop &shortcut' { Set-GuiStatus -Message (Invoke-DesktopShortcutAction) -DurationMs 5000 }
     $fileMenu.Add_DropDownOpening({ $shortcutItem.Text = (Get-DesktopShortcutAction -State (Get-DesktopShortcutStatus)).Label })
@@ -1716,9 +1787,9 @@ function Show-WinFormsGUI {
     [void](& $addMenu $fileMenu 'Switch to the &console menu' $doSwitchCli ([System.Windows.Forms.Keys]'Control, L'))
     [void](& $addMenu $fileMenu 'E&xit' { $mainForm.Close() })
     $menuItems.Configure = & $addMenu $adapterMenu '&Configure IP...' $doConfigure ([System.Windows.Forms.Keys]'Control, E')
-    $menuItems.IPv6 = & $addMenu $adapterMenu 'IPv&6 settings...' $doIPv6
-    $menuItems.Dhcp = & $addMenu $adapterMenu 'Use &DHCP' $doDhcp
-    $menuItems.Renew = & $addMenu $adapterMenu '&Renew lease' $doRenew
+    $menuItems.IPv6 = & $addMenu $adapterMenu 'IPv&6 settings...' $doIPv6 ([System.Windows.Forms.Keys]'Control, D6') 'Ctrl+6'
+    $menuItems.Dhcp = & $addMenu $adapterMenu 'Use &DHCP' $doDhcp ([System.Windows.Forms.Keys]'Control, D')
+    $menuItems.Renew = & $addMenu $adapterMenu '&Renew lease' $doRenew ([System.Windows.Forms.Keys]'Control, R')
     $menuItems.Test = & $addMenu $adapterMenu '&Test connection' $doTest ([System.Windows.Forms.Keys]'Control, T')
     [void]$adapterMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $menuItems.Refresh = & $addMenu $adapterMenu 'Re&fresh' $doRefresh ([System.Windows.Forms.Keys]'F5')
@@ -1729,7 +1800,7 @@ function Show-WinFormsGUI {
     $hideItem.Checked = $script:GuiHideAddresses
     $connectedItem = & $addMenu $viewMenu '&Connected adapters only' { $connectedOnly.Checked = -not $connectedOnly.Checked; & $mainShowRows }
     $viewMenu.Add_DropDownOpening({ $connectedItem.Checked = $connectedOnly.Checked })
-    [void](& $addMenu $toolsMenu '&Traffic monitor' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } })
+    $menuItems.Traffic = & $addMenu $toolsMenu '&Traffic monitor' { & $mainRunAction { if ($mainState.Selected) { Show-GuiTrafficMonitor -Row $mainState.Selected } } } ([System.Windows.Forms.Keys]'Control, M')
     [void]$toolsMenu.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     foreach ($tool in @(Get-GuiToolDefinitions)) {
         $item = & $addMenu $toolsMenu (Get-GuiToolMenuText -Tool $tool) $null
@@ -1747,6 +1818,11 @@ function Show-WinFormsGUI {
     $mainForm.Add_KeyDown({
         $keyEvent = $args[1]
         if ($keyEvent.Control -and $keyEvent.KeyCode -eq 'Oemcomma') { $keyEvent.SuppressKeyPress = $true; & $doPreferences }
+        elseif ($keyEvent.Control -and $keyEvent.Shift -and $keyEvent.KeyCode -eq 'C') {
+            $keyEvent.SuppressKeyPress = $true
+            if ($mainState.Selected -and @($mainState.Selected.Addresses).Count) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) }
+        }
+        elseif ($keyEvent.Control -and -not $keyEvent.Shift -and ($keyEvent.KeyCode -eq 'K') -and $toolsMenu.Enabled) { $keyEvent.SuppressKeyPress = $true; $toolsMenu.ShowDropDown() }
     })
     $adapterList.Add_SelectedIndexChanged({
         if ($mainState.Rendering) { return }
@@ -1810,15 +1886,16 @@ function Show-WinFormsGUI {
     $newContextItem = { param($Text, $Action, $Keys) $entry = New-Object System.Windows.Forms.ToolStripMenuItem($Text); if ($Action) { $entry.Add_Click($Action) }; if ($Keys) { $entry.ShortcutKeyDisplayString = $Keys }; [void]$adapterContext.Items.Add($entry); return $entry }
     $contextItems = @{}
     $contextItems.Configure = & $newContextItem 'Configure IP...' $doConfigure 'Ctrl+E'
-    $contextItems.IPv6 = & $newContextItem 'IPv6 settings...' $doIPv6
-    $contextItems.Dhcp = & $newContextItem 'Use DHCP' $doDhcp
-    $contextItems.Renew = & $newContextItem 'Renew lease' $doRenew
+    $contextItems.IPv6 = & $newContextItem 'IPv6 settings...' $doIPv6 'Ctrl+6'
+    $contextItems.Dhcp = & $newContextItem 'Use DHCP' $doDhcp 'Ctrl+D'
+    $contextItems.Renew = & $newContextItem 'Renew lease' $doRenew 'Ctrl+R'
     $contextItems.Test = & $newContextItem 'Test connection' $doTest 'Ctrl+T'
-    $contextItems.Traffic = & $newContextItem 'Traffic monitor' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } }
+    $contextItems.Traffic = & $newContextItem 'Traffic monitor' { & $mainRunAction { Show-GuiTrafficMonitor -Row $mainState.Selected } } 'Ctrl+M'
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
     $contextItems.Rename = & $newContextItem 'Rename...' $doRename 'F2'
     [void]$adapterContext.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
-    $contextItems.CopyIp = & $newContextItem 'Copy IPv4 address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } }
+    $contextItems.CopyIp = & $newContextItem 'Copy IPv4 address' $null 'Ctrl+Shift+C'
+    $contextItems.CopyIp.Add_Click({ if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv4 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv4)) } })
     $contextItems.CopyIPv6 = & $newContextItem 'Copy IPv6 address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'IPv6 address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What IPv6)) } }
     $contextItems.CopyMac = & $newContextItem 'Copy MAC address' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'MAC address' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What MAC)) } }
     $contextItems.CopyName = & $newContextItem 'Copy name' { if ($mainState.Selected) { [void](Set-GuiClipboardText -What 'Name' -Text (Get-GuiAdapterCopyText -Row $mainState.Selected -What Name)) } }
